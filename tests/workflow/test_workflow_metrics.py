@@ -518,6 +518,55 @@ def test_a_sample_reads_proc_the_control_groups_and_the_sessions(workflow: Workf
     assert not [call for call in workflow.calls("gh ")]
 
 
+def test_a_prefixed_installation_samples_only_its_own_sessions_and_tick_into_its_folder(
+    workflow: Workflow,
+) -> None:
+    _proc(workflow)
+    workflow.prefixed()
+    workflow.add_worktree(7)
+    app = workflow.cgroup_root / "user.slice/user@1000.service/app.slice"
+    for scope, used in (
+        ("workflow-exampleapp-ticket-7-4242.scope", 5000),
+        # Another repository's sessions and tick on the same machine.
+        ("workflow-otherapp-ticket-7-4343.scope", 9000),
+        ("workflow-ticket-8-4444.scope", 8000),
+        ("shipline-tick-example-org-other-app.service", 600),
+        ("shipline-tick-example-org-example-app.service", 777),
+    ):
+        (app / scope).mkdir(parents=True)
+        (app / scope / "cpu.stat").write_text(f"usage_usec {used}\n")
+
+    done = workflow.run_script("workflow-metrics", "--sample", "--sessions", "unread", env=AT)
+
+    assert done.returncode == 0, done.stderr
+    folder = workflow.root / "home" / ".local" / "state" / "workflow"
+    assert not (folder / "machine.jsonl").exists()
+    [sample] = [json.loads(line) for line in (folder / "exampleapp" / "machine.jsonl").open()]
+    assert sample["groups"] == {"ticket-7": 5000, "workflow-tick": 777}
+
+
+@pytest.mark.parametrize("prefix", ["", "otherapp"])
+def test_an_installation_without_a_prefix_leaves_out_prefixed_sessions_of_others(
+    workflow: Workflow, prefix: str
+) -> None:
+    _proc(workflow)
+    app = workflow.cgroup_root / "user.slice/user@1000.service/app.slice"
+    for scope, used in (
+        ("workflow-ticket-7-4242.scope", 5000),
+        (f"workflow-{prefix or 'exampleapp'}-ticket-9-4343.scope", 9000),
+        ("workflow-tick.service", 777),
+    ):
+        (app / scope).mkdir(parents=True)
+        (app / scope / "cpu.stat").write_text(f"usage_usec {used}\n")
+
+    done = workflow.run_script("workflow-metrics", "--sample", "--sessions", "unread", env=AT)
+
+    assert done.returncode == 0, done.stderr
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "machine.jsonl"
+    [sample] = [json.loads(line) for line in machine.open()]
+    assert sample["groups"] == {"ticket-7": 5000, "workflow-tick": 777}
+
+
 def test_a_sample_reads_the_runner_pool_s_services_and_containers_by_its_prefix(
     workflow: Workflow,
 ) -> None:

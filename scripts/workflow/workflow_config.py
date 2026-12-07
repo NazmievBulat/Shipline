@@ -670,6 +670,27 @@ class Config:
         return word
 
     @property
+    def tick_units(self) -> tuple[str, ...]:
+        """The systemd user services that run this installation's tick: an installation from
+        before session prefixes still runs as `workflow-tick` until `install-timer` moves it to
+        the unit named after the repository."""
+        unit = f"shipline-tick-{self.repository.replace('/', '-')}.service"
+        return (unit,) if self.sessions_prefix else ("workflow-tick.service", unit)
+
+    def own_session(self, machine_name: str) -> str | None:
+        """The name of this installation's session that runs on the machine as `machine_name`;
+        None for a session of another installation."""
+        prefix = self.sessions_prefix
+        if prefix:
+            return machine_name.removeprefix(f"{prefix}-") if machine_name.startswith(
+                f"{prefix}-"
+            ) else None
+        first, _, rest = machine_name.partition("-")
+        # A prefix is never a kind of session, so a kind after one names another installation.
+        other = first not in SESSION_KINDS and rest.partition("-")[0] in SESSION_KINDS
+        return None if other else machine_name
+
+    @property
     def log_folder(self) -> Path:
         """Where the tick and the wake keep their logs and notes outside the repository:
         `~/.local/state/workflow`, or the folder named by the installation's session prefix in

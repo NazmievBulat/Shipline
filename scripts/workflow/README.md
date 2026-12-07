@@ -15,7 +15,9 @@ Each of the two writes the launcher of this checkout and the repository's main c
 points the link `~/.local/bin/shipline` at that launcher. `shipline uninstall` takes it all off
 in one step: it puts back exactly the hooks and the timer the two replaced (kept in
 `~/.claude/settings.json.shipline-replaced` and as `workflow-tick.*.before-shipline`), or
-switches Shipline's timer off when there was none. A sentence that tells a session to run a
+switches Shipline's timer off when there was none. With other repositories still installed on
+the machine, `shipline uninstall --repo <path>` switches off only that repository's timer and
+leaves the hooks and the link to the others. A sentence that tells a session to run a
 command names the launcher by its absolute path, so a session started before the switch runs
 it too. The repository is the main checkout
 `--repo` names, else `SHIPLINE_REPO`, else the one the current folder is in; outside any
@@ -25,6 +27,32 @@ checkout's `bin` in its environment. The gate reads a repository's `run_proof.py
 `scripts/workflow`; its other parts are the commands its `shipline.json` names (below,
 "The repository's commands"), read from its main checkout; a missing one means none: no
 check, no helper, no selected test (the panel then notes that CI runs the whole suite).
+
+# Several repositories on one machine
+
+One Shipline checkout serves every repository installed from it, and checks itself for an
+update once, whichever repository's tick comes first. What belongs to each repository is named
+after it:
+
+| What | Name |
+| --- | --- |
+| The tick's systemd user timer and service | `shipline-tick-<owner>-<name>` (`/` of the GitHub name as `-`) |
+| Its sessions on the machine: `tmux` socket and session, Remote Control name, scope | `<prefix>-<session>`, e.g. `exampleapp-ticket-7` |
+| The tick's and the wake's logs and notes | `~/.local/state/workflow/<prefix>/` |
+
+The prefix is `session_prefix` of `shipline.json`, else the one `install-timer` recorded in
+`<state folder>/session-prefix` for a new installation: its name in lowercase letters and digits,
+at most 12, with a digit added when another installation on the machine has it. Inside, a
+session keeps its own name (`ticket-7`): its notes, its worktree, `WORKFLOW_SESSION` and
+`shipline session` commands use it, and those commands see only the repository's own sessions.
+An installation from before keeps its unprefixed names, its paths and its `workflow-tick`
+timer until `install-timer` runs again, which moves the timer to the new name without a gap.
+
+The hooks are one set: each session's environment names its repository (`SHIPLINE_REPO`). What
+every installation shares: the machine's memory, swap and load ceilings, the usage limit, the
+push slots (`~/.local/state/workflow/pushes`), the time of the last start of any session
+(`~/.local/state/workflow/last-start`, which spaces the automatic starts of all of them), the
+GitHub budget, and the flow page.
 
 # Dependency watch
 
@@ -504,8 +532,10 @@ writing the marks the shadow reads: the shadow tick then takes nothing and logs 
 skipped (`SHIPLINE_SHADOW_BESIDE` names the real tick's service).
 
 The owner writes the two units, the service with every `Environment=` line of the
-installation's `workflow-tick.service` (its `PATH`, its `TMUX_TMPDIR`, its own `WORKFLOW_*`
-settings), so that the shadow tick finds the same sessions and settings:
+installation's tick service (its `PATH`, its `TMUX_TMPDIR`, its own `WORKFLOW_*` settings), so
+that the shadow tick finds the same sessions and settings. Below it is `workflow-tick.service`,
+an installation's from before; one installed since is `shipline-tick-<owner>-<name>.service`, and
+its wake log is in its own folder (`~/.local/state/workflow/<prefix>/wake.log`):
 
     # ~/.config/systemd/user/shipline-shadow.service
     [Unit]

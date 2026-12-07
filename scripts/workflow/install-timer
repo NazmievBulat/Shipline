@@ -93,7 +93,17 @@ if [[ -z $legacy && ! -e $main/$SHIPLINE_STATE_FOLDER && $SHIPLINE_CONFIG_JSON !
     repo=$(sed -n 's/^Environment="SHIPLINE_REPO=\(.*\)"$/\1/p' "$other" | head -n 1)
     repo=${repo//%%/%}
     [[ -n $repo && $repo != "$main" ]] || continue
-    word=$(SHIPLINE_REPO=$repo python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null |
+    # Read with that installation's own configuration, never with this one's.
+    own=()
+    for key in SHIPLINE_CONFIG XDG_CONFIG_HOME; do
+      value=$(sed -n "s/^Environment=\"$key=\\(.*\\)\"\$/\\1/p" "$other" | head -n 1)
+      value=${value//%%/%}
+      value=${value//\\\"/\"}
+      value=${value//\\\\/\\}
+      [[ -z $value ]] || own+=("$key=$value")
+    done
+    word=$(env -u SHIPLINE_CONFIG -u XDG_CONFIG_HOME "${own[@]}" SHIPLINE_REPO="$repo" \
+      python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null |
       sed -n "s/^SHIPLINE_SESSION_PREFIX=//p") || word=""
     word=${word//\'/}
     [[ -z $word ]] || taken+=("$word")

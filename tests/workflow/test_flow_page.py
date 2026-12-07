@@ -389,8 +389,10 @@ def test_the_merge_line_counts_merges_an_hour_and_each_gap_over_an_hour_with_wha
     page = _site(workflow).read_text()
     assert "1 × merge gate: waiting: &lt;b&gt;no reviewer&lt;/b&gt;" in page
     assert "<b>no reviewer" not in page
+    # An installation from before session prefixes runs as `workflow-tick` until installed again.
     assert workflow.calls("journalctl") == [
-        f"journalctl --user --unit workflow-tick.service --since @{NOW - 24 * HOUR}"
+        f"journalctl --user --unit workflow-tick.service"
+        f" --unit shipline-tick-example-org-example-app.service --since @{NOW - 24 * HOUR}"
         f" --until @{NOW} --output json --output-fields MESSAGE --no-pager --quiet"
     ]
 

@@ -89,14 +89,15 @@ reads to know what CI tested. The sessions read their rules from `AGENTS.md` on 
 This creates the labels `workflow`, `audited` and the four priority labels on GitHub, when
 they are missing. A label already there in another case counts; then it says to spell it in
 `shipline.json` as GitHub does. It adds the hooks the sessions report through to `~/.claude/settings.json`.
-Last, it writes a systemd user timer, `workflow-tick`, that runs the tick on your repository
-every 3 minutes, and starts it. It links `~/.local/bin/shipline` to Shipline's launcher; keep
-`~/.local/bin` on your `PATH`.
+Last, it writes a systemd user timer that runs the tick on your repository every 3 minutes,
+and starts it. The timer is named after the repository on GitHub, `shipline-tick-<owner>-<name>`:
+`shipline-tick-example-org-example-app` for `example-org/example-app`. It links
+`~/.local/bin/shipline` to Shipline's launcher; keep `~/.local/bin` on your `PATH`.
 
 Check that the timer runs:
 
 ```sh
-systemctl --user list-timers workflow-tick.timer
+systemctl --user list-timers 'shipline-tick-*'
 ```
 
 ## Open a first ticket
@@ -129,6 +130,21 @@ Each session has a link you can open in the Claude app. A session that needs you
 
 ## Stop it
 
+Switch off your repository's timer, here the one of `example-org/example-app`:
+
 ```sh
-systemctl --user disable --now workflow-tick.timer
+systemctl --user disable --now shipline-tick-example-org-example-app.timer
 ```
+
+## Serve several repositories
+
+One machine and one Shipline checkout can serve several repositories. To add a second one, set
+it up as above and run `~/.local/share/shipline/bin/shipline install <path-of-the-second>`.
+It gets a timer of its own and leaves the first one's alone. Each repository installed this way
+runs its sessions on the machine under a prefix made from its name (`ticket-7` of `example-app`
+runs as `exampleapp-ticket-7`), so two repositories never share a session; `shipline session
+list` in a repository shows only that repository's. Set `session_prefix` in `shipline.json` to
+choose another prefix. Each keeps its logs in `~/.local/state/workflow/<prefix>/`. The hooks
+are one set for all; the memory and load ceilings, the usage limit and the push slots
+count the sessions of every repository on the machine. `shipline uninstall --repo <path>` takes
+one repository's timer off and leaves the others running.

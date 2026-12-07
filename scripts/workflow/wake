@@ -88,7 +88,8 @@
 #
 # Each pass reads `session list`, the open pull requests, the usage and the load, and writes what it saw
 # and did to ~/.local/state/workflow/wake.log (to `<prefix>/wake.log` there for an installation
-# whose sessions carry a prefix). It starts no session, merges nothing, pushes nothing and changes no file of the repository: what needs judgment is the orchestrator's.
+# whose sessions carry a prefix). It starts no session, merges nothing, pushes nothing and
+# changes no file of the repository: what needs judgment is the orchestrator's.
 #
 # The orchestrator is named in .local/workflow/orchestrator in the main checkout. It is
 # reached by a message, as one session reaches another, which only a session can send: a short

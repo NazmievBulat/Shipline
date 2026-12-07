@@ -422,6 +422,26 @@ def test_a_second_repository_of_the_same_name_gets_a_prefix_of_its_own(
     assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
 
 
+def test_the_prefix_of_another_installation_is_read_with_its_own_configuration(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """The first names its prefix in a configuration file of its own; the second, installed
+    without it, still sees that prefix as taken."""
+    other = neighbour(workflow, workflow.root / "other", programs_folder, "other-org/example-app")
+    install_shipline(other)
+    named = workflow.root / "first.json"
+    named.write_text(
+        (workflow.repo / "shipline.json").read_text().replace("{", '{"session_prefix": "exampleapp",', 1)
+    )
+    assert workflow.run_script("install-timer", env={"SHIPLINE_CONFIG": str(named)}).returncode == 0
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
+
+
 def test_uninstall_switches_off_only_its_own_repository_s_timer(
     workflow: Workflow, programs_folder: Path
 ) -> None:

@@ -102,6 +102,7 @@ jobs:
             # tests/workflow/test_break_93.py: not yet measured
             # tests/workflow/test_decisions.py: 63.50s
             # tests/workflow/test_flow_page.py: 31.79s
+            # tests/workflow/test_several_repositories.py: not yet measured
             # tests/workflow/test_tick_waits.py: 2358.78s
             # tests/workflow/test_tmp_slots.py: 20.26s
             files: >-
@@ -110,6 +111,7 @@ jobs:
               tests/workflow/test_break_93.py
               tests/workflow/test_decisions.py
               tests/workflow/test_flow_page.py
+              tests/workflow/test_several_repositories.py
               tests/workflow/test_tick_waits.py
               tests/workflow/test_tmp_slots.py
           - shard: 3
