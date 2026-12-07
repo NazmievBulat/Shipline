@@ -1312,3 +1312,17 @@ def test_a_session_of_another_repository_keeps_no_merged_worktree_of_this_one(
     assert done.returncode == 0, done.stderr
     assert not worktree.exists()
     assert workflow.is_running("otherapp-ticket-7")
+
+
+def test_an_installation_without_a_prefix_lists_no_prefixed_session_of_another(
+    workflow: Workflow,
+) -> None:
+    workflow.add_worktree(7)
+    workflow.running("ticket-7")
+    workflow.running("exampleapp-ticket-8")
+    workflow.running("exampleapp-codex-8")
+
+    done = workflow.run("list")
+
+    assert done.returncode == 0, done.stderr
+    assert [line.split()[0] for line in done.stdout.splitlines()] == ["ticket-7"]
