@@ -212,9 +212,30 @@ def test_a_new_installation_s_prefix_is_its_repository_s_name_made_distinct() ->
     assert derive("example-owner/example-app") == "exampleapp"
     assert derive("example-owner/A-Very.Long_Repository-Name") == "averylongrep"
     assert derive("example-owner/review") == "reviewrepo"
+    # A cloud worker's pane on the machine is `wake-<name>`: no repository is called that.
+    assert derive("example-owner/wake") == "wakerepo"
     assert derive("example-owner/---") == "repo"
     assert derive("other-owner/example-app", ["exampleapp"]) == "exampleapp2"
     assert derive("other-owner/example-app", ["exampleapp", "exampleapp2"]) == "exampleapp3"
+
+
+def test_an_installation_tells_its_own_sessions_from_another_s_on_the_machine(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path)
+    plain = workflow_config.load(repo)
+    assert [plain.own_session(name) for name in ("ticket-7", "wake-cloud-4", "app-ticket-7")] == [
+        "ticket-7",
+        "wake-cloud-4",
+        None,
+    ]
+    _write(repo, {"session_prefix": "app"})
+    prefixed = workflow_config.load(repo)
+    assert [prefixed.own_session(name) for name in ("app-ticket-7", "ticket-7", "app2-ticket-7")] == [
+        "ticket-7",
+        None,
+        None,
+    ]
 
 
 def test_ticket_repository_is_optional_and_exported(tmp_path: Path) -> None:

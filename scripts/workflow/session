@@ -2239,7 +2239,7 @@ cmd_bridge() {
     # the relay's consume-once sender before replacing its failed conversation.
     if [[ -s $notes.owner-reply ]]; then
       recovered=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reply"}}' |
-        node "$script_dir/codex-bridge.mjs" "$worktree" "$name") || return 1
+        node "$script_dir/codex-bridge.mjs" "$worktree" "$name" ${SHIPLINE_SESSION_PREFIX:+"$SHIPLINE_SESSION_PREFIX"}) || return 1
       if ! jq -e '.result' <<<"$recovered" >/dev/null; then
         echo "$recovered" >&2
         jq -e '.error.message | type == "string"' <<<"$recovered" >/dev/null || return 1

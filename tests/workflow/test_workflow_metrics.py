@@ -1241,3 +1241,14 @@ def test_distinct_test_ids_do_not_collide_when_escaped(workflow: Workflow) -> No
         {"run": 104, "attempt": 1, "job": 1041},
         {"run": 106, "attempt": 1, "job": 1061},
     ]
+
+
+def test_a_configuration_that_cannot_be_read_does_not_stop_the_module_loading(
+    workflow: Workflow,
+) -> None:
+    """The flow page's server imports it and needs no configuration."""
+    record = workflow.repo / ".local" / "workflow" / "session-prefix"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("Not A Prefix\n")
+
+    assert _helper(workflow, "print(m.STATE.name)") == "workflow"

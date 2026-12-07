@@ -83,7 +83,18 @@ THRESHOLDS: dict[str, float] = {
     "group_cores": 2,
 }
 
-STATE = workflow_config.log_folder()
+
+def _state() -> Path:
+    """The installation's log folder (`Config.log_folder`). Read when the module is loaded, it
+    must not stop what needs no configuration (`flow-page --serve`): without one it is the
+    folder of an installation without a prefix, and what needs the configuration says why."""
+    try:
+        return workflow_config.log_folder()
+    except workflow_config.ConfigError:
+        return Path.home() / ".local" / "state" / "workflow"
+
+
+STATE = _state()
 SAMPLES = STATE / "machine.jsonl"
 KEEP_SAMPLES_SECONDS = 8 * 86400
 # The file is written again only once its oldest sample is this old: once a day, not each tick.

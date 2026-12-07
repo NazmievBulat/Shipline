@@ -638,7 +638,7 @@ def tell(notes: Path, lines: dict[str, str], started: str | None) -> None:
     temporary = notes / ".start-status.json.new"
     temporary.write_text(json.dumps(lines) + "\n")
     temporary.replace(status)
-    log = Path.home() / ".local" / "state" / "workflow" / "wake.log"
+    log = CONFIG.log_folder / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as file:
         for line in changed:

@@ -503,6 +503,26 @@ def test_a_start_by_session_start_counts_as_the_last_start(workflow: Workflow) -
     assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
 
 
+def test_a_prefixed_installation_logs_its_ticket_starts_in_its_own_wake_log(
+    workflow: Workflow,
+) -> None:
+    workflow.prefixed()
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _tick(workflow, moment)
+
+    assert _labelled(workflow) == ["7"]
+    folder = workflow.root / "home" / ".local" / "state" / "workflow"
+    log = (folder / "exampleapp" / "wake.log").read_text()
+    assert f"{moment} ticket start: started 7 (priority medium)" in log
+    assert "ticket start:" not in (
+        (folder / "wake.log").read_text() if (folder / "wake.log").exists() else ""
+    )
+
+
 def test_a_start_of_another_repository_on_the_machine_holds_the_next_start(
     workflow: Workflow,
 ) -> None:

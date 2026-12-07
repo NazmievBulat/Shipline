@@ -88,7 +88,9 @@ _PLANS = re.compile(r"[A-Za-z0-9/._-]+")
 # The word before an installation's session names (`app-ticket-4`): no dash, so the first word of
 # a name is its prefix, and never a kind of session, so an unprefixed name never reads as one.
 _SESSION_PREFIX = re.compile(r"[a-z0-9]{1,12}")
-SESSION_KINDS = ("analyst", "audit", "cloud", "codex", "hunt", "review", "ticket")
+# The words a session's name begins with on the machine, the panes a wake opens on cloud workers
+# (`wake-<name>`) among them: a prefix is never one, so a name splits back into its parts.
+SESSION_KINDS = ("analyst", "audit", "cloud", "codex", "hunt", "review", "ticket", "wake")
 # Where `install-timer` records the prefix it derived for a new installation, in the main
 # checkout's state folder.
 SESSION_PREFIX_RECORD = "session-prefix"
