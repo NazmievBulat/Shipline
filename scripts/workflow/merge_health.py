@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import train_reads
+import workflow_config
 
 
 # The gate's note of a package advisory service a push found unreachable, kept until a push
@@ -378,7 +379,7 @@ def _rerun(
 
 
 def wake_log(line: str) -> None:
-    log = Path.home() / ".local/state/workflow/wake.log"
+    log = workflow_config.log_folder() / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as output:
         output.write(f"{int(time.time())} {line}\n")

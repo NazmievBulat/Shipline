@@ -930,6 +930,12 @@ class Workflow:
         (group / "memory.low").write_text("0\n")
         return group
 
+    def prefixed(self, prefix: str = "exampleapp") -> None:
+        """The session prefix `install-timer` records for a new installation."""
+        folder = self.repo / ".local" / "workflow"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "session-prefix").write_text(f"{prefix}\n")
+
     def socket(self, name: str) -> None:
         """The socket file a `tmux` server leaves behind, whether or not it still runs."""
         folder = self.root / "tmp" / f"tmux-{os.getuid()}"

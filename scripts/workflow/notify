@@ -80,9 +80,14 @@ EOF
 # A push that could not be sent is written down for the owner to find.
 push_or_log() {
   local title=$1 message=$2 link=$3
+  local log=$MISSED_LOG
   send "$title" "$message" "$link" && return 0
-  mkdir -p "$(dirname "$MISSED_LOG")"
-  echo "$(date '+%Y-%m-%d %H:%M:%S')  $title  ${message//$'\n'/ }  $link" >>"$MISSED_LOG"
+  # An installation whose sessions carry a prefix keeps its log in a folder of that name. The
+  # tick passes the prefix on; a session's hook has it from the configuration.
+  [[ ! ${SHIPLINE_SESSION_PREFIX:-} =~ ^[a-z0-9]{1,12}$ ]] ||
+    log=${MISSED_LOG%/*}/$SHIPLINE_SESSION_PREFIX/${MISSED_LOG##*/}
+  mkdir -p "$(dirname "$log")"
+  echo "$(date '+%Y-%m-%d %H:%M:%S')  $title  ${message//$'\n'/ }  $link" >>"$log"
   return 1
 }
 

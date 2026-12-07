@@ -83,7 +83,7 @@ THRESHOLDS: dict[str, float] = {
     "group_cores": 2,
 }
 
-STATE = Path.home() / ".local" / "state" / "workflow"
+STATE = workflow_config.log_folder()
 SAMPLES = STATE / "machine.jsonl"
 KEEP_SAMPLES_SECONDS = 8 * 86400
 # The file is written again only once its oldest sample is this old: once a day, not each tick.

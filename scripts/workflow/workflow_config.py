@@ -669,6 +669,14 @@ class Config:
             raise ConfigError(f"{record}: not a session prefix: {word}")
         return word
 
+    @property
+    def log_folder(self) -> Path:
+        """Where the tick and the wake keep their logs and notes outside the repository:
+        `~/.local/state/workflow`, or the folder named by the installation's session prefix in
+        it, so two repositories on one machine never write into each other's files."""
+        folder = Path.home() / ".local" / "state" / "workflow"
+        return folder / self.sessions_prefix if self.sessions_prefix else folder
+
     def session_name(self, name: str) -> str:
         """The name a session runs under on the machine: its tmux socket and session, its Remote
         Control name and its scope."""
@@ -1620,6 +1628,11 @@ def parity_of(given: Any) -> Parity:
 def current() -> Config:
     """The configuration of the repository Shipline works on, read once a run."""
     return load()
+
+
+def log_folder() -> Path:
+    """The log folder of the installation Shipline works on (`Config.log_folder`)."""
+    return current().log_folder
 
 
 def _conflict_values(config: Config) -> dict[str, Any] | None:

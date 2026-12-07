@@ -1418,3 +1418,33 @@ def test_a_config_key_only_a_newer_shipline_knows_does_not_stop_the_update(
     shipline.later(10)
     assert shipline.tick() == _MOVED
     assert shipline.head == landed
+
+
+def test_ticks_of_two_repositories_check_shipline_once_and_wait_for_both(
+    shipline: Shipline,
+) -> None:
+    """One Shipline checkout serves every repository on the machine: it is checked once in 10
+    minutes whichever repository's tick comes, and moves only while neither holds its lock."""
+    second = shipline.root / "second"
+    second.mkdir()
+    _git(second, shipline.env, "init", "--quiet", "--initial-branch=main")
+    other = {"SHIPLINE_REPO": str(second)}
+    shipline.tick()
+    shipline.tick(env=other)
+    landed = shipline.land(ci="in_progress -")
+    shipline.later(4)
+    assert shipline.tick() == 0
+    shipline.ci(landed, "completed success")
+
+    # Ticks of either repository 3, 6 and 9 minutes after that fetch neither fetch nor read CI.
+    assert shipline.tick(env=other) == 0
+    assert shipline.tick() == 0
+    assert shipline.tick(env=other) == 0
+    assert len(shipline.ci_reads()) == 1
+    assert shipline.head == shipline.first
+    locks = (shipline.notes / "locks").read_text().splitlines()
+    assert str(second / ".local" / "workflow" / "merge.lock") in locks
+    assert str(shipline.repo / ".local" / "workflow" / "merge.lock") in locks
+
+    assert shipline.tick(env=other) == _MOVED
+    assert shipline.head == landed

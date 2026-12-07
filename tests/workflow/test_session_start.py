@@ -1218,17 +1218,10 @@ def test_an_analyst_start_refused_for_a_passing_reason_leaves_nothing_and_says_t
     assert not workflow.analyst_worktree("day-2026-10-24").exists()
 
 
-def _prefixed(workflow: Workflow, prefix: str = "exampleapp") -> None:
-    """The prefix `install-timer` records for a new installation, before its sessions' names."""
-    folder = workflow.repo / ".local" / "workflow"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "session-prefix").write_text(f"{prefix}\n")
-
-
 def test_a_prefixed_installation_names_the_session_on_the_machine_with_its_prefix(
     workflow: Workflow,
 ) -> None:
-    _prefixed(workflow)
+    workflow.prefixed()
     workflow.add_pull_request(7)
 
     done = workflow.run("start", "worker", "7")
@@ -1254,7 +1247,7 @@ def test_a_prefixed_installation_names_the_session_on_the_machine_with_its_prefi
 
 
 def test_a_prefixed_installation_lists_only_its_own_sessions(workflow: Workflow) -> None:
-    _prefixed(workflow)
+    workflow.prefixed()
     workflow.add_worktree(7)
     workflow.running("exampleapp-ticket-7")
     workflow.running("otherapp-ticket-8")
@@ -1280,7 +1273,7 @@ def test_an_installation_without_a_prefix_keeps_the_names_it_had(workflow: Workf
 def test_a_prefixed_installation_never_touches_a_session_of_another_repository(
     workflow: Workflow, command: str
 ) -> None:
-    _prefixed(workflow)
+    workflow.prefixed()
     workflow.add_worktree(7)
     workflow.running("otherapp-ticket-7")
     workflow.running("ticket-7")
@@ -1295,7 +1288,7 @@ def test_a_prefixed_installation_never_touches_a_session_of_another_repository(
 
 
 def test_a_prefixed_stop_ends_its_own_session_only(workflow: Workflow) -> None:
-    _prefixed(workflow)
+    workflow.prefixed()
     workflow.add_worktree(7)
     workflow.running("exampleapp-ticket-7")
     workflow.running("otherapp-ticket-7")
@@ -1310,7 +1303,7 @@ def test_a_prefixed_stop_ends_its_own_session_only(workflow: Workflow) -> None:
 def test_a_session_of_another_repository_keeps_no_merged_worktree_of_this_one(
     workflow: Workflow,
 ) -> None:
-    _prefixed(workflow)
+    workflow.prefixed()
     worktree = workflow.add_worktree(7, state="MERGED")
     workflow.running("otherapp-ticket-7")
 

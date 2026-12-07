@@ -567,7 +567,7 @@ def _poll(notes: Path, scripts: Path) -> int:
 
 def _log(line: str) -> None:
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
-    log = Path.home() / ".local/state/workflow/wake.log"
+    log = workflow_config.log_folder() / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as stream:
         stream.write(f"{now} {line}\n")

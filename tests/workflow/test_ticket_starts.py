@@ -503,6 +503,38 @@ def test_a_start_by_session_start_counts_as_the_last_start(workflow: Workflow) -
     assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
 
 
+def test_a_start_of_another_repository_on_the_machine_holds_the_next_start(
+    workflow: Workflow,
+) -> None:
+    """Every installation on the machine shares its memory and processors."""
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    machine.parent.mkdir(parents=True, exist_ok=True)
+    machine.write_text(f"{moment - 299} example-org/other-app\n")
+
+    printed = _tick(workflow, moment)
+
+    assert _labelled(workflow) == []
+    assert "7 waits: a session started in the last 5 minutes" in printed
+
+    _tick(workflow, moment + 180)
+
+    assert _labelled(workflow) == ["7"]
+
+
+def test_a_start_is_noted_for_the_machine_with_its_repository(workflow: Workflow) -> None:
+    workflow.add_pull_request(5, labels=("workflow",))
+    moment = _start_now()
+
+    _tick(workflow, moment)
+
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    assert machine.read_text().split() == [str(moment), "example-org/example-app"]
+
+
 def test_nothing_starts_above_85_percent_of_the_usage_window(workflow: Workflow) -> None:
     _model(workflow)
     _draft(workflow, 7, "web")

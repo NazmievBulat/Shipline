@@ -158,8 +158,11 @@ ANALYST_MODEL=opus
 # RULES.md, relative to its worktree. The path is checked before it is added: no quotation
 # mark, dollar, backtick or backslash.
 ANALYST_RULES="by the section Analyse the workflow of"
-# The logs the tick and the wake keep (`wake`).
-WORKFLOW_LOGS=$HOME/.local/state/workflow
+# What every installation on the machine shares: the last start of a session of any of them.
+MACHINE_LOGS=$HOME/.local/state/workflow
+# The logs the tick and the wake keep (`wake`): an installation whose sessions carry a prefix
+# keeps them in a folder of that name in it, so each repository's lines stay its own.
+WORKFLOW_LOGS=$MACHINE_LOGS
 
 # What Claude prints when the usage limit stopped it: "You've hit your session limit · resets
 # 4:10pm (America/New_York)". The limit has several names and the apostrophe two forms. The
@@ -274,6 +277,7 @@ find_main_checkout() {
   [[ -z $config_home ]] || session_config+=("XDG_CONFIG_HOME=$config_home")
   main=$SHIPLINE_REPO
   SESSION_TAG=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}
+  WORKFLOW_LOGS=$MACHINE_LOGS${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}
   cd "$main"
 }
 
@@ -848,7 +852,7 @@ wait_for_resources() {
     if ! resources_short; then
       at=${WORKFLOW_NOW:-$(date +%s)}
       echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
-      mkdir -p "$WORKFLOW_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$WORKFLOW_LOGS/last-start"
+      mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
       return 0
     fi
     # The tick must release its lock so later ticks can still maintain sessions.
