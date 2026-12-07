@@ -1694,7 +1694,8 @@ def shell(config: Config, *, posix: bool = False) -> str:
     # The main checkout, exported: every program the script starts works on the same repository,
     # whatever folder it starts in.
     lines.append(f"export SHIPLINE_REPO={shlex.quote(str(config.main))}")
-    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER")
+    # The session prefix too, for the helpers a script runs on its sessions (`bridge-empty`).
+    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER SHIPLINE_SESSION_PREFIX")
     if os.environ.get("SHIPLINE_CONFIG"):
         lines.append("export SHIPLINE_CONFIG")
     return "\n".join(lines) + "\n"

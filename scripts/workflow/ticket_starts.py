@@ -500,6 +500,21 @@ def watch_room(notes: Path, parent: int) -> None:
         time.sleep(LOOK_SECONDS)
 
 
+# The last start of any installation on this machine, which `session` notes beside its own.
+MACHINE_LAST_START = Path.home() / ".local/state/workflow/last-start"
+
+
+def last_start(notes: Path) -> int:
+    """When a session last started: on this repository, or on any other the machine serves."""
+    moments = [0]
+    for path in (notes / "last-start", MACHINE_LAST_START):
+        try:
+            moments.append(int(path.read_text().split()[0]))
+        except OSError, ValueError, IndexError:
+            pass
+    return max(moments)
+
+
 def machine_wait(notes: Path) -> str | None:
     """Why the machine holds a start now, or None. Keep the pick's own resource checks too."""
     observed = observe_room(notes)
@@ -508,10 +523,7 @@ def machine_wait(notes: Path) -> str | None:
     since, moment = observed
     if moment - since < ROOM_SECONDS:
         return "memory and load have been under the ceilings for less than 10 minutes"
-    try:
-        last = int((notes / "last-start").read_text().split()[0])
-    except OSError, ValueError, IndexError:
-        last = 0
+    last = last_start(notes)
     if moment - last < QUIET_SECONDS:
         return "a session started in the last 5 minutes"
     return usage_wait(moment)

@@ -749,8 +749,9 @@ if [[ ${1:-} == codex && ${WORKFLOW_CODEX_BRIDGE:-} == 1 ]]; then
     mv "$temporary" "$notes/$name.codex-turn.json"
   rm -f "$temporary"
   if [[ -e $notes/$name.bridge-stopped ]] && bash "$here/bridge-empty" "$name"; then
-    tmux -L "$name" send-keys -t "=$name:" -l '__WORKFLOW_CODEX_TURN__' 2>/dev/null &&
-      tmux -L "$name" send-keys -t "=$name:" Enter 2>/dev/null || true
+    socket=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}$name
+    tmux -L "$socket" send-keys -t "=$socket:" -l '__WORKFLOW_CODEX_TURN__' 2>/dev/null &&
+      tmux -L "$socket" send-keys -t "=$socket:" Enter 2>/dev/null || true
   fi
   exit 0
 fi
