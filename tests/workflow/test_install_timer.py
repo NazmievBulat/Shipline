@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from workflow_harness import SCRIPTS, Workflow, install_shipline, make_workflow
+from workflow_harness import SCRIPTS, Workflow, install_shipline, make_workflow, neighbour
 
 
 @pytest.fixture
@@ -13,6 +13,10 @@ def workflow(workflow: Workflow) -> Workflow:
     """Installed from a Shipline checkout of its own, as a repository installs it."""
     install_shipline(workflow)
     return workflow
+
+
+# The repository's units, named after it on GitHub (`.github/runner/settings.sh`).
+_UNIT = "shipline-tick-example-org-example-app"
 
 
 def _units(workflow: Workflow) -> Path:
@@ -23,7 +27,7 @@ def test_the_service_runs_the_tick_of_the_main_checkout(workflow: Workflow) -> N
     done = workflow.run_script("install-timer")
 
     assert done.returncode == 0, done.stderr
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert "Type=oneshot" in service
     assert f"WorkingDirectory={workflow.repo}" in service
     assert f'Environment="SHIPLINE_REPO={workflow.repo}"' in service
@@ -36,7 +40,7 @@ def test_the_service_finds_the_same_programs_as_the_one_who_installed_it(
     """systemd gives a service a short `PATH` without `gh`, `claude` or the repository's tools."""
     workflow.run_script("install-timer")
 
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert f'Environment="PATH={workflow.env["PATH"]}"' in service
 
 
@@ -46,7 +50,7 @@ def test_the_service_looks_for_sessions_where_the_one_who_installed_it_keeps_the
     """Without it the tick would see no session and start a second worker for each draft."""
     workflow.run_script("install-timer")
 
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert f'Environment="TMUX_TMPDIR={workflow.env["TMUX_TMPDIR"]}"' in service
 
 
@@ -59,14 +63,14 @@ def test_the_service_names_no_folder_of_sockets_when_the_default_one_is_used(
 
     workflow.run_script("install-timer")
 
-    assert "TMUX_TMPDIR" not in (_units(workflow) / "workflow-tick.service").read_text()
+    assert "TMUX_TMPDIR" not in (_units(workflow) / f"{_UNIT}.service").read_text()
 
 
 def test_the_service_leaves_the_sessions_it_started_running(workflow: Workflow) -> None:
     """By default systemd ends every process a service leaves behind, the workers included."""
     workflow.run_script("install-timer")
 
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert "KillMode=process" in service
 
 
@@ -77,7 +81,7 @@ def test_the_service_tags_its_lines_with_the_identifier_the_journal_export_names
     find none of a child's lines that journald keeps without the unit's fields."""
     workflow.run_script("install-timer")
 
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert "SyslogIdentifier=tick" in service
     compare = SCRIPTS.parents[1] / "tools" / "compare-shadow"
     help_text = subprocess.run(
@@ -90,7 +94,7 @@ def test_the_service_tags_its_lines_with_the_identifier_the_journal_export_names
 def test_the_timer_fires_every_3_minutes(workflow: Workflow) -> None:
     workflow.run_script("install-timer")
 
-    timer = (_units(workflow) / "workflow-tick.timer").read_text().splitlines()
+    timer = (_units(workflow) / f"{_UNIT}.timer").read_text().splitlines()
     assert "OnCalendar=*:0/3" in timer
     assert "AccuracySec=10s" in timer
     assert "WantedBy=timers.target" in timer
@@ -101,7 +105,7 @@ def test_the_timer_is_loaded_and_switched_on(workflow: Workflow) -> None:
 
     assert workflow.calls("systemctl") == [
         "systemctl --user daemon-reload",
-        "systemctl --user enable --now workflow-tick.timer",
+        f"systemctl --user enable --now {_UNIT}.timer",
     ]
 
 
@@ -110,7 +114,7 @@ def test_the_units_go_where_the_owner_keeps_his_configuration(workflow: Workflow
 
     workflow.run_script("install-timer", env={"XDG_CONFIG_HOME": str(elsewhere)})
 
-    assert (elsewhere / "systemd" / "user" / "workflow-tick.timer").is_file()
+    assert (elsewhere / "systemd" / "user" / f"{_UNIT}.timer").is_file()
     assert not _units(workflow).exists()
 
 
@@ -120,7 +124,7 @@ def test_installing_from_a_worktree_still_points_at_the_main_checkout(workflow: 
     done = workflow.run_script("install-timer", cwd=worktree)
 
     assert done.returncode == 0, done.stderr
-    service = (_units(workflow) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text().splitlines()
     assert f"WorkingDirectory={workflow.repo}" in service
     assert f'Environment="SHIPLINE_REPO={workflow.repo}"' in service
 
@@ -189,7 +193,7 @@ def test_a_percent_sign_in_the_path_reaches_the_tick_as_it_is(workflow: Workflow
 
     workflow.run_script("install-timer", env={"PATH": path})
 
-    service = (_units(workflow) / "workflow-tick.service").read_text()
+    service = (_units(workflow) / f"{_UNIT}.service").read_text()
     assert ":/opt/100%%/bin" in service
 
 
@@ -201,7 +205,7 @@ _needs_systemd = pytest.mark.skipif(_ANALYZE is None, reason="systemd-analyze is
 @_needs_systemd
 def test_systemd_reads_the_timer_as_every_3_minutes(workflow: Workflow) -> None:
     workflow.run_script("install-timer")
-    timer = (_units(workflow) / "workflow-tick.timer").read_text().splitlines()
+    timer = (_units(workflow) / f"{_UNIT}.timer").read_text().splitlines()
     calendar = next(line for line in timer if line.startswith("OnCalendar=")).split("=", 1)[1]
 
     read = subprocess.run(
@@ -222,8 +226,8 @@ def test_systemd_finds_nothing_wrong_in_the_units(workflow: Workflow) -> None:
             str(_ANALYZE),
             "--user",
             "verify",
-            str(units / "workflow-tick.service"),
-            str(units / "workflow-tick.timer"),
+            str(units / f"{_UNIT}.service"),
+            str(units / f"{_UNIT}.timer"),
         ],
         capture_output=True,
         text=True,
@@ -235,7 +239,7 @@ def test_systemd_finds_nothing_wrong_in_the_units(workflow: Workflow) -> None:
     about_ours = [
         line
         for line in (read.stdout + read.stderr).splitlines()
-        if "workflow-tick" in line and "is not executable" not in line
+        if _UNIT in line and "is not executable" not in line
     ]
     assert about_ours == []
 
@@ -250,7 +254,7 @@ def test_a_checkout_in_a_folder_with_a_space_and_a_percent_sign_still_gets_its_t
     done = odd.run_script("install-timer")
 
     assert done.returncode == 0, done.stderr
-    service = (_units(odd) / "workflow-tick.service").read_text().splitlines()
+    service = (_units(odd) / f"{_UNIT}.service").read_text().splitlines()
     escaped = str(odd.repo).replace("%", "%%")
     launcher = str(odd.home).replace("%", "%%") + "/bin/shipline"
     assert f"WorkingDirectory={escaped}" in service
@@ -267,7 +271,7 @@ def test_systemd_finds_nothing_wrong_with_a_checkout_in_an_odd_folder(
     odd.run_script("install-timer")
 
     read = subprocess.run(
-        [str(_ANALYZE), "--user", "verify", str(_units(odd) / "workflow-tick.service")],
+        [str(_ANALYZE), "--user", "verify", str(_units(odd) / f"{_UNIT}.service")],
         capture_output=True,
         text=True,
         check=False,
@@ -276,6 +280,195 @@ def test_systemd_finds_nothing_wrong_with_a_checkout_in_an_odd_folder(
     about_ours = [
         line
         for line in (read.stdout + read.stderr).splitlines()
-        if "workflow-tick" in line and "is not executable" not in line
+        if _UNIT in line and "is not executable" not in line
     ]
     assert about_ours == []
+
+
+def _other(workflow: Workflow, programs_folder: Path) -> Workflow:
+    """A second repository on the same machine, installed from a Shipline checkout of its own."""
+    other = neighbour(workflow, workflow.root / "other", programs_folder)
+    install_shipline(other)
+    return other
+
+
+def _shipline_unit_of_before(workflow: Workflow) -> None:
+    """The units an older Shipline wrote for this repository: `workflow-tick`."""
+    units = _units(workflow)
+    units.mkdir(parents=True, exist_ok=True)
+    (units / "workflow-tick.service").write_text(
+        "[Service]\nType=oneshot\n"
+        f"WorkingDirectory={workflow.repo}\n"
+        f'Environment="SHIPLINE_REPO={workflow.repo}"\n'
+        f'ExecStart="{workflow.home}/bin/shipline" tick\n'
+    )
+    (units / "workflow-tick.timer").write_text("[Timer]\nOnCalendar=*:0/3\n")
+
+
+def test_a_second_repository_s_install_leaves_the_first_one_s_timer_alone(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    other = _other(workflow, programs_folder)
+    assert workflow.run_script("install-timer").returncode == 0
+    first = (_units(workflow) / f"{_UNIT}.service").read_text()
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (_units(workflow) / f"{_UNIT}.service").read_text() == first
+    assert (_units(workflow) / f"{_UNIT}.timer").is_file()
+    second = (_units(workflow) / "shipline-tick-example-org-other-app.service").read_text()
+    assert f'Environment="SHIPLINE_REPO={other.repo}"' in second.splitlines()
+    assert other.calls("systemctl") == [
+        "systemctl --user daemon-reload",
+        "systemctl --user enable --now shipline-tick-example-org-other-app.timer",
+    ]
+
+
+def test_an_installation_of_before_moves_to_the_new_names_without_a_gap(
+    workflow: Workflow,
+) -> None:
+    """The new timer runs before the old one stops, so no tick is missed between."""
+    _shipline_unit_of_before(workflow)
+
+    done = workflow.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.calls("systemctl") == [
+        "systemctl --user daemon-reload",
+        f"systemctl --user enable --now {_UNIT}.timer",
+        "systemctl --user disable --now workflow-tick.timer",
+        "systemctl --user daemon-reload",
+    ]
+    assert not (_units(workflow) / "workflow-tick.service").exists()
+    assert not (_units(workflow) / "workflow-tick.timer").exists()
+    assert (_units(workflow) / f"{_UNIT}.timer").is_file()
+    assert list(_units(workflow).glob("*.before-shipline")) == []
+
+
+def test_an_installation_of_before_keeps_working_until_it_is_installed_again(
+    workflow: Workflow,
+) -> None:
+    _shipline_unit_of_before(workflow)
+    before = (_units(workflow) / "workflow-tick.service").read_text()
+
+    done = workflow.shipline("tick")
+
+    assert done.returncode == 0, done.stderr
+    assert (_units(workflow) / "workflow-tick.service").read_text() == before
+    assert workflow.calls("systemctl") == []
+
+
+def test_the_units_of_before_of_another_repository_are_left_alone(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    other = _other(workflow, programs_folder)
+    _shipline_unit_of_before(workflow)
+    before = (_units(workflow) / "workflow-tick.service").read_text()
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (_units(workflow) / "workflow-tick.service").read_text() == before
+    assert "workflow-tick" not in "\n".join(other.calls("systemctl"))
+
+
+def test_a_new_installation_records_a_session_prefix_from_its_repository_s_name(
+    workflow: Workflow,
+) -> None:
+    done = workflow.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (workflow.repo / ".local/workflow/session-prefix").read_text() == "exampleapp\n"
+
+
+def test_an_installation_of_before_keeps_its_unprefixed_session_names(workflow: Workflow) -> None:
+    _shipline_unit_of_before(workflow)
+
+    workflow.run_script("install-timer")
+
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+
+
+def test_an_installation_that_has_run_here_before_keeps_its_unprefixed_session_names(
+    workflow: Workflow,
+) -> None:
+    (workflow.repo / ".local/workflow").mkdir(parents=True)
+
+    workflow.run_script("install-timer")
+
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+
+
+def test_a_session_prefix_named_in_shipline_json_is_not_recorded(workflow: Workflow) -> None:
+    config = workflow.repo / "shipline.json"
+    config.write_text(config.read_text().replace("{", '{"session_prefix": "app",', 1))
+
+    workflow.run_script("install-timer")
+
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+
+
+def test_a_second_repository_of_the_same_name_gets_a_prefix_of_its_own(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    other = neighbour(workflow, workflow.root / "other", programs_folder, "other-org/example-app")
+    install_shipline(other)
+    assert workflow.run_script("install-timer").returncode == 0
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
+
+
+def test_uninstall_switches_off_only_its_own_repository_s_timer(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    other = _other(workflow, programs_folder)
+    assert workflow.run_script("install-hooks").returncode == 0
+    assert workflow.run_script("install-timer").returncode == 0
+    assert other.run_script("install-timer").returncode == 0
+    settings = Path(workflow.env["HOME"]) / ".claude" / "settings.json"
+    hooks = settings.read_text()
+
+    done = other.shipline("uninstall", "--repo", str(other.repo), cwd=workflow.root)
+
+    assert done.returncode == 0, done.stderr
+    assert not (_units(workflow) / "shipline-tick-example-org-other-app.service").exists()
+    assert not (_units(workflow) / "shipline-tick-example-org-other-app.timer").exists()
+    assert (_units(workflow) / f"{_UNIT}.service").is_file()
+    assert (_units(workflow) / f"{_UNIT}.timer").is_file()
+    assert other.calls("systemctl")[-2:] == [
+        "systemctl --user disable --now shipline-tick-example-org-other-app.timer",
+        "systemctl --user daemon-reload",
+    ]
+    # The hooks serve the repository still installed.
+    assert settings.read_text() == hooks
+    assert (Path(workflow.env["HOME"]) / ".local/bin/shipline").is_symlink()
+
+
+def test_uninstall_of_the_last_repository_takes_the_hooks_off_too(workflow: Workflow) -> None:
+    assert workflow.run_script("install-hooks").returncode == 0
+    assert workflow.run_script("install-timer").returncode == 0
+
+    done = workflow.shipline("uninstall")
+
+    assert done.returncode == 0, done.stderr
+    assert not (_units(workflow) / f"{_UNIT}.service").exists()
+    settings = Path(workflow.env["HOME"]) / ".claude" / "settings.json"
+    assert "notify" not in settings.read_text()
+    assert not (Path(workflow.env["HOME"]) / ".local/bin/shipline").exists()
+
+
+def test_uninstall_takes_off_an_installation_of_before(workflow: Workflow) -> None:
+    _shipline_unit_of_before(workflow)
+
+    done = workflow.shipline("uninstall")
+
+    assert done.returncode == 0, done.stderr
+    assert not (_units(workflow) / "workflow-tick.service").exists()
+    assert workflow.calls("systemctl") == [
+        "systemctl --user disable --now workflow-tick.timer",
+        "systemctl --user daemon-reload",
+    ]

@@ -1112,6 +1112,35 @@ def make_workflow(tmp_path: Path, bin_folder: Path) -> Workflow:
     return made
 
 
+# What two repositories on one machine share: the owner's home, where `tmux` keeps its sockets,
+# and the machine's own figures.
+_MACHINE = (
+    "HOME",
+    "TMUX_TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "WORKFLOW_CGROUP_ROOT",
+    "WORKFLOW_PROC_ROOT",
+    "WORKFLOW_PRESSURE_FILE",
+    "WORKFLOW_SWAPS_FILE",
+    "WORKFLOW_LOADAVG_FILE",
+    "WORKFLOW_CLAUDE_TMP_ROOT",
+)
+
+
+def neighbour(
+    made: Workflow, root: Path, bin_folder: Path, repository: str = "example-org/other-app"
+) -> Workflow:
+    """A second repository on the machine of `made`: a checkout, an origin and stand-ins of its
+    own (`bin_folder`), the same home, sockets and machine. GitHub knows it as `repository`."""
+    other = make_workflow(root, bin_folder)
+    for key in _MACHINE:
+        other.env[key] = made.env[key]
+    (other.repo / ".github" / "runner" / "settings.sh").write_text(f"repository={repository}\n")
+    other.git("commit", "--quiet", "-am", "chore: another repository")
+    other.git("push", "--quiet", "origin", "main")
+    return other
+
+
 def install_shipline(made: Workflow) -> Path:
     """Keeps Shipline apart from the repository: a checkout of its own, `shipline` in the test's
     folder, holding `bin/shipline` and the scripts the repository held, and a repository that

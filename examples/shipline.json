@@ -184,6 +184,7 @@
     "planner_label": "example-app-home-planner",
     "prefix": "example-app"
   },
+  "session_prefix": "exampleapp",
   "state_folder": ".local/shipline",
   "ticket_repository": "example-org/example-tool",
   "workflows": {

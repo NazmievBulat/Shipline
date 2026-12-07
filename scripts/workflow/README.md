@@ -252,6 +252,7 @@ installation folder, even if the checkout has a file of the same name.
 | `runner.labels` | names | The runner labels eligible for failed-job reruns; derived from the base label when omitted. | `[]` |
 | `runner.planner_label` | name | The planner runner label; derived as `<label>-planner` when omitted. | none |
 | `runner.prefix` | name | The word naming runner images, services, network and containers; omitted means no runner figures. | none |
+| `session_prefix` | session-prefix | The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none. | none |
 | `state_folder` | name | The folder of workflow notes in the main checkout and each worktree. | `".local/workflow"` |
 | `ticket_repository` | repository | An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old. | none |
 | `workflows.ci` | name | The CI workflow file under .github/workflows/. | `"ci.yml"` |

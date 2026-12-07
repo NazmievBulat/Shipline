@@ -5,15 +5,28 @@
 #
 #   shipline install-timer
 #
-# Writes a systemd user service and timer, `workflow-tick`, that run `shipline tick` of this
-# Shipline checkout on the repository's main checkout every 3 minutes, points the link
-# `~/.local/bin/shipline` at that launcher (`launcher-link`), and creates the labels `workflow`
-# and `audited` on GitHub when they are missing. Units it replaces that were not Shipline's are
-# kept beside them as `*.before-shipline`: `shipline uninstall` puts them back.
+# Writes a systemd user service and timer, `shipline-tick-<owner>-<name>` after the repository on
+# GitHub, that run `shipline tick` of this Shipline checkout on the repository's main checkout
+# every 3 minutes, points the link `~/.local/bin/shipline` at that launcher (`launcher-link`), and
+# creates the labels `workflow` and `audited` on GitHub when they are missing. One machine serves
+# several repositories this way: each has units of its own, and an install leaves the others'
+# alone.
 #
-#   systemctl --user list-timers workflow-tick.timer     when it runs next
-#   journalctl --user -u workflow-tick.service           what each tick did
-#   systemctl --user disable --now workflow-tick.timer   switch it off
+# An installation from before, whose units are named `workflow-tick` and run this repository,
+# moves to the new names: the new timer is switched on before the old one is switched off and
+# removed, so no tick is missed (the tick's own lock keeps two from running at once). Units of
+# that name that were not Shipline's are kept beside them as `*.before-shipline`, and `shipline
+# uninstall` puts them back. `workflow-tick` units of another repository are left alone.
+#
+# A new installation gets a session prefix: the word, derived from the repository's name, that
+# begins the names of its sessions (`exampleapp-ticket-4`), so that two repositories' `ticket-4`
+# run side by side. It is recorded in the state folder of the main checkout (`session-prefix`),
+# unless `session_prefix` in shipline.json names one. An installation from before keeps its
+# unprefixed names, so no running session is lost.
+#
+#   systemctl --user list-timers 'shipline-tick-*'           when each runs next
+#   journalctl --user -u shipline-tick-<owner>-<name>        what each tick did
+#   shipline uninstall                                       switch this repository's off
 set -euo pipefail
 
 # How long one call to GitHub may take.
@@ -27,6 +40,12 @@ remember_config
 config=$(python3 "$here/workflow_config.py" shell)
 eval "$config"
 main=$SHIPLINE_REPO
+[[ -n $SHIPLINE_REPOSITORY ]] || {
+  echo "cannot tell which repository on GitHub $main is: name it as repository in shipline.json; nothing was installed" >&2
+  exit 1
+}
+# The units of this repository, named after it on GitHub; systemd takes its letters as they are.
+unit=shipline-tick-${SHIPLINE_REPOSITORY//\//-}
 # The runner's installer of the shared GitHub budget's `gh`, where the repository holds one.
 budget_installer=$main/.github/runner/install-github-budget.sh
 if [[ -f $budget_installer ]]; then
@@ -49,11 +68,40 @@ create_label "$SHIPLINE_LABEL_WORKFLOW" 1D76DB "Picked up by the workflow: gets 
 create_label "$SHIPLINE_LABEL_AUDITED" 0E8A16 "Its audit left nothing open"
 
 mkdir -p "$units"
-# Units written by a copy of the scripts in the repository's tree are kept as they were, once.
-if [[ -e $units/workflow-tick.service ]] && ! grep -q '/bin/shipline" tick$' "$units/workflow-tick.service"; then
-  for unit in workflow-tick.service workflow-tick.timer; do
-    [[ ! -e $units/$unit || -e $units/$unit.before-shipline ]] || cp -p "$units/$unit" "$units/$unit.before-shipline"
+escaped=${main//%/%%}
+# The units of before, `workflow-tick`, when they run this repository's tick: Shipline's own,
+# which move to the new names, or the repository's own copy of the scripts', which are kept as
+# they were, once, for `uninstall`. Those of another repository stay as they are.
+legacy=""
+if [[ -e $units/workflow-tick.service ]]; then
+  if grep -q '/bin/shipline" tick$' "$units/workflow-tick.service"; then
+    ! grep -qxF "Environment=\"SHIPLINE_REPO=$escaped\"" "$units/workflow-tick.service" || legacy=shipline
+  elif grep -qxF "WorkingDirectory=$escaped" "$units/workflow-tick.service"; then
+    legacy=own
+    for old in workflow-tick.service workflow-tick.timer; do
+      [[ ! -e $units/$old || -e $units/$old.before-shipline ]] || cp -p "$units/$old" "$units/$old.before-shipline"
+    done
+  fi
+fi
+
+# A new installation's session prefix: none of before ran here, and nothing names one.
+if [[ -z $legacy && ! -e $main/$SHIPLINE_STATE_FOLDER && $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]]; then
+  # The prefixes of the other installations on this machine, so this one differs from them.
+  taken=()
+  for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
+    [[ -e $other && $other != "$units/$unit.service" ]] || continue
+    repo=$(sed -n 's/^Environment="SHIPLINE_REPO=\(.*\)"$/\1/p' "$other" | head -n 1)
+    repo=${repo//%%/%}
+    [[ -n $repo && $repo != "$main" ]] || continue
+    word=$(SHIPLINE_REPO=$repo python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null |
+      sed -n "s/^SHIPLINE_SESSION_PREFIX=//p") || word=""
+    word=${word//\'/}
+    [[ -z $word ]] || taken+=("$word")
   done
+  prefix=$(python3 "$here/workflow_config.py" derive-session-prefix "$SHIPLINE_REPOSITORY" "${taken[@]}")
+  mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
+  printf '%s\n' "$prefix" >"$main/$SHIPLINE_STATE_FOLDER/session-prefix"
+  echo "the sessions of $SHIPLINE_REPOSITORY are named $prefix-ticket-N and so on"
 fi
 
 # systemd gives a service a short PATH. The tick needs the one that finds `gh`, `tmux`,
@@ -70,11 +118,10 @@ fi
 # The paths of the checkouts are written so that systemd reads them as they are: a `%` doubled,
 # and in the command also a `\$` doubled and quotation marks around a path that may hold a
 # space. The repository is named to the tick, not only its folder.
-escaped=${main//%/%%}
 escaped_launcher=${launcher//%/%%}
 # Its lines are tagged `tick`, not `shipline` after the launcher: `journalctl -t tick` then
 # finds the ones journald keeps without the unit's fields, as a child's that ended first.
-cat >"$units/workflow-tick.service" <<UNIT
+cat >"$units/$unit.service" <<UNIT
 [Unit]
 Description=Workflow tick: starts workers, squeezes idle sessions, removes what is finished
 
@@ -90,7 +137,7 @@ SyslogIdentifier=tick
 KillMode=process
 UNIT
 
-cat >"$units/workflow-tick.timer" <<UNIT
+cat >"$units/$unit.timer" <<UNIT
 [Unit]
 Description=Runs the workflow tick every 3 minutes
 
@@ -104,6 +151,13 @@ WantedBy=timers.target
 UNIT
 
 systemctl --user daemon-reload
-systemctl --user enable --now workflow-tick.timer
+systemctl --user enable --now "$unit.timer"
+# Only now that the new timer runs does the one of before stop: no tick is missed between.
+if [[ -n $legacy ]]; then
+  systemctl --user disable --now workflow-tick.timer
+  rm -f "$units/workflow-tick.service" "$units/workflow-tick.timer"
+  systemctl --user daemon-reload
+  echo "workflow-tick of $main is now $unit"
+fi
 link_launcher
-echo "workflow-tick runs $launcher tick on $main every 3 minutes"
+echo "$unit runs $launcher tick on $main every 3 minutes"
