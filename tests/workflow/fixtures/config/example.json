@@ -155,6 +155,8 @@
     "cloud_sessions": 20,
     "codex_workers": 8,
     "cloud_starts_per_tick": 6,
+    "merge_fast_lane": true,
+    "merge_window": 4,
     "cloud_pre_push": {
       "suites": {
         "server": {
