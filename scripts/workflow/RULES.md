@@ -755,10 +755,11 @@ percent signs; distinct test ids therefore remain distinct groups.
    cannot read without asking, it leaves out and names in the report.
 2. It reads, for the days its sentence names: the day's metrics report,
    `.local/analyses/metrics-<date>.md` in the main checkout, and last week's for comparison;
-   the wake log, `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation whose sessions carry a prefix), and the metrics log beside it; the
-   tick's log (`journalctl --user -u workflow-tick`; `shipline-tick-<owner>-<name>` for an
-   installation whose sessions carry a prefix); the gate's refusals and hand-backs and the
-   tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
+   the wake log, `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation
+   whose sessions carry a prefix), and the metrics log beside it; the tick's log
+   (`journalctl --user -u workflow-tick`; `shipline-tick-<owner>-<name>` for an installation
+   whose sessions carry a prefix, or one installed again since); the gate's refusals and
+   hand-backs and the tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
    their pull requests' comments and reviews show them (`gh`, reading only); and the earlier
    analyses and `.local/analyses/declined-proposals.md` in the main checkout. It computes no
    numbers of its own: every number it gives is the metrics report's,
