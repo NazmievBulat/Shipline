@@ -59,6 +59,8 @@ _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 MOST_MINUTES = 24 * 60
 # The most sessions or workers a count of `shipline.json` names.
 MOST_COUNT = 1000
+# The most prefixes a merge train tests at once (`merge_window`): each holds runners.
+MOST_WINDOW = 32
 # The keys of one machine.
 MACHINE_KEYS = ("name", "address")
 
@@ -579,7 +581,9 @@ class Config:
     labels: Labels = section(position=7)
     machines: tuple[Machine, ...] = option('machines', [], 'Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine.', example=[{'name': 'this machine'}, {'name': 'runner-1', 'address': 'runner@runner-1.example'}], position=11)
     merge: Merge = section(position=9)
+    merge_fast_lane: bool = option('switch', True, 'Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off.', example=True, position=30)
     merge_train: MergeTrain = section(position=17)
+    merge_window: int = option('window', 4, 'How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch.', example=4, position=31)
     parity: Parity = section(position=10)
     refresh: Refresh = section(position=3)
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
@@ -867,6 +871,20 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
             if type(value) is not int or not 0 <= value <= MOST_MINUTES:
                 raise ConfigError(
                     f"{FILE}: {name} must be a whole number from 0 to {MOST_MINUTES}, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "switch":
+            value = given[key]
+            if type(value) is not bool:
+                raise ConfigError(f"{FILE}: {name} must be true or false, not {json.dumps(value)}")
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "window":
+            value = given[key]
+            # `true` is an int to Python, and no window.
+            if type(value) is not int or not 1 <= value <= MOST_WINDOW:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 1 to {MOST_WINDOW}, "
                     f"not {json.dumps(value)}"
                 )
             merged[key] = value

@@ -287,7 +287,9 @@ installation folder, even if the checkout has a file of the same name.
 | `labels.workflow` | name | The label that starts a ticket. | `"workflow"` |
 | `machines` | machines | Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine. | `[]` |
 | `merge.scratch_prefix` | name | The beginning of scratch branch names for tested merge prefixes, ended by - or /. | `"workflow/merge-batch-"` |
+| `merge_fast_lane` | switch | Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off. | `true` |
 | `merge_train.queued_limit_minutes` | minutes | Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check. | `20` |
+| `merge_window` | window | How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch. | `4` |
 | `parity.known` | name | The expected differences file read by tools/parity; @install/ requires an installation folder. | none |
 | `parity.runner_tests` | name | The runner tests folder compared by tools/parity. | `"tests/runner"` |
 | `parity.workflow_tests` | name | The workflow tests folder compared by tools/parity. | `"tests/workflow"` |

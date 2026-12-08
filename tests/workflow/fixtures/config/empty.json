@@ -94,6 +94,8 @@
     "cloud_wake_after_minutes": 30,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "merge_fast_lane": true,
+    "merge_window": 4,
     "cloud_pre_push": {
       "suites": {}
     },
