@@ -111,6 +111,7 @@ _DEFAULTS = {
     "cloud_wake_after_minutes": 30,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "cloud_starts_per_tick": 6,
     # No hot paths, and the conflict reviewer of today.
     "hot_paths": [],
     "conflict_review": None,
@@ -512,6 +513,14 @@ def test_the_cloud_and_codex_counts_are_whole_numbers(tmp_path: Path, count: int
     config = workflow_config.load(repo)
 
     assert (config.cloud_sessions, config.codex_workers) == (count, count)
+
+
+@pytest.mark.parametrize("count", [0, 1, 1000])
+def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"cloud_starts_per_tick": count})
+
+    assert workflow_config.load(repo).cloud_starts_per_tick == count
 
 
 @pytest.mark.parametrize("minutes", [0, 45])
@@ -1133,6 +1142,10 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"codex_workers": -1}', "codex_workers"),
         ('{"codex_workers": false}', "codex_workers"),
         ('{"codex_workers": 1001}', "codex_workers"),
+        ('{"cloud_starts_per_tick": "6"}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": -1}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": true}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": 1001}', "cloud_starts_per_tick"),
     ],
 )
 def test_a_file_that_cannot_be_read_is_refused_by_name(
@@ -2470,7 +2483,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
                              area_settings={"phone": {"FEATURE_EXAMPLE": "on"}})
     original["ticket_repository"] = "example-org/example-tool"
     original["session_prefix"] = "exampleapp"
-    original.update(cloud_sessions=20, codex_workers=8)
+    original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)

@@ -373,7 +373,9 @@ tickets stay with local Claude. A `cloud-built-N` marker keeps sent-back cloud t
 the cloud for fix rounds, with those same exclusions. Reviewers stay local, except under the
 worker program `auto` below.
 The tick starts no cloud worker above 85% of the 5-hour window unless it resets within an
-hour; unread usage waits too. Cloud starts do not wait for local memory or load.
+hour; unread usage waits too. Cloud starts do not wait for local memory or load, and the
+tick's own ticket starts that go to the cloud are paced by the cloud's room (see the
+orchestrator's rule on starting a draft ticket).
 
 Failed launches keep their reservation and are named once in the wake. A later tick retries
 only a launch confirmed not to have invoked Claude. For a missing View address after Claude
@@ -1145,9 +1147,17 @@ The orchestrator session does what needs judgment:
   (`hot_paths`) also waits while another ticket matching the same one runs, a pull request
   waiting in the merge train counting as running then, with or without a session; the wake
   says so as `<N> waits: hot path <path> with <M>`. It gets the label `workflow`,
-  and the worker starts as for any labelled draft. At most one a tick, and only when memory
-  and the load have been under the ceilings of `session start` for 10 minutes, nothing started
-  in the last 5, and the 5-hour usage window allows starts (as in the check-in rule below).
+  and the worker starts as for any labelled draft. A start on the machine goes at most one a
+  tick, and only when memory and the load have been under the ceilings of `session start` for
+  10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
+  the check-in rule below). A start that goes to the cloud (under `cloud`, or under `auto`
+  while the cloud has room, by the same routing as the worker start) waits for none of the
+  machine's ceilings and not for the 5 minutes: only for room in the cloud, as `auto` measures
+  it, and for the usage window. One tick makes several, up to the room left and at most
+  `cloud_starts_per_tick` of `shipline.json` (6 by default), in the same order; each started
+  ticket holds the later ones by its files and hot paths as a running one does, and a ticket
+  the machine holds does not hold a later one that goes to the cloud. A cloud start is no last
+  start for the machine.
 - The files of a ticket are in `.local/workflow/files-N` of the main checkout, one path a
   line; `shipline ticket-files N` prints them. They are the diff's when the ticket
   has a real diff, the list under a `Files` heading of its description when it has one, and
@@ -1161,7 +1171,10 @@ The orchestrator session does what needs judgment:
   when asked, from `gh pr list --draft --json number,title,labels`, and starts one at once
   when he says so, with `shipline decide start N --owner "<his words>"`.
   The wake's check-in tells it what started and why the next one waits
-  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change,
+  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change:
+  how many the cloud started (`started 3 in the cloud: 608 (priority high), ...`) and why the
+  next cloud start waits (`611 waits: the cloud (6 cloud starts a tick at most)`, `(no room in
+  the cloud)` or `(the 5-hour usage window)`),
   and from the decision records each held ticket with its reason and age, and the answers
   given and starts refused since the last check-in.
 - A session listed as `limit` is stopped on the usage limit. It is reported as that, never as

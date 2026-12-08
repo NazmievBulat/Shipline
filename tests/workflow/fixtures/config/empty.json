@@ -94,6 +94,7 @@
     "cloud_wake_after_minutes": 30,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "cloud_starts_per_tick": 6,
     "cloud_pre_push": {
       "suites": {}
     },
