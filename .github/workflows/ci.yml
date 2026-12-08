@@ -101,9 +101,11 @@ jobs:
             # tests/runner/test_rendering.py: 0.68s
             # tests/workflow/test_break_123.py: not yet measured
             # tests/workflow/test_break_126.py: not yet measured
+            # tests/workflow/test_break_129.py: not yet measured
             # tests/workflow/test_break_93.py: not yet measured
             # tests/workflow/test_decisions.py: 63.50s
             # tests/workflow/test_flow_page.py: 31.79s
+            # tests/workflow/test_load_trial.py: not yet measured
             # tests/workflow/test_several_repositories.py: not yet measured
             # tests/workflow/test_tick_waits.py: 2358.78s
             # tests/workflow/test_tmp_slots.py: 20.26s
@@ -112,9 +114,11 @@ jobs:
               tests/runner/test_rendering.py
               tests/workflow/test_break_123.py
               tests/workflow/test_break_126.py
+              tests/workflow/test_break_129.py
               tests/workflow/test_break_93.py
               tests/workflow/test_decisions.py
               tests/workflow/test_flow_page.py
+              tests/workflow/test_load_trial.py
               tests/workflow/test_several_repositories.py
               tests/workflow/test_tick_waits.py
               tests/workflow/test_tmp_slots.py

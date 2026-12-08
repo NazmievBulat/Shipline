@@ -14,6 +14,9 @@
 # share a kept answer and a request pause in the main checkout's configured state folder.
 # Fails, printing nothing, when neither the status line nor a recent kept answer is usable.
 #
+# A kept file that says `"fixed": true` holds figures no one measures, as a load trial's
+# stand-in usage: they hold at any age, and Anthropic is never asked in their place.
+#
 # `curl`, `jq` and `date` are found on the PATH, and the paths below can be pointed elsewhere,
 # so a test can replace all of them.
 set -uo pipefail
@@ -61,6 +64,10 @@ lines_of() {
 
 from_cache() {
   local changed
+  if jq -e '.fixed == true' "$CACHE" >/dev/null 2>&1; then
+    lines_of "$(<"$CACHE")"
+    exit
+  fi
   changed=$(date -r "$CACHE" +%s 2>/dev/null) || return 1
   ((NOW - changed <= FRESH_SECONDS)) || return 1
   lines_of "$(<"$CACHE")"
