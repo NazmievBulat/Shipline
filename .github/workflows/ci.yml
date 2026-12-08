@@ -175,6 +175,7 @@ jobs:
               tests/workflow/test_break_105_queue_recovery.py
               tests/workflow/test_install_hooks.py
               tests/workflow/test_merge_driver.py
+              tests/workflow/test_merge_fast_lane.py
               tests/workflow/test_merge_train_metrics.py
               tests/workflow/test_merge_when_current.py
               tests/workflow/test_review_effort.py

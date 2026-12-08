@@ -142,9 +142,11 @@
   "merge": {
     "scratch_prefix": "workflow/merge-batch-"
   },
+  "merge_fast_lane": true,
   "merge_train": {
     "queued_limit_minutes": 20
   },
+  "merge_window": 4,
   "parity": {
     "known": "tools/shipline/parity-known.txt",
     "runner_tests": "tools/runner/tests",
