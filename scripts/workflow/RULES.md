@@ -1157,7 +1157,9 @@ The orchestrator session does what needs judgment:
   `cloud_starts_per_tick` of `shipline.json` (6 by default), in the same order; each started
   ticket holds the later ones by its files and hot paths as a running one does, and a ticket
   the machine holds does not hold a later one that goes to the cloud. A cloud start is no last
-  start for the machine.
+  start for the machine. Until its worker starts it holds its place in the cloud; if that start
+  would go to the machine after all (the cloud filled, or its screen check changed), it waits
+  for the machine's pacing like any start on the machine, so at most one such a tick.
 - The files of a ticket are in `.local/workflow/files-N` of the main checkout, one path a
   line; `shipline ticket-files N` prints them. They are the diff's when the ticket
   has a real diff, the list under a `Files` heading of its description when it has one, and

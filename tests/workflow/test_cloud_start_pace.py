@@ -448,3 +448,210 @@ def test_a_tick_tells_the_pick_how_many_codex_workers_run(workflow: Workflow) ->
     assert done.returncode == 0, done.stdout + done.stderr
     assert _labelled(workflow) == ["7"]
     assert "started 1 in the cloud: 7 (priority medium)" in _told(workflow)
+
+
+# What the pick sent to the cloud.
+
+
+def test_the_pick_marks_its_cloud_starts_only(workflow: Workflow) -> None:
+    _model(workflow)
+    _ticket(workflow, 7, "web")
+    _backend(workflow, 9, "scripts")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _pick(workflow, moment, "cloud")
+
+    assert _labelled(workflow) == ["7", "9"]
+    assert (_notes(workflow) / "cloud-pick-9").exists()
+    assert not (_notes(workflow) / "cloud-pick-7").exists()
+
+
+def test_a_cloud_start_not_made_yet_takes_its_place(workflow: Workflow) -> None:
+    """A draft the pick sent to the cloud whose worker has not started holds a place."""
+    _model(workflow)
+    _settings(workflow, cloud_sessions=2)
+    _ticket(workflow, 6, "elsewhere", labels=("workflow",))
+    (_notes(workflow) / "cloud-pick-6").touch()
+    _backend(workflow, 7, "web")
+    _backend(workflow, 8, "src")
+    moment = _start_now()
+
+    _pick(workflow, moment, "cloud")
+
+    assert _labelled(workflow) == ["7"]
+    assert "8 waits: the cloud (no room in the cloud)" in _told(workflow)
+
+
+def test_a_mark_whose_worker_started_is_cleared(workflow: Workflow) -> None:
+    _model(workflow)
+    moment = _start_now()
+    _in_flight(workflow, 6, moment)
+    (_notes(workflow) / "cloud-pick-6").touch()
+    _backend(workflow, 7, "web")
+
+    _pick(workflow, moment, "cloud")
+
+    assert not (_notes(workflow) / "cloud-pick-6").exists()
+    assert _labelled(workflow) == ["7"]
+
+
+def _sent_to_the_cloud(workflow: Workflow, number: int, path: str) -> None:
+    """A screen-work draft the pick labelled for the cloud; its worker has not started."""
+    _ticket(workflow, number, path, labels=("workflow",))
+    (_notes(workflow) / f"cloud-pick-{number}").touch()
+
+
+def test_a_cloud_start_that_turns_local_waits_for_the_machine(workflow: Workflow) -> None:
+    """The cloud filled before the worker start: the start goes to the machine only by the
+    machine's pacing."""
+    _model(workflow)
+    _settings(workflow, cloud_sessions=1)
+    moment = _start_now()
+    _in_flight(workflow, 5, moment)
+    _sent_to_the_cloud(workflow, 7, "web")
+    workflow.loadavg_file.write_text(_OVERLOADED)
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto", "WORKFLOW_NOW": str(moment)}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("ticket-7")
+    assert "7 waits: memory or load is over the ceilings" in done.stdout
+    assert (_notes(workflow) / "cloud-pick-7").exists()
+
+
+def test_cloud_starts_that_turn_local_start_one_a_tick(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, cloud_sessions=1)
+    moment = _start_now()
+    _in_flight(workflow, 5, moment)
+    _sent_to_the_cloud(workflow, 7, "web")
+    _sent_to_the_cloud(workflow, 8, "src")
+    _room_since(workflow, moment)
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto", "WORKFLOW_NOW": str(moment)}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("ticket-7")
+    assert not workflow.is_running("ticket-8")
+    assert "8 waits: a session started in the last 5 minutes" in done.stdout
+    assert not (_notes(workflow) / "cloud-pick-7").exists()
+    assert (_notes(workflow) / "cloud-pick-8").exists()
+
+
+def test_a_cloud_start_clears_its_mark(workflow: Workflow) -> None:
+    _model(workflow)
+    moment = _start_now()
+    _sent_to_the_cloud(workflow, 7, "web")
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto", "WORKFLOW_NOW": str(moment)}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (_notes(workflow) / "cloud-7").exists()
+    assert not (_notes(workflow) / "cloud-pick-7").exists()
+
+
+# The route as the worker start will take it.
+
+
+def _diff_checks(workflow: Workflow, number: int) -> int:
+    return len(workflow.calls(f"gh pr diff {number} "))
+
+
+def test_the_screen_check_is_kept_until_the_description_changes(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, cloud_sessions=1)
+    moment = _start_now()
+    _in_flight(workflow, 5, moment)
+    _backend(workflow, 7, "web")
+
+    _pick(workflow, moment, "cloud")
+    _pick(workflow, moment + 180, "cloud")
+    assert _diff_checks(workflow, 7) == 1
+
+    (workflow.state / "body-7").write_text(
+        "Change TICKET-7 in the backend scripts, again.\n\n## Files\n\nweb\n"
+    )
+    _pick(workflow, moment + 360, "cloud")
+    assert _diff_checks(workflow, 7) == 2
+
+
+def test_a_screen_check_that_failed_is_not_kept(workflow: Workflow) -> None:
+    _model(workflow)
+    _backend(workflow, 7, "web")
+    (workflow.state / "fail-diff-7").touch()
+    moment = _start_now()
+    _room_since(workflow, moment)
+    workflow.loadavg_file.write_text(_OVERLOADED)
+
+    printed = _pick(workflow, moment, "cloud")
+
+    # As the tick reads a failed check: the work stays with Claude, on the machine.
+    assert _labelled(workflow) == []
+    assert "7 waits: memory or load is over the ceilings" in printed
+    assert not (_notes(workflow) / "route-7").exists()
+
+
+@pytest.mark.parametrize(
+    ("program", "recorded", "cloud"),
+    [("auto", "claude", False), ("claude", "cloud", True), ("cloud", "codex", False)],
+)
+def test_a_recorded_program_routes_the_start(
+    workflow: Workflow, program: str, recorded: str, cloud: bool
+) -> None:
+    _model(workflow)
+    _backend(workflow, 7, "web")
+    (_notes(workflow) / "worker-program-7").write_text(f"{recorded}\n")
+    moment = _start_now()
+    workflow.loadavg_file.write_text(_OVERLOADED)
+
+    _pick(workflow, moment, program, codex_running=8)
+
+    assert _labelled(workflow) == (["7"] if cloud else [])
+
+
+@pytest.mark.parametrize(("marker", "cloud"), [("cloud-built", True), ("codex-built", False)])
+def test_a_fix_round_marker_routes_the_start(
+    workflow: Workflow, marker: str, cloud: bool
+) -> None:
+    _model(workflow)
+    _backend(workflow, 7, "web")
+    (_notes(workflow) / f"{marker}-7").touch()
+    moment = _start_now()
+    workflow.loadavg_file.write_text(_OVERLOADED)
+
+    _pick(workflow, moment, "cloud" if marker == "codex-built" else "claude")
+
+    assert _labelled(workflow) == (["7"] if cloud else [])
+
+
+def test_under_auto_a_ticket_moved_to_the_machine_keeps_its_pacing(workflow: Workflow) -> None:
+    _model(workflow)
+    _ticket(workflow, 7, "web")
+    (_notes(workflow) / "cloud-moved-7-100").write_text(json.dumps({"role": "worker"}) + "\n")
+    moment = _start_now()
+    workflow.loadavg_file.write_text(_OVERLOADED)
+
+    printed = _pick(workflow, moment, "auto")
+
+    assert _labelled(workflow) == []
+    assert "7 waits: memory or load is over the ceilings" in printed
+
+
+def test_after_a_start_on_the_machine_later_waits_are_not_told(workflow: Workflow) -> None:
+    """Without a ticket for the cloud, the wake hears what it heard before."""
+    _model(workflow)
+    _ticket(workflow, 6, "src", labels=("workflow",))
+    workflow.running("ticket-6")
+    _ticket(workflow, 7, "web")
+    _ticket(workflow, 8, "src/app.py")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _pick(workflow, moment, "claude")
+
+    assert _labelled(workflow) == ["7"]
+    assert _told(workflow) == ["started 7 (priority medium)"]

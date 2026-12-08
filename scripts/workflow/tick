@@ -2118,6 +2118,17 @@ release_refused() {
   python3 -B "$here/cloud_workers.py" release "$main" "$1" 9>&-
 }
 
+# A draft the pick sent to the cloud (`cloud-pick-N`) whose start would go to the machine after
+# all, the cloud having filled or its screen check having changed since: it starts only as the
+# pick's own start on the machine would, by the machine's pacing, and so at most one a tick.
+paced_if_picked() {
+  local reason
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || return 0
+  reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" 9>&-) && return 0
+  echo "$1 waits: ${reason:-the machine could not be looked at}"
+  return 1
+}
+
 # Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
 # (`cloud_workers.py route`). Its kind is worker or review.
 auto_route() {
@@ -2234,11 +2245,13 @@ while read -r number draft base; do
         ;;
       codex)
         ((local_starts_held == 0)) || continue
+        paced_if_picked "$number" || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number" medium codex
         ;;
       claude)
         ((local_starts_held == 0)) || continue
+        paced_if_picked "$number" || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number"
         ;;
@@ -2250,6 +2263,8 @@ while read -r number draft base; do
     started=$?
     ((started == 0)) || tick_failed
     ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
+    # Started: the pick's mark of a cloud start has done its work.
+    ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == true ]]; then
     # A reservation, a recorded program or a fix-round marker holds even after the default
     # changes. Both alternative programs share the conservative screen routing.
@@ -2258,14 +2273,17 @@ while read -r number draft base; do
       session start worker "$number" medium cloud
     elif codex_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
       ((local_starts_held == 0)) || continue
+      paced_if_picked "$number" || continue
       session start worker "$number" medium codex
     else
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] || continue
       ((local_starts_held == 0)) || continue
+      paced_if_picked "$number" || continue
       session start worker "$number"
     fi
     started=$?
     ((started == 0)) || tick_failed
+    ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
     reviewer=""
