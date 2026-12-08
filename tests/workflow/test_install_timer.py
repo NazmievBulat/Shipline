@@ -400,6 +400,20 @@ def test_an_installation_that_has_run_here_before_keeps_its_unprefixed_session_n
     assert not (workflow.repo / ".local/workflow/session-prefix").exists()
 
 
+def test_an_installation_whose_sessions_have_worktrees_keeps_its_unprefixed_session_names(
+    workflow: Workflow,
+) -> None:
+    """A session that runs from a worktree keeps its name, and the installation still sees it."""
+    workflow.add_worktree(7)
+    workflow.running("ticket-7")
+
+    workflow.run_script("install-timer")
+
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+    listed = workflow.run("list")
+    assert [line.split()[0] for line in listed.stdout.splitlines()] == ["ticket-7"]
+
+
 def test_a_session_prefix_named_in_shipline_json_is_not_recorded(workflow: Workflow) -> None:
     config = workflow.repo / "shipline.json"
     config.write_text(config.read_text().replace("{", '{"session_prefix": "app",', 1))

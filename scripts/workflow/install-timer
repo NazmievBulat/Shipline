@@ -84,8 +84,10 @@ if [[ -e $units/workflow-tick.service ]]; then
   fi
 fi
 
-# A new installation's session prefix: none of before ran here, and nothing names one.
-if [[ -z $legacy && ! -e $main/$SHIPLINE_STATE_FOLDER && $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]]; then
+# A new installation's session prefix: none of before ran here (no timer of before, no notes in
+# the main checkout, no worktree a session ran in), and nothing names one.
+if [[ -z $legacy && ! -e $main/$SHIPLINE_STATE_FOLDER && ! -e $main/.claude/worktrees &&
+      $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]]; then
   # The prefixes of the other installations on this machine, so this one differs from them.
   taken=()
   for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
