@@ -409,8 +409,10 @@ class Train:
         sessions = {
             fields[0]: fields[1]
             for line in command("bash", str(HERE / "session"), "list").stdout.splitlines()
-            # The cloud's places under `auto`, which `session list` ends with, is no session.
+            # The cloud's places and the allowances under `auto`, which `session list` ends
+            # with, are no session.
             if len(fields := line.split()) >= 2 and fields[0] != "cloud-places"
+            and not fields[0].startswith("allowance-")
         }
         self.unavailable = []
         health_file = self.path.parent / "main-status"

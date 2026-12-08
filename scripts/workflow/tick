@@ -2116,15 +2116,46 @@ release_refused() {
   python3 -B "$here/cloud_workers.py" release "$main" "$1" 9>&-
 }
 
+# The program that built ticket N's last round, by the newest of its markers: claude (local or in
+# the cloud), codex, or - before any.
+builder_of() {
+  local notes=$main/$SHIPLINE_STATE_FOLDER marker newest="" builder=-
+  for marker in codex-built claude-built cloud-built; do
+    [[ -e $notes/$marker-$1 ]] || continue
+    if [[ -z $newest || $notes/$marker-$1 -nt $newest ]]; then
+      newest=$notes/$marker-$1
+      builder=${marker%-built}
+    fi
+  done
+  [[ $builder != cloud ]] || builder=claude
+  echo "$builder"
+}
+
 # Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
-# (`cloud_workers.py route`). Its kind is worker or review.
+# (`cloud_workers.py route`), by both allowances and the ticket's last builder. Its kind is
+# worker or review; `eligible` is 1 for a worker with no screen work.
 auto_route() {
-  local number=$1 kind=$2 eligible=0
+  local number=$1 kind=$2
+  eligible=0
   if [[ $kind == worker ]] && node "$here/codex-eligible.mjs" "$number" 9>&-; then
     eligible=1
   fi
   route=$(python3 -B "$here/cloud_workers.py" route "$main" "$snapshot" "$number" "$kind" \
-    "$eligible" "$codex_running" 9>&-)
+    "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
+}
+
+# Why ticket N waits under `auto` when its route says wait.
+auto_wait() {
+  if ((claude_tight && codex_tight)); then
+    echo "$1 waits: Claude and Codex are both tight"
+  elif ((claude_tight && ! eligible)); then
+    echo "$1 waits for Claude: its usage is tight"
+  elif ((claude_tight)) || [[ $(builder_of "$1") == codex ]]; then
+    # Codex alone may take it: Claude is tight, or Codex built its last round.
+    echo "$1 waits: no room for Codex on the machine"
+  else
+    echo "$1 waits: no room for Codex on the machine nor in the cloud"
+  fi
 }
 
 # The starts, the program each worker gets and its launch, and the next ticket's label, go under
@@ -2158,6 +2189,24 @@ else
   echo "a decision holds the lock of decide; starts wait for the next tick"
   pulls=""
   unfinished=""
+fi
+
+# Under `auto` both allowances are read once a tick (`usage_switch.py`): a program that is tight
+# gets no new work while the other has room, and with both tight nothing new starts. A switch is
+# named in the wake once, when it begins and when it ends. Unread, both count as tight; any other
+# program keeps no allowance.
+claude_tight=0
+codex_tight=0
+if [[ $program == auto ]]; then
+  if ((starts_go)) && ! switch=$(python3 -B "$here/usage_switch.py" state "$main" 9>&- 8>&-); then
+    echo "cannot read the usage switch; starts under auto wait for the next tick" >&2
+    switch="claude=tight codex=tight"
+    tick_failed
+  fi
+  [[ ${switch:-} != *claude=tight* ]] || claude_tight=1
+  [[ ${switch:-} != *codex=tight* ]] || codex_tight=1
+elif ((shadow == 0)); then
+  rm -f "$main/$SHIPLINE_STATE_FOLDER/usage-switch.json"
 fi
 
 # A start that waits for memory (75) holds later local starts. Cloud starts use no
@@ -2223,11 +2272,12 @@ while read -r number draft base; do
   if [[ $draft == true ]] && auto_candidate "$number"; then
     # No screen work: Codex while fewer than `codex_workers` run, else the cloud while it has
     # room. Screen work: the cloud while it has room, else local Claude. A ticket moved from the
-    # cloud goes to the machine. Codex and local Claude keep their memory and load limits.
+    # cloud goes to the machine. Codex and local Claude keep their memory and load limits. A
+    # tight program gets no new work, and a fix round keeps its builder's program unless it is
+    # tight; the usage switch has judged Claude's usage for the cloud too.
     auto_route "$number" worker || { tick_failed; continue; }
     case $route in
       cloud)
-        python3 -B "$here/cloud_workers.py" allowed "$main" || continue
         session start worker "$number" medium cloud
         ;;
       codex)
@@ -2241,7 +2291,7 @@ while read -r number draft base; do
         session start worker "$number"
         ;;
       *)
-        echo "$number waits: no room for Codex on the machine nor in the cloud"
+        auto_wait "$number"
         continue
         ;;
     esac
@@ -2267,11 +2317,14 @@ while read -r number draft base; do
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
     reviewer=""
+    # A review waits while Claude is tight.
     if auto_candidate "$number"; then
       auto_route "$number" review || { tick_failed; continue; }
-      if [[ $route == cloud ]] && python3 -B "$here/cloud_workers.py" allowed "$main" 9>&-; then
-        reviewer=cloud
+      if [[ $route == wait ]]; then
+        auto_wait "$number"
+        continue
       fi
+      [[ $route != cloud ]] || reviewer=cloud
     fi
     [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
     [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }

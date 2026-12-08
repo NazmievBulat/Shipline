@@ -35,10 +35,11 @@ A line not understood holds every start too, as `hold all` does, until it is wri
 It starts, by getting the label `workflow` (the next tick's worker start does the rest), only when
 memory and the load have been under the ceilings of `session start` for 10 minutes, nothing
 started in the last 5 and the 5-hour usage window allows starts (not above 85% unless it resets
-within the hour). Under the worker program `auto`, while the cloud has room (`cloud_workers.py`),
-only the usage window holds a start: the cloud starts it, and a start on the machine still waits
-for memory and load in `session start`. One start a pick. What started, and why the next one waits, is noted once
-per change in `ticket-starts.pending/` for the wake. The machine's reason is told in one
+within the hour). Under the worker program `auto` the usage switch (`usage_switch.py`) takes
+the usage window's place: only Claude and Codex both tight hold a start. While Claude has room and
+the cloud a free place (`cloud_workers.py`), the cloud starts it, and a start on the machine still
+waits for memory and load in `session start`. One start a pick. What started, and why the next
+one waits, is noted once per change in `ticket-starts.pending/` for the wake. The machine's reason is told in one
 wording, so a load that comes and goes is not told at every tick; the tick prints which.
 """
 
@@ -519,8 +520,9 @@ def last_start(notes: Path) -> int:
     return max(moments)
 
 
-def machine_wait(notes: Path) -> str | None:
-    """Why the machine holds a start now, or None. Keep the pick's own resource checks too."""
+def machine_wait(notes: Path, usage: bool = True) -> str | None:
+    """Why the machine holds a start now, or None. Keep the pick's own resource checks too.
+    Without `usage` the usage window is left to the caller."""
     observed = observe_room(notes)
     if observed is None:
         return "memory or load is over the ceilings"
@@ -530,7 +532,27 @@ def machine_wait(notes: Path) -> str | None:
     last = last_start(notes)
     if moment - last < QUIET_SECONDS:
         return "a session started in the last 5 minutes"
-    return usage_wait(moment)
+    return usage_wait(moment) if usage else None
+
+
+BOTH_TIGHT = "Claude and Codex are both tight"
+
+
+def auto_wait(notes: Path, pulls: dict[str, dict[str, Any]], moment: int) -> str | None:
+    """Why the worker program `auto` holds a start now, or None. Under the usage switch
+    (`usage_switch.py`) only both programs tight hold it. While Claude has room and the cloud a
+    free place, the cloud starts it and the machine holds it no longer; otherwise it may start
+    on the machine, which holds it by memory, load and the last start."""
+    import usage_switch
+
+    # Measured first, so the minutes of room are counted whatever holds the start.
+    machine = machine_wait(notes, usage=False)
+    claude, codex = usage_switch.current(notes, moment)
+    if claude.tight and codex.tight:
+        return BOTH_TIGHT
+    if not claude.tight and cloud_has_room(notes, pulls):
+        return None
+    return machine
 
 
 def usage_wait(moment: int) -> str | None:
@@ -840,15 +862,14 @@ def pick(main: Path, snapshot: Path, program: str = "") -> int:
     decisions.close_holds(notes, open_pulls, moment)
     unfinished = decisions.unfinished(notes)
     queue = Queue.read(main, open_pulls)
-    # Measured every pick, so the minutes of room are counted even while nothing waits.
-    machine = machine_wait(notes)
-    # The cloud starts the next ticket while it has room: the machine's memory and load hold it
-    # no longer, but the usage window does.
-    cloudy = program == "auto" and cloud_has_room(notes, open_pulls)
-    if cloudy and machine is not None and machine != USAGE_UNREAD and not machine.startswith(
-        "the 5-hour usage window"
-    ):
-        machine = usage_wait(now())
+    # Measured every pick, so the minutes of room are counted even while nothing waits. Under
+    # `auto` the usage switch takes the usage window's place.
+    def wait_now() -> str | None:
+        if program == "auto":
+            return auto_wait(notes, open_pulls, now())
+        return machine_wait(notes)
+
+    machine = wait_now()
 
     if queue.held_all:
         note_usage_hold(notes, moment, 0)
@@ -896,13 +917,13 @@ def pick(main: Path, snapshot: Path, program: str = "") -> int:
         if machine is None:
             # Finding the files may have taken minutes of fetches and model calls: the machine
             # is looked at again just before the start.
-            machine = usage_wait(now()) if cloudy else machine_wait(notes)
+            machine = wait_now()
         note_usage_hold(
             notes, now(), len(queue.candidates) if machine == USAGE_UNREAD else 0
         )
         if machine is not None:
             print(f"{number} waits: {machine}")
-            lines["next"] = f"{number} waits: {MACHINE_WAIT}"
+            lines["next"] = f"{number} waits: {BOTH_TIGHT if machine == BOTH_TIGHT else MACHINE_WAIT}"
         elif add_label(number):
             moment = now()
             (notes / "last-start").write_text(f"{moment}\n")

@@ -154,6 +154,8 @@
     "cloud_wake_after_minutes": 45,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "tight_percent": 85,
+    "weekly_tight_percent": 92,
     "cloud_pre_push": {
       "suites": {
         "server": {

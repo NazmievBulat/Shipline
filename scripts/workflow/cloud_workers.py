@@ -1045,16 +1045,41 @@ def room(state: object, flying: int, setting: int) -> int:
 
 
 def route(
-    kind: str, eligible: bool, codex_running: int, codex_limit: int, free: int, moved: bool
+    kind: str,
+    eligible: bool,
+    codex_running: int,
+    codex_limit: int,
+    free: int,
+    moved: bool,
+    claude_tight: bool = False,
+    codex_tight: bool = False,
+    builder: str = "",
 ) -> str:
     """Where the worker program `auto` starts a session: `cloud`, `codex`, `claude` (local), or
-    `wait`. `eligible` is the Codex screen routing's answer: no screen work."""
+    `wait`. `eligible` is the Codex screen routing's answer: no screen work. A program that is
+    tight (`usage_switch.py`) gets no new work while the other has room; with both tight nothing
+    starts. `builder` is the program, `claude` or `codex`, that built the ticket's last round: a
+    fix round keeps it unless it is tight."""
+    codex = "codex" if codex_running < codex_limit else "wait"
+    claude = "cloud" if free > 0 and not moved else "claude"
+    if claude_tight and codex_tight:
+        return "wait"
     if kind == "review":
-        return "cloud" if free > 0 and not moved else "claude"
+        # Reviews are Claude's: they wait while it is tight.
+        return "wait" if claude_tight else claude
+    if claude_tight:
+        # Screen work waits for Claude; the screen exclusions keep it there.
+        return codex if eligible else "wait"
+    if codex_tight:
+        return claude
     if moved:
         if eligible:
-            return "codex" if codex_running < codex_limit else "wait"
+            return codex
         return "claude"
+    if builder == "codex" and eligible:
+        return codex
+    if builder == "claude":
+        return claude
     if eligible and codex_running < codex_limit:
         return "codex"
     if free > 0:
@@ -1488,18 +1513,32 @@ def main() -> int:
             print(free)
             return 0
         words = [args.url or "", *args.more]
+        # The state of the two allowances and the last builder, under the usage switch.
+        if len(words) == 4:
+            words += ["0", "0", "-"]
         if (
-            len(words) != 4
+            len(words) != 7
             or not re.fullmatch(r"[0-9]+", words[0])
             or words[1] not in ("worker", "review")
             or words[2] not in ("0", "1")
             or not words[3].isdigit()
+            or words[4] not in ("0", "1")
+            or words[5] not in ("0", "1")
+            or words[6] not in ("claude", "codex", "-")
         ):
-            parser.error("route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>")
-        number, kind, eligible, codex = words
+            parser.error(
+                "route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>"
+                " [<Claude tight 0|1> <Codex tight 0|1> <builder claude|codex|->]"
+            )
+        number, kind, eligible, codex, claude_tight, codex_tight, builder = words
         pull = pulls.get(number) or {}
         moved = moved_for(notes, number, pull.get("isDraft") is True)
-        print(route(kind, eligible == "1", int(codex), config.codex_workers, free, moved))
+        print(
+            route(
+                kind, eligible == "1", int(codex), config.codex_workers, free, moved,
+                claude_tight == "1", codex_tight == "1", builder.strip("-"),
+            )
+        )
         return 0
     if args.command == "wake":
         if not args.number:

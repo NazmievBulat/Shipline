@@ -133,6 +133,7 @@ jobs:
             # tests/workflow/test_merge_squash.py: 155.55s
             # tests/workflow/test_shadow_run.py: 382.29s
             # tests/workflow/test_tick_limit.py: 701.22s
+            # tests/workflow/test_usage_switch.py: not yet measured
             # tests/workflow/test_weaker_tests.py: 1.05s
             # tests/workflow/test_workflow_commands.py: 308.23s
             files: >-
@@ -150,6 +151,7 @@ jobs:
               tests/workflow/test_merge_squash.py
               tests/workflow/test_shadow_run.py
               tests/workflow/test_tick_limit.py
+              tests/workflow/test_usage_switch.py
               tests/workflow/test_weaker_tests.py
               tests/workflow/test_workflow_commands.py
           - shard: 4
