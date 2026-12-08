@@ -555,6 +555,20 @@ def test_a_start_is_noted_for_the_machine_with_its_repository(workflow: Workflow
     assert machine.read_text().split() == [str(moment), "example-org/example-app"]
 
 
+def test_a_pick_notes_its_start_for_the_machine_at_once(workflow: Workflow) -> None:
+    """The worker starts at the next tick; another repository's pick in between sees it coming."""
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _pick(workflow, moment)
+
+    assert _labelled(workflow) == ["7"]
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    assert machine.read_text().split() == [str(moment), "example-org/example-app"]
+
+
 def test_nothing_starts_above_85_percent_of_the_usage_window(workflow: Workflow) -> None:
     _model(workflow)
     _draft(workflow, 7, "web")

@@ -456,6 +456,104 @@ def test_the_prefix_of_another_installation_is_read_with_its_own_configuration(
     assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
 
 
+def _same_named(workflow: Workflow, programs_folder: Path) -> Workflow:
+    other = neighbour(workflow, workflow.root / "other", programs_folder, "other-org/example-app")
+    install_shipline(other)
+    return other
+
+
+def test_a_repository_installed_again_derives_a_new_prefix_when_a_neighbour_has_its_own(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """Uninstalled, it keeps its record; a neighbour of the same name took the prefix since."""
+    other = _same_named(workflow, programs_folder)
+    assert workflow.run_script("install-timer").returncode == 0
+    assert workflow.run_script("uninstall").returncode == 0
+    assert other.run_script("install-timer").returncode == 0
+    assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp\n"
+
+    done = workflow.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (workflow.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
+    assert "exampleapp2-ticket-N" in done.stdout
+    assert (_units(workflow) / f"{_UNIT}.timer").is_file()
+
+
+def test_an_unprefixed_repository_beside_an_unprefixed_installation_gets_a_prefix(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """Two installations without a prefix would share every session name."""
+    other = _same_named(workflow, programs_folder)
+    (workflow.repo / ".local/workflow").mkdir(parents=True)
+    assert workflow.run_script("install-timer").returncode == 0
+    assert not (workflow.repo / ".local/workflow/session-prefix").exists()
+    (other.repo / ".local/workflow").mkdir(parents=True)
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp\n"
+
+
+def test_a_session_prefix_named_in_shipline_json_that_a_neighbour_has_is_refused(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    other = _same_named(workflow, programs_folder)
+    assert workflow.run_script("install-timer").returncode == 0
+    config = other.repo / "shipline.json"
+    config.write_text(config.read_text().replace("{", '{"session_prefix": "exampleapp",', 1))
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode != 0
+    assert "session_prefix" in done.stderr
+    assert "example-org/example-app" in done.stderr
+    assert not (_units(other) / "shipline-tick-other-org-example-app.service").exists()
+    assert not (other.repo / ".local/workflow/session-prefix").exists()
+
+
+def test_two_installs_at_the_same_moment_both_finish_and_link_the_launcher(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """Started together, before the link `~/.local/bin/shipline` exists."""
+    other = _same_named(workflow, programs_folder)
+    meet = workflow.root / "meet"
+    meet.mkdir()
+    for made in (workflow, other):
+        real = made.bin / "gh.real"
+        (made.bin / "gh").rename(real)
+        made.fake(
+            "gh",
+            "#!/bin/bash\n"
+            f'touch "{meet}/reached-$$"\n'
+            "for _ in $(seq 200); do\n"
+            f'  [ "$(ls "{meet}" | wc -l)" -ge 2 ] && break\n'
+            "  /bin/sleep 0.02\n"
+            "done\n"
+            f'exec "{real}" "$@"\n',
+        )
+    running = [
+        subprocess.Popen(
+            ["bash", str(made.script.parent / "install-timer")],
+            cwd=made.repo,
+            env=made.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for made in (workflow, other)
+    ]
+    outputs = [process.communicate(timeout=120)[0] for process in running]
+
+    assert [process.returncode for process in running] == [0, 0], outputs
+    assert (Path(workflow.env["HOME"]) / ".local/bin/shipline").is_symlink()
+    prefixes = {
+        (made.repo / ".local/workflow/session-prefix").read_text() for made in (workflow, other)
+    }
+    assert prefixes == {"exampleapp\n", "exampleapp2\n"}
+
+
 def test_uninstall_switches_off_only_its_own_repository_s_timer(
     workflow: Workflow, programs_folder: Path
 ) -> None:

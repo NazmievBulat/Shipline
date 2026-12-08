@@ -500,7 +500,8 @@ def watch_room(notes: Path, parent: int) -> None:
         time.sleep(LOOK_SECONDS)
 
 
-# The last start of any installation on this machine, which `session` notes beside its own.
+# The last start of any installation on this machine, which `session` and the pick note beside
+# their own.
 MACHINE_LAST_START = Path.home() / ".local/state/workflow/last-start"
 
 
@@ -884,7 +885,12 @@ def pick(main: Path, snapshot: Path) -> int:
             print(f"{number} waits: {machine}")
             lines["next"] = f"{number} waits: {MACHINE_WAIT}"
         elif add_label(number):
-            (notes / "last-start").write_text(f"{now()}\n")
+            moment = now()
+            (notes / "last-start").write_text(f"{moment}\n")
+            # The machine's too, at once: its worker starts only at the next tick, and another
+            # repository's pick in between holds by it as this repository's next pick does.
+            MACHINE_LAST_START.parent.mkdir(parents=True, exist_ok=True)
+            MACHINE_LAST_START.write_text(f"{moment} {CONFIG.repository}\n")
             started = f"started {number} (priority {name})"
             print(started)
         else:

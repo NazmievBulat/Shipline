@@ -22,7 +22,9 @@
 # begins the names of its sessions (`exampleapp-ticket-4`), so that two repositories' `ticket-4`
 # run side by side. It is recorded in the state folder of the main checkout (`session-prefix`),
 # unless `session_prefix` in shipline.json names one. An installation from before keeps its
-# unprefixed names, so no running session is lost.
+# unprefixed names, so no running session is lost. No two installations keep one prefix: a
+# recorded one another installation has taken since is derived anew, and a `session_prefix`
+# another has is refused. One install runs at a time on the machine.
 #
 #   systemctl --user list-timers 'shipline-tick-*'           when each runs next
 #   journalctl --user -u shipline-tick-<owner>-<name>        what each tick did
@@ -67,6 +69,17 @@ labels=$(timeout "$GITHUB_SECONDS" gh label list --limit 1000 --json name --jq '
 create_label "$SHIPLINE_LABEL_WORKFLOW" 1D76DB "Picked up by the workflow: gets a worker, a review and a merge"
 create_label "$SHIPLINE_LABEL_AUDITED" 0E8A16 "Its audit left nothing open"
 
+# One install at a time on this machine, from reading the other installations' prefixes until
+# this one's units and the link are written: two installs begun together would otherwise take
+# the same prefix, and race to make the link.
+install_lock=$HOME/.local/state/workflow/install-timer.lock
+mkdir -p "${install_lock%/*}"
+exec 9>>"$install_lock"
+flock --timeout 120 9 || {
+  echo "another install-timer has held this machine for 2 minutes; nothing was installed" >&2
+  exit 1
+}
+
 mkdir -p "$units"
 escaped=${main//%/%%}
 # The units of before, `workflow-tick`, when they run this repository's tick: Shipline's own,
@@ -84,36 +97,57 @@ if [[ -e $units/workflow-tick.service ]]; then
   fi
 fi
 
-# A new installation's session prefix: none of before ran here (no timer of before, no notes in
-# the main checkout, no worktree a session ran in), and nothing names one.
-if [[ -z $legacy && ! -e $main/$SHIPLINE_STATE_FOLDER && ! -e $main/.claude/worktrees &&
-      $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]]; then
-  # The prefixes of the other installations on this machine, so this one differs from them.
-  taken=()
-  for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
-    [[ -e $other && $other != "$units/$unit.service" ]] || continue
-    repo=$(sed -n 's/^Environment="SHIPLINE_REPO=\(.*\)"$/\1/p' "$other" | head -n 1)
-    repo=${repo//%%/%}
-    [[ -n $repo && $repo != "$main" ]] || continue
-    # Read with that installation's own configuration, never with this one's.
-    own=()
-    for key in SHIPLINE_CONFIG XDG_CONFIG_HOME; do
-      value=$(sed -n "s/^Environment=\"$key=\\(.*\\)\"\$/\\1/p" "$other" | head -n 1)
-      value=${value//%%/%}
-      value=${value//\\\"/\"}
-      value=${value//\\\\/\\}
-      [[ -z $value ]] || own+=("$key=$value")
-    done
-    word=$(env -u SHIPLINE_CONFIG -u XDG_CONFIG_HOME "${own[@]}" SHIPLINE_REPO="$repo" \
-      python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null |
-      sed -n "s/^SHIPLINE_SESSION_PREFIX=//p") || word=""
-    word=${word//\'/}
-    [[ -z $word ]] || taken+=("$word")
+# The prefixes of the other installations on this machine ("" for one without), and the
+# repository each serves, so this one differs from them.
+taken=()
+taken_by=()
+for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
+  [[ -e $other && $other != "$units/$unit.service" ]] || continue
+  repo=$(sed -n 's/^Environment="SHIPLINE_REPO=\(.*\)"$/\1/p' "$other" | head -n 1)
+  repo=${repo//%%/%}
+  [[ -n $repo && $repo != "$main" ]] || continue
+  # Read with that installation's own configuration, never with this one's.
+  own=()
+  for key in SHIPLINE_CONFIG XDG_CONFIG_HOME; do
+    value=$(sed -n "s/^Environment=\"$key=\\(.*\\)\"\$/\\1/p" "$other" | head -n 1)
+    value=${value//%%/%}
+    value=${value//\\\"/\"}
+    value=${value//\\\\/\\}
+    [[ -z $value ]] || own+=("$key=$value")
   done
-  prefix=$(python3 "$here/workflow_config.py" derive-session-prefix "$SHIPLINE_REPOSITORY" "${taken[@]}")
+  # One whose configuration cannot be read is left out: its names are not known.
+  shell=$(env -u SHIPLINE_CONFIG -u XDG_CONFIG_HOME "${own[@]}" SHIPLINE_REPO="$repo" \
+    python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null) || continue
+  word=$(sed -n "s/^SHIPLINE_SESSION_PREFIX=//p" <<<"$shell")
+  name=$(sed -n "s/^SHIPLINE_REPOSITORY=//p" <<<"$shell")
+  taken+=("${word//\'/}")
+  taken_by+=("${name//\'/}")
+done
+words=()
+holder=""
+for i in "${!taken[@]}"; do
+  [[ -z ${taken[i]} ]] || words+=("${taken[i]}")
+  [[ -n $holder || ${taken[i]} != "$SHIPLINE_SESSION_PREFIX" ]] || holder=${taken_by[i]}
+done
+
+# A new installation's session prefix: none of before ran here (no timer of before, no notes in
+# the main checkout, no worktree a session ran in), and nothing names one. One whose prefix
+# another installation now has (or which has none, beside another without one) gets a new one,
+# unless shipline.json names it: that is the owner's to change.
+named=""
+[[ $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]] || named=yes
+new=""
+[[ -n $legacy || -e $main/$SHIPLINE_STATE_FOLDER || -e $main/.claude/worktrees || -n $named ]] || new=yes
+if [[ -n $new || ( -n $holder && -z $named ) ]]; then
+  prefix=$(python3 "$here/workflow_config.py" derive-session-prefix "$SHIPLINE_REPOSITORY" "${words[@]}")
   mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
   printf '%s\n' "$prefix" >"$main/$SHIPLINE_STATE_FOLDER/session-prefix"
+  [[ -n $new ]] ||
+    echo "the sessions of $holder are named ${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}ticket-N too"
   echo "the sessions of $SHIPLINE_REPOSITORY are named $prefix-ticket-N and so on"
+elif [[ -n $holder ]]; then
+  echo "the sessions of $holder are named ${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}ticket-N already: name another session_prefix in shipline.json; nothing was installed" >&2
+  exit 1
 fi
 
 # systemd gives a service a short PATH. The tick needs the one that finds `gh`, `tmux`,

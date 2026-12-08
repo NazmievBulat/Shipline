@@ -23,11 +23,12 @@ others do on average, rounded up.
 
 The forecast goes to `~/.local/state/workflow/ci-demand.json`, written whole, mode 600:
 
-    {"at": <seconds>, "within_minutes": 30, "ordinary": N, "docker": M,
-     "pulls": {"cloud": [...], "busy": [...], "ready": [...], "prefixes": [...]}}
+    {"at": <seconds>, "repository": "<owner>/<name>", "within_minutes": 30, "ordinary": N,
+     "docker": M, "pulls": {"cloud": [...], "busy": [...], "ready": [...], "prefixes": [...]}}
 
 and the tick prints "about N ordinary and M Docker jobs within 30 minutes". A completed run's
-counts are kept beside it (`ci-demand-runs.json`) and its jobs are not read again. Without
+counts are kept in the repository's own log folder (`ci-demand-runs.json`, beside it for an
+installation whose sessions carry no prefix) and its jobs are not read again. Without
 runner labels there is no pool and no forecast. Unreadable runs are skipped and counted in a
 partial forecast's `skipped_runs`. An unreadable run list, or no readable runs after job reads
 fail, leaves the last forecast as it was: the balancer ignores one older than 10 minutes.
@@ -59,11 +60,12 @@ RUNS_PER_PAGE = 30
 RUNS_LOOKED_AT = 3
 STATE = Path.home() / ".local/state/workflow"
 FORECAST = STATE / "ci-demand.json"
-RUN_COUNTS = STATE / "ci-demand-runs.json"
 # A `session list` line: the name, two spaces, the state.
 BUSY = re.compile(r"(?:ticket|review)-([0-9]+)\s+busy\b")
 
 CONFIG = workflow_config.current()
+# This repository's own: two repositories' ticks would each keep only their own counts.
+RUN_COUNTS = CONFIG.log_folder / "ci-demand-runs.json"
 
 Counts = tuple[int, int]
 
@@ -327,6 +329,7 @@ def write(main: Path, snapshot: Path, sessions: str) -> int:
     counted = [average if counts is None else counts for counts in pushes]
     forecast = {
         "at": now(),
+        "repository": CONFIG.repository,
         "within_minutes": WITHIN_MINUTES,
         "ordinary": sum(counts[0] for counts in counted),
         "docker": sum(counts[1] for counts in counted),

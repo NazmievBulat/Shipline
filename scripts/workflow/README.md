@@ -47,12 +47,16 @@ session keeps its own name (`ticket-7`): its notes, its worktree, `WORKFLOW_SESS
 `shipline session` commands use it, and those commands see only the repository's own sessions.
 An installation from before keeps its unprefixed names, its paths and its `workflow-tick`
 timer until `install-timer` runs again, which moves the timer to the new name without a gap.
+No two installations keep one prefix (or both none): `install-timer` derives a new one for an
+installation whose recorded prefix another has taken since, and refuses one whose
+`session_prefix` another has. It installs one repository at a time on the machine.
 
 The hooks are one set: each session's environment names its repository (`SHIPLINE_REPO`). What
 every installation shares: the machine's memory, swap and load ceilings, the usage limit, the
 push slots (`~/.local/state/workflow/pushes`), the time of the last start of any session
 (`~/.local/state/workflow/last-start`, which spaces the automatic starts of all of them), the
-GitHub budget, and the flow page.
+GitHub budget, the flow page, and the CI demand for the runner balancer
+(`~/.local/state/workflow/ci-demand.json`, which names the repository whose tick wrote it last).
 
 # Dependency watch
 
