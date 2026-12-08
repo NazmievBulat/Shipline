@@ -32,6 +32,25 @@ import sys
 from functools import partial
 from pathlib import Path
 state = Path("@STATE@")
+def gh_checks(checks):
+    # Checks as gh prints them: every field of their kind, a null as "" or Go's zero time.
+    def text(value):
+        return "" if value is None else value
+    def moment(value):
+        return "0001-01-01T00:00:00Z" if value is None else value
+    printed = []
+    for check in checks:
+        kind = check.get("__typename") or ("StatusContext" if "state" in check else "CheckRun")
+        if kind == "CheckRun":
+            printed.append({"__typename": kind, **{key: text(check.get(key)) for key in (
+                "name", "workflowName", "status", "conclusion", "detailsUrl")}, **{
+                key: moment(check.get(key)) for key in ("startedAt", "completedAt")}})
+        else:
+            printed.append({"__typename": kind, "startedAt": moment(check.get("startedAt")), **{
+                key: text(check.get(key)) for key in ("context", "state", "targetUrl")}})
+    return printed
+
+
 def answer(args, cwd, env, out, err):
     # A program's answer, run by the test's server (stand_in_server.py).
     print = partial(builtins.print, file=out)
@@ -78,9 +97,8 @@ def answer(args, cwd, env, out, err):
             moved = bare("commit-tree", "main^{tree}", "-p", "main", "-m", "concurrent push")
             bare("update-ref", "refs/heads/main", moved)
             (state / "github.json").write_text(json.dumps(data))
-        for check in data["pulls"][args[2]]["statusCheckRollup"]:
-            check.setdefault("__typename", "StatusContext" if "state" in check else "CheckRun")
-        print(json.dumps(data["pulls"][args[2]]))
+        pull = data["pulls"][args[2]]
+        print(json.dumps({**pull, "statusCheckRollup": gh_checks(pull["statusCheckRollup"])}))
         changed = data.get("after_view", {}).pop(args[2], None)
         if changed:
             # The pull request changes on GitHub right after this read.
@@ -106,7 +124,9 @@ def answer(args, cwd, env, out, err):
                 train.write_text(json.dumps(line))
             (state / "github.json").write_text(json.dumps(data))
     elif (args[:2] == ["pr", "list"]
-          and "--state" in args and "--jq" not in args and "--base" not in args):
+          and "--state" in args and "--jq" not in args and "--base" not in args) or (
+          args[:2] == ["api", "graphql"] and args[3:4]
+          and args[3].startswith("query=fragment pr on PullRequest{")):
         # Both bulk and individual reads describe the same GitHub state. Keep ordinary
         # tickets from the harness listing alongside the gate fixture's richer members.
         members = {}
@@ -125,10 +145,32 @@ def answer(args, cwd, env, out, err):
                           "labels": [{"name": label.replace("+", " ")} for label in labels]}
         members.update({n: {"number": int(n), "labels": [], "body": "Backend workflow maintenance.",
                             **members.get(n, {}), **p} for n, p in data["pulls"].items()})
-        for member in members.values():
-            for check in member["statusCheckRollup"]:
-                check.setdefault("__typename", "StatusContext" if "state" in check else "CheckRun")
-        print(json.dumps([p for p in members.values() if p["state"] == "OPEN"]))
+        listed = [{**p, "statusCheckRollup": gh_checks(p["statusCheckRollup"])}
+                  for p in members.values() if p["state"] == "OPEN"]
+        if args[0] == "pr":
+            print(json.dumps(listed))
+        else:
+            # A page of the tick's snapshot (`tick_snapshot.py`): the same pull requests as
+            # GitHub's GraphQL gives them, `limit` of them after the cursor.
+            fields = dict(word.split("=", 1) for flag, word in zip(args[2::2], args[3::2])
+                          if flag in ("-f", "-F"))
+            after, limit = int(fields.get("endCursor", 0)), int(fields["limit"])
+            def check(given):
+                if given["__typename"] == "CheckRun":
+                    return {"__typename": "CheckRun", "checkSuite": {"workflowRun": {
+                        "workflow": {"name": given.get("workflowName")}}}, **{
+                        key: given.get(key) for key in (
+                            "name", "status", "conclusion", "startedAt", "completedAt",
+                            "detailsUrl")}}
+                return {"__typename": given["__typename"], "createdAt": given.get("startedAt"),
+                        **{key: given.get(key) for key in ("context", "state", "targetUrl")}}
+            nodes = [{**pull, "labels": {"nodes": pull["labels"]},
+                      "statusCheckRollup": {"nodes": [{"commit": {"statusCheckRollup": {
+                          "contexts": {"nodes": [check(c) for c in pull["statusCheckRollup"]]}}}}]}}
+                     for pull in listed[after:after + limit]]
+            print(json.dumps({"data": {"repository": {"pullRequests": {"nodes": nodes,
+                "pageInfo": {"hasNextPage": len(listed) > after + limit,
+                             "endCursor": str(after + limit)}}}}}))
     elif data.get("driver_mode") and args[:2] == ["pr", "list"] and "--base" in args:
         base = args[args.index("--base") + 1]
         print(json.dumps([{"number": int(n)} for n, p in data["pulls"].items()
