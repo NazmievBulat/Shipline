@@ -1,0 +1,848 @@
+"""Cloud room is measured from this installation's own records: the routing of `auto`, the
+ceiling and the moves, with stand-in records, pull request states and a movable clock."""
+
+import importlib
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from workflow_harness import Workflow
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "workflow"
+sys.path.insert(0, str(SCRIPTS))
+cloud = importlib.import_module("cloud_workers")
+
+_NOW = 1792432800
+_URL = "https://claude.ai/code/session_01Cloud?from=cli&m=0"
+_HEAD = "a" * 40
+_PUSHED = "b" * 40
+_MINUTE = 60
+_MARKER = "<!-- cloud-worker -->"
+
+
+def _worker(started: int = _NOW, **more: object) -> dict[str, object]:
+    return {
+        "url": _URL,
+        "started_at": started,
+        "status": "working",
+        "last_comment_id": 0,
+        "last_comment_at": None,
+        "launch_head": _HEAD,
+        **more,
+    }
+
+
+def _reviewer(started: int = _NOW, **more: object) -> dict[str, object]:
+    return _worker(started, **{"role": "review", "round_before": 0, **more})
+
+
+def _pull(draft: bool = True, head: str = _HEAD, state: str = "OPEN") -> dict[str, object]:
+    return {"state": state, "isDraft": draft, "headRefOid": head, "baseRefName": "main"}
+
+
+# In flight: a worker until its pull request is ready, a reviewer until it publishes a round.
+
+
+def test_a_worker_is_in_flight_until_its_pull_request_is_ready() -> None:
+    assert cloud.in_flight(_worker(), _pull(draft=True))
+    assert not cloud.in_flight(_worker(), _pull(draft=False))
+    assert not cloud.in_flight(_worker(), _pull(state="MERGED"))
+    assert not cloud.in_flight(_worker(), None)
+
+
+def test_a_reviewer_is_in_flight_until_it_publishes_a_round() -> None:
+    assert cloud.in_flight(_reviewer(), _pull(draft=False))
+    assert not cloud.in_flight(_reviewer(round_at=_NOW), _pull(draft=False))
+    # A reviewer that sent the pull request back has published its round.
+    assert not cloud.in_flight(_reviewer(round_at=_NOW), _pull(draft=True))
+
+
+def test_a_launch_refused_before_claude_ran_is_no_session() -> None:
+    refused = _worker(url="", status="retryable")
+    assert not cloud.in_flight(refused, _pull())
+    # Launched, but its address is still being recovered: it may be a session.
+    assert cloud.in_flight(_worker(url="", status="starting"), _pull())
+
+
+# Life: the first report comment or the first push.
+
+
+def test_life_is_the_first_report_or_the_first_push() -> None:
+    quiet = _worker()
+    cloud.note_life(quiet, _pull(), _NOW + 5 * _MINUTE)
+    assert not quiet.get("life_at")
+
+    reported = _worker(first_report_at=_NOW + 4 * _MINUTE)
+    cloud.note_life(reported, _pull(), _NOW + 6 * _MINUTE)
+    assert reported["life_at"] == _NOW + 4 * _MINUTE
+
+    pushed = _worker()
+    cloud.note_life(pushed, _pull(head=_PUSHED), _NOW + 7 * _MINUTE)
+    assert pushed["life_at"] == _NOW + 7 * _MINUTE
+
+
+def test_a_record_without_its_launch_head_takes_the_first_head_it_sees() -> None:
+    older = _worker()
+    del older["launch_head"]
+    cloud.note_life(older, _pull(), _NOW + _MINUTE)
+    assert older["launch_head"] == _HEAD
+    assert not older.get("life_at")
+
+
+# The ceiling.
+
+
+def _flights(*records: dict[str, object], draft: bool = True) -> list[tuple[str, dict, bool]]:
+    return [
+        (f"cloud-{number}", record, cloud.in_flight(record, _pull(draft=draft)))
+        for number, record in enumerate(records, start=1)
+    ]
+
+
+def test_the_ceiling_starts_at_the_setting() -> None:
+    state = cloud.update_ceiling({}, [], 20, _NOW)
+    assert state["ceiling"] == 20
+    assert cloud.room(state, 3, 20) == 17
+
+
+def test_a_launch_without_life_sets_the_ceiling_to_those_in_flight() -> None:
+    early = _NOW - 60 * _MINUTE
+    running = [_worker(early, life_at=early + 2 * _MINUTE) for _ in range(4)]
+    queued = _worker(_NOW - 20 * _MINUTE)
+
+    state = cloud.update_ceiling({}, _flights(*running, queued), 20, _NOW)
+
+    assert state["ceiling"] == 4
+    assert queued["queue_noted"] == _NOW
+    # Noted once: the same launch does not lower it again.
+    again = cloud.update_ceiling(state, _flights(*running[:2], queued), 20, _NOW + 3 * _MINUTE)
+    assert again["ceiling"] == 4
+
+
+def test_a_launch_waits_20_minutes_before_it_counts_as_queued() -> None:
+    queued = _worker(_NOW - 20 * _MINUTE + 1)
+    assert cloud.update_ceiling({}, _flights(queued), 20, _NOW)["ceiling"] == 20
+    assert not cloud.waiting(queued, _NOW)
+    assert cloud.waiting(queued, _NOW + 1)
+
+
+def test_the_ceiling_never_falls_below_one() -> None:
+    queued = _worker(_NOW - 30 * _MINUTE)
+    assert cloud.update_ceiling({}, _flights(queued), 20, _NOW)["ceiling"] == 1
+
+
+def _launched(minutes_ago: int, life_after: int | None) -> dict[str, object]:
+    started = _NOW - minutes_ago * _MINUTE
+    life = None if life_after is None else started + life_after * _MINUTE
+    return _worker(started, life_at=life)
+
+
+def test_the_ceiling_rises_by_two_when_every_launch_of_the_hour_showed_life_quickly() -> None:
+    launches = [_launched(50, 3), _launched(30, 15), _launched(10, 1)]
+    state = cloud.update_ceiling({"ceiling": 3}, _flights(*launches), 20, _NOW)
+    assert state["ceiling"] == 5
+    # Once an hour at most.
+    assert cloud.update_ceiling(state, _flights(*launches), 20, _NOW + 59 * _MINUTE)["ceiling"] == 5
+    later = [_launched(-50 + minutes, 2) for minutes in range(5)]
+    assert cloud.update_ceiling(state, _flights(*later), 20, _NOW + 60 * _MINUTE)["ceiling"] == 7
+
+
+def test_the_ceiling_rises_only_while_the_cloud_is_full_by_it() -> None:
+    launches = [_launched(50, 3), _launched(30, 15)]
+    assert cloud.update_ceiling({"ceiling": 3}, _flights(*launches), 20, _NOW)["ceiling"] == 3
+    # Two in flight and one that finished this hour do not fill a ceiling of 3 either.
+    done = _flights(*launches, draft=False) + _flights(_launched(10, 1))
+    assert cloud.update_ceiling({"ceiling": 3}, done, 20, _NOW)["ceiling"] == 3
+
+
+@pytest.mark.parametrize(
+    "launches",
+    [
+        pytest.param([_launched(50, 3), _launched(30, 16)], id="one-slow"),
+        pytest.param([_launched(50, 3), _launched(10, None)], id="one-not-yet"),
+        pytest.param([], id="none"),
+        pytest.param([_launched(70, 3), _launched(80, 3)], id="none-this-hour"),
+    ],
+)
+def test_the_ceiling_holds_unless_every_launch_of_the_hour_showed_life_within_15_minutes(
+    launches: list[dict[str, object]],
+) -> None:
+    state = cloud.update_ceiling({"ceiling": 2}, _flights(*launches), 20, _NOW)
+    assert state["ceiling"] == 2
+
+
+def test_the_ceiling_rises_to_twice_the_setting_at_most() -> None:
+    launches = [_launched(5, 1), _launched(6, 1), _launched(7, 1)]
+    state = cloud.update_ceiling({"ceiling": 3}, _flights(*launches), 2, _NOW)
+    assert state["ceiling"] == 4
+    later = [_launched(-115 - minutes, 1) for minutes in range(4)]
+    state = cloud.update_ceiling(state, _flights(*later), 2, _NOW + 2 * 3600)
+    assert state["ceiling"] == 4
+    # A smaller setting caps a ceiling kept from a larger one.
+    assert cloud.update_ceiling(state, [], 1, _NOW + 3 * 3600)["ceiling"] == 2
+
+
+def test_the_ceiling_remembers_launches_whose_records_are_gone() -> None:
+    slow = _launched(40, 18)
+    state = cloud.update_ceiling({"ceiling": 1}, _flights(slow), 20, _NOW)
+    # The slow launch finished and its record went, but it still holds the rise this hour.
+    assert cloud.update_ceiling(state, _flights(_launched(5, 1)), 20, _NOW)["ceiling"] == 1
+
+
+def test_an_unreadable_ceiling_starts_again_at_the_setting() -> None:
+    for kept in ({"ceiling": "x"}, {"ceiling": 0}, {"ceiling": True}, [], {"launches": "x"}):
+        assert cloud.update_ceiling(kept, [], 20, _NOW)["ceiling"] == 20
+
+
+# Stalls.
+
+
+def test_a_worker_that_showed_life_and_then_stands_still_90_minutes_is_stalled() -> None:
+    worker = _worker(_NOW, life_at=_NOW + 5 * _MINUTE)
+    assert not cloud.stalled(worker, _NOW + 95 * _MINUTE - 1)
+    assert cloud.stalled(worker, _NOW + 95 * _MINUTE)
+    worker["last_comment_at"] = _NOW + 60 * _MINUTE
+    assert not cloud.stalled(worker, _NOW + 95 * _MINUTE)
+    assert cloud.stalled(worker, _NOW + 150 * _MINUTE)
+
+
+def test_a_reviewer_is_stalled_after_60_minutes() -> None:
+    reviewer = _reviewer(_NOW, life_at=_NOW + 5 * _MINUTE)
+    assert not cloud.stalled(reviewer, _NOW + 65 * _MINUTE - 1)
+    assert cloud.stalled(reviewer, _NOW + 65 * _MINUTE)
+
+
+def test_a_session_waiting_for_the_owner_or_blocked_or_without_life_is_not_stalled() -> None:
+    later = _NOW + 300 * _MINUTE
+    asking = _worker(life_at=_NOW, status="asking")
+    assert not cloud.stalled(asking, later)
+    asking["answer_id"] = 9
+    asking["answered_at"] = _NOW + _MINUTE
+    assert cloud.stalled(asking, later)
+    assert not cloud.stalled(_worker(life_at=_NOW, status="blocked"), later)
+    assert not cloud.stalled(_worker(), later)
+
+
+def test_a_change_of_the_pull_request_begins_a_new_stretch() -> None:
+    worker = _worker(_NOW, life_at=_NOW + _MINUTE)
+    cloud.note_life(worker, _pull(), _NOW + 2 * _MINUTE)
+    cloud.note_life(worker, _pull(head=_PUSHED), _NOW + 80 * _MINUTE)
+    assert worker["changed_at"] == _NOW + 80 * _MINUTE
+    assert not cloud.stalled(worker, _NOW + 160 * _MINUTE)
+    assert cloud.stalled(worker, _NOW + 170 * _MINUTE)
+
+
+# Routing under `auto`.
+
+
+@pytest.mark.parametrize(
+    ("kind", "eligible", "codex", "room", "moved", "expected"),
+    [
+        # No screen work: Codex on the machine while it has room, then the cloud.
+        ("worker", True, 0, 5, False, "codex"),
+        ("worker", True, 7, 5, False, "codex"),
+        ("worker", True, 8, 5, False, "cloud"),
+        ("worker", True, 8, 0, False, "wait"),
+        # Screen work: the cloud while it has room, then local Claude.
+        ("worker", False, 0, 1, False, "cloud"),
+        ("worker", False, 0, 0, False, "claude"),
+        # Moved from the cloud's queue: the machine, within its limits.
+        ("worker", True, 0, 5, True, "codex"),
+        ("worker", True, 8, 5, True, "wait"),
+        ("worker", False, 0, 5, True, "claude"),
+        # Reviews: the cloud while it has room, then local Claude.
+        ("review", True, 0, 1, False, "cloud"),
+        ("review", False, 0, 0, False, "claude"),
+        ("review", False, 0, 5, True, "claude"),
+    ],
+)
+def test_auto_routes_each_start(
+    kind: str, eligible: bool, codex: int, room: int, moved: bool, expected: str
+) -> None:
+    assert cloud.route(kind, eligible, codex, 8, room, moved) == expected
+
+
+# The tick's pass over the records, with stand-in GitHub answers.
+
+_GH_PATCH = """#!/bin/bash
+if [[ "$1 $2 $3 $5" == "api -X PATCH -F" && $4 == repos/*/pulls/* && $6 == body=@* ]]; then
+  echo "gh $*" >> "@STATE@/calls.log"
+  [ ! -e "@STATE@/fail-gh-patch" ] || exit 1
+  number=${4##*/}
+  cp "${6#body=@}" "@STATE@/body-$number"
+  exit 0
+fi
+exec bash "@STATE@/gh-usual" "$@"
+"""
+
+
+@pytest.fixture
+def notes(workflow: Workflow) -> Path:
+    usual = workflow.bin / "gh"
+    (workflow.state / "gh-usual").write_text(usual.read_text())
+    workflow.fake("gh", _GH_PATCH)
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _snapshot(workflow: Workflow, pulls: dict[int, dict[str, object]]) -> Path:
+    path = workflow.root / "pulls.json"
+    path.write_text(
+        json.dumps({str(number): {"number": number, **pull} for number, pull in pulls.items()})
+    )
+    return path
+
+
+def _watch(
+    workflow: Workflow, snapshot: Path, at: int, program: str = "auto"
+) -> tuple[int, str, str]:
+    done = workflow.run_python(
+        "cloud_workers.py",
+        "watch",
+        str(workflow.repo),
+        str(snapshot),
+        program,
+        env={"WORKFLOW_NOW": str(at), "TZ": "UTC"},
+    )
+    return done.returncode, done.stdout, done.stderr
+
+
+def _keep(notes: Path, number: int, record: dict[str, object]) -> Path:
+    path = notes / f"cloud-{number}"
+    path.write_text(json.dumps(record) + "\n")
+    return path
+
+
+def _stuck(notes: Path) -> list[str]:
+    folder = notes / "stuck.pending"
+    if not folder.exists():
+        return []
+    return sorted(json.loads(event.read_text())["line"] for event in folder.iterdir())
+
+
+def test_a_launch_without_life_is_moved_to_the_machine(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7)
+    (workflow.state / "body-7").write_text("## Task\n\nBackend workflow maintenance.")
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    snapshot = _snapshot(workflow, {7: _pull(head=head)})
+
+    early = _watch(workflow, snapshot, _NOW + 20 * _MINUTE - 1)
+    assert early[0] == 0, early[2]
+    assert (notes / "cloud-7").exists()
+
+    done = _watch(workflow, snapshot, _NOW + 20 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    [moved] = notes.glob("cloud-moved-7-*")
+    record = json.loads(moved.read_text())
+    assert record["moved_at"] == _NOW + 20 * _MINUTE
+    assert record["url"] == _URL
+    body = (workflow.state / "body-7").read_text()
+    first = body.splitlines()[0]
+    assert first.startswith("Moved to the machine at ")
+    assert "stops now, without pushing or commenting" in first
+    assert body.endswith("Backend workflow maintenance.")
+    assert _stuck(notes) == ["moved cloud-7 to the machine: no life 20 min after its launch"]
+    ceiling = json.loads((notes / "cloud-ceiling.json").read_text())
+    assert ceiling["ceiling"] == 1
+    assert ceiling["in_flight"] == 0
+    # The machine takes it now, and a later look moves nothing again.
+    assert cloud.moved_for(notes, "7", True)
+    again = _watch(workflow, snapshot, _NOW + 25 * _MINUTE)
+    assert again[0] == 0, again[2]
+    assert len(workflow.calls("gh api -X PATCH")) == 1
+    assert len(_stuck(notes)) == 1
+
+
+def test_a_second_move_replaces_the_first_line(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7)
+    (workflow.state / "body-7").write_text(
+        "Moved to the machine at 2026-10-19 10:00 UTC: an older line.\n\n## Task\n\nWork."
+    )
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 30 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    lines = (workflow.state / "body-7").read_text().splitlines()
+    assert lines[0].startswith("Moved to the machine at ")
+    assert "older line" not in "\n".join(lines)
+    assert lines[1:] == ["", "## Task", "", "Work."]
+
+
+def test_nothing_moves_unless_the_program_is_auto(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 30 * _MINUTE, "cloud")
+
+    assert done[0] == 0, done[2]
+    assert (notes / "cloud-7").exists()
+    assert not workflow.calls("gh api -X PATCH")
+    # The ceiling is measured all the same.
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 1
+
+
+def test_a_failed_description_edit_keeps_the_record_for_the_next_tick(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    (workflow.state / "fail-gh-patch").touch()
+    snapshot = _snapshot(workflow, {7: _pull(head=head)})
+
+    failed = _watch(workflow, snapshot, _NOW + 30 * _MINUTE)
+
+    assert failed[0] != 0
+    assert (notes / "cloud-7").exists()
+    assert not list(notes.glob("cloud-moved-7-*"))
+    (workflow.state / "fail-gh-patch").unlink()
+    done = _watch(workflow, snapshot, _NOW + 33 * _MINUTE)
+    assert done[0] == 0, done[2]
+    assert list(notes.glob("cloud-moved-7-*"))
+    assert len(_stuck(notes)) == 1
+
+
+def test_a_stalled_worker_gets_one_fresh_session_for_its_state(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head, first_report_at=_NOW + 2 * _MINUTE))
+    snapshot = _snapshot(workflow, {7: _pull(head=head)})
+
+    assert _watch(workflow, snapshot, _NOW + 3 * _MINUTE)[0] == 0
+    assert _watch(workflow, snapshot, _NOW + 92 * _MINUTE - 1)[0] == 0
+    assert (notes / "cloud-7").exists()
+    done = _watch(workflow, snapshot, _NOW + 92 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    assert _stuck(notes) == ["moved cloud-7 to the machine: stalled, no change for 90 min"]
+    # A stall is no sign of a full cloud.
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 20
+    # Once for this state: a new cloud record in the same state is not moved again.
+    _keep(notes, 7, _worker(_NOW, launch_head=head, first_report_at=_NOW + 2 * _MINUTE))
+    again = _watch(workflow, snapshot, _NOW + 200 * _MINUTE)
+    assert again[0] == 0, again[2]
+    assert (notes / "cloud-7").exists()
+    assert len(_stuck(notes)) == 1
+
+
+def test_a_moved_record_stops_routing_once_its_pull_request_changes_state(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 30 * _MINUTE)[0] == 0
+    assert cloud.moved_for(notes, "7", True)
+    assert not cloud.moved_for(notes, "7", False)
+
+    ready = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+    assert _watch(workflow, ready, _NOW + 60 * _MINUTE)[0] == 0
+    # Sent back later, its fix round may take the cloud again.
+    assert not cloud.moved_for(notes, "7", True)
+    [moved] = notes.glob("cloud-moved-7-*")
+    assert json.loads(moved.read_text())["spent"] is True
+
+
+def _review(round_number: int, result: str, head: str) -> dict[str, object]:
+    return {
+        "body": f"<!-- workflow-review round={round_number} result={result} -->\nEvidence.",
+        "commit_id": head,
+    }
+
+
+def test_a_reviewer_leaves_flight_when_it_publishes_its_round(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW + _MINUTE))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+    assert _watch(workflow, snapshot, _NOW + 5 * _MINUTE)[0] == 0
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["in_flight"] == 1
+
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    done = _watch(workflow, snapshot, _NOW + 30 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    record = json.loads((notes / "cloud-7").read_text())
+    assert record["round_at"] == _NOW + 30 * _MINUTE
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["in_flight"] == 0
+    # It is never moved or counted stalled after its round.
+    assert _watch(workflow, snapshot, _NOW + 300 * _MINUTE)[0] == 0
+    assert (notes / "cloud-7").exists()
+
+
+def test_a_round_published_before_the_review_started_is_not_its_round(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "sent-back", head)]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, round_before=1))
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 60)
+
+    assert done[0] == 0, done[2]
+    assert "round_at" not in json.loads((notes / "cloud-7").read_text())
+
+
+def test_a_reviewer_that_sent_the_pull_request_back_gives_its_place_to_the_worker(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "sent-back", head)]))
+    _keep(
+        notes,
+        7,
+        _reviewer(_NOW, launch_head=head, first_report_at=_NOW + _MINUTE, status="sent-back"),
+    )
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=True, head=head)}), _NOW + 600)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    assert not (notes / "cloud-built-7").exists()
+
+
+def test_a_finished_reviewer_of_a_stacked_pull_request_leaves_its_head_noted(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
+    stacked = {**_pull(draft=False, head=head), "baseRefName": "ticket/base"}
+
+    done = _watch(workflow, _snapshot(workflow, {7: stacked}), _NOW + 600)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    assert (notes / "review-7.head").read_text().strip() == head
+
+
+def _handoff_stand_in(workflow: Workflow, refuse: bool = False) -> None:
+    """`merge-when-current` of the installation, which only notes where it was called."""
+    gate = workflow.script.parent / "merge-when-current"
+    gate.write_text(
+        '#!/bin/bash\necho "merge-when-current $* in $PWD" >> "%s/calls.log"\n'
+        % workflow.state
+        + ('echo "merge refused: checks failed" >&2\nexit 1\n' if refuse else "")
+    )
+
+
+def test_a_finished_reviewer_of_a_pull_request_on_main_has_its_merge_handed_off(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
+    _handoff_stand_in(workflow)
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 600)
+
+    assert done[0] == 0, done[2]
+    # From the clean worktree of the pull request, at its published head.
+    assert workflow.calls("merge-when-current") == [
+        f"merge-when-current --handoff 7 in {workflow.worktree(7)}"
+    ]
+    assert workflow.git("rev-parse", "HEAD", cwd=workflow.worktree(7)) == head
+    assert not (notes / "cloud-7").exists()
+    assert _stuck(notes) == []
+
+
+def test_a_refused_handoff_is_named_once_and_leaves_the_round_to_a_fresh_reviewer(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
+    _handoff_stand_in(workflow, refuse=True)
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 600)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    assert _stuck(notes) == [
+        "cloud-7 review finished, but its handoff was refused: merge refused: checks failed"
+    ]
+
+
+def test_room_counts_this_installations_records_against_the_ceiling(
+    workflow: Workflow, notes: Path
+) -> None:
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "cloud_sessions": 3}))
+    pulls = {}
+    for number in (7, 8, 9):
+        head = workflow.add_pull_request(number, draft=number != 9)
+        pulls[number] = _pull(draft=number != 9, head=head)
+    _keep(notes, 7, _worker(_NOW))
+    _keep(notes, 8, _worker(_NOW, url="", status="retryable"))
+    _keep(notes, 9, _worker(_NOW))
+    snapshot = _snapshot(workflow, pulls)
+
+    done = workflow.run_python(
+        "cloud_workers.py", "room", str(workflow.repo), str(snapshot),
+        env={"WORKFLOW_NOW": str(_NOW)},
+    )  # fmt: skip
+
+    assert done.returncode == 0, done.stderr
+    # 7 is in flight; 8 never launched; 9's pull request is ready.
+    assert done.stdout.strip() == "2"
+
+
+def test_session_list_shows_the_ceiling_with_the_number_in_flight(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 60)[0] == 0
+
+    done = workflow.run("list", env={"WORKFLOW_NOW": str(_NOW + 60)})
+
+    assert done.returncode == 0, done.stderr
+    assert "cloud-places  1 in flight, ceiling 20" in done.stdout.splitlines()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_other_programs_show_no_cloud_places(
+    workflow: Workflow, notes: Path, program: str
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 60, program)[0] == 0
+
+    done = workflow.run("list", env={"WORKFLOW_NOW": str(_NOW + 60)})
+
+    assert done.returncode == 0, done.stderr
+    assert "cloud-places" not in done.stdout
+
+
+def test_the_first_report_is_kept_as_life(workflow: Workflow, notes: Path) -> None:
+    workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW))
+    at = _NOW + 3 * _MINUTE
+    comment = {
+        "id": 5,
+        "body": f"{_MARKER}\nStarted.",
+        "created_at": datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "html_url": "https://github.com/example-org/example-app/pull/7#issuecomment-5",
+        "user": {"login": "example-owner"},
+    }
+    (workflow.state / "comments-7.json").write_text(json.dumps([[comment]]))
+
+    done = workflow.run_python(
+        "cloud_workers.py", "poll", str(workflow.repo), env={"WORKFLOW_NOW": str(at + 60)}
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads((notes / "cloud-7").read_text())["first_report_at"] == at
+
+
+# The tick under `auto` starts the right program for each case.
+
+_SCREEN_DIFF = (
+    "diff --git a/ui/src/screen.tsx b/ui/src/screen.tsx\n"
+    "--- a/screen.tsx\n+++ b/screen.tsx\n@@ -1 +1 @@\n"
+    "-<button>Old</button>\n+<button>New</button>\n"
+)
+
+
+def _auto(workflow: Workflow, **settings: int) -> dict[str, str]:
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), **settings}))
+    workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    return {"WORKFLOW_NOW": str(_NOW), "TZ": "UTC", "WORKFLOW_WORKER_PROGRAM": "auto"}
+
+
+def _cloud_args(workflow: Workflow) -> list[str]:
+    return (workflow.state / "cloud-args").read_bytes().decode().split("\0")[:-1]
+
+
+def _full_cloud(workflow: Workflow) -> None:
+    """Another ticket's cloud worker in flight, which fills a ceiling of one. It started over an
+    hour ago, so no launch of the last hour raises the ceiling."""
+    head = workflow.add_pull_request(8)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    _keep(notes, 8, _worker(_NOW - 70 * _MINUTE, launch_head=head, first_report_at=_NOW - 69 * _MINUTE))
+
+
+def test_auto_gives_work_without_screen_changes_to_codex(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-7")
+    assert not workflow.calls("tmux cloud-7 new-session")
+
+
+def test_auto_sends_work_without_screen_changes_to_the_cloud_once_codex_is_full(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+
+    done = workflow.run_script("tick", env=_auto(workflow, codex_workers=0))
+
+    assert done.returncode == 0, done.stderr
+    record = json.loads((workflow.repo / ".local/workflow/cloud-7").read_text())
+    assert record["url"] == _URL
+    assert record["role"] == "worker"
+    assert not workflow.is_running("ticket-7")
+    assert not workflow.is_running("codex-7")
+
+
+def test_auto_lets_work_without_screen_changes_wait_when_codex_and_the_cloud_are_full(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, codex_workers=0, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert "7 waits: no room for Codex on the machine nor in the cloud" in done.stdout
+    assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+    assert not workflow.is_running("ticket-7")
+
+
+def test_auto_sends_screen_work_to_the_cloud_while_it_has_room(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads((workflow.repo / ".local/workflow/cloud-7").read_text())["url"] == _URL
+    assert (workflow.repo / ".local/workflow/cloud-built-7").exists()
+    assert not workflow.is_running("ticket-7")
+    sentence = _cloud_args(workflow)[3]
+    assert sentence.startswith("Implement pull request 7")
+    assert (
+        "Never end your turn to wait for checks or answers: check every three minutes instead, "
+        "with one GitHub call per check." in sentence
+    )
+
+
+def test_auto_gives_screen_work_to_local_claude_while_the_cloud_is_full(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("ticket-7")
+    assert not workflow.is_running("codex-7")
+    assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
+def test_auto_starts_an_independent_review_in_the_cloud(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(
+        '[{"body":"<!-- workflow-review round=1 result=sent-back --> Fix it"}]'
+    )
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    record = json.loads((workflow.repo / ".local/workflow/cloud-7").read_text())
+    assert record["role"] == "review"
+    assert record["round_before"] == 1
+    assert not (workflow.repo / ".local/workflow/cloud-built-7").exists()
+    assert not workflow.is_running("review-7")
+    arguments = _cloud_args(workflow)
+    # At the level a local reviewer would get.
+    effort = workflow.run_script("review-effort", "7").stdout.split()[0]
+    assert arguments[:3] == ["--effort", effort, "--cloud"]
+    sentence = arguments[3]
+    assert sentence.startswith("Review pull request 7")
+    assert "report review finished on the last line" in sentence
+    assert "never run merge-when-current" in sentence
+    assert "check every three minutes instead, with one GitHub call per check" in sentence
+    # The record keeps the tick from starting a local reviewer beside it.
+    again = workflow.run_script("tick", env={**_auto(workflow), "WORKFLOW_NOW": str(_NOW + 180)})
+    assert again.returncode == 0, again.stderr
+    assert not workflow.is_running("review-7")
+    assert len(workflow.calls(f"claude --effort {effort}")) == 1
+
+
+def test_auto_starts_a_local_review_while_the_cloud_is_full(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("review-7")
+    assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
+def test_a_review_takes_the_free_cloud_place_before_a_new_build(workflow: Workflow) -> None:
+    # The draft is the older ticket, which the merge train's order would start first.
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    workflow.add_pull_request(9, draft=False)
+
+    done = workflow.run_script("tick", env=_auto(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    notes = workflow.repo / ".local/workflow"
+    assert json.loads((notes / "cloud-9").read_text())["role"] == "review"
+    assert not (notes / "cloud-7").exists()
+    assert workflow.is_running("ticket-7")
+
+
+def test_a_ticket_moved_from_the_cloud_starts_on_the_machine(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    usual = workflow.bin / "gh"
+    (workflow.state / "gh-usual").write_text(usual.read_text())
+    workflow.fake("gh", _GH_PATCH)
+    _keep(notes, 7, _worker(_NOW - 25 * _MINUTE, launch_head=head))
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    assert not (notes / "cloud-7").exists()
+    assert list(notes.glob("cloud-moved-7-*"))
+    # No screen work: Codex, never the cloud again in this state.
+    assert workflow.is_running("codex-7")
+    assert not workflow.calls("tmux cloud-7 new-session")
+    assert (workflow.state / "body-7").read_text().startswith("Moved to the machine at ")
+
+
+def test_other_programs_keep_their_meaning_beside_auto(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    env["WORKFLOW_WORKER_PROGRAM"] = "cloud"
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stderr
+    # Reviewers stay local unless the program is auto.
+    assert workflow.is_running("review-7")
+    assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
+def test_the_wake_shows_the_ceiling_with_the_number_in_flight(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 60)[0] == 0
+    workflow.orchestrator("idle")
+
+    # The routine look runs at night: 18:00 UTC is 03:00 in Tokyo.
+    done = workflow.run_script("wake", env={"WORKFLOW_NOW": str(_NOW + 60), "TZ": "Asia/Tokyo"})
+
+    assert done.returncode == 0, done.stderr
+    [message] = workflow.sent()
+    assert "Cloud: 1 in flight, ceiling 20." in message
+    assert "cloud-places" not in message

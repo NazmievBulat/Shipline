@@ -370,7 +370,8 @@ Set `WORKFLOW_WORKER_PROGRAM=cloud` in the tick's environment, or write `cloud` 
 at medium effort. `claude` switches back to local Claude; `codex` keeps its existing meaning.
 Cloud starts use Codex's screen exclusions and conservative empty-diff routing; excluded
 tickets stay with local Claude. A `cloud-built-N` marker keeps sent-back cloud tickets in
-the cloud for fix rounds, with those same exclusions. Reviewers stay local.
+the cloud for fix rounds, with those same exclusions. Reviewers stay local, except under the
+worker program `auto` below.
 The tick starts no cloud worker above 85% of the 5-hour window unless it resets within an
 hour; unread usage waits too. Cloud starts do not wait for local memory or load.
 
@@ -393,8 +394,8 @@ blockers with their exact errors, owner questions and ready by pull request comm
 `<!-- cloud-worker -->`. A question ends as "Asking the owner" says: the choices one line each,
 each beginning with its reply word, the line `Owner only: yes` or `Owner only: no`, and the
 reply words, the recommended one first. An answer it is given in its session it reports on the
-pull request before it carries on. It never ends its turn to wait for an answer; it polls the
-pull request's comments every three minutes instead. The tick relays the reports without a
+pull request before it carries on. It never ends its turn to wait for checks or answers; it
+checks every three minutes instead, with one GitHub call per check. The tick relays the reports without a
 model: a final question rings the phone once through `notify` and appears in the wake as
 `asking the owner: cloud-N`; a `Blocked` report is told to the orchestrator once. A question
 marked `Owner only: no` with no answer after `answer_for_owner_after_minutes` gets its
@@ -452,6 +453,50 @@ at once the same way. A worker still quiet that long
 after its wake is named in the wake once, `stuck? cloud-N (60 min, woken once)`, and is not
 woken again in that stretch. An attach that fails (no box, an ended or expired session, a usage
 limit shown, text already in the box) is logged once and never tried again in that stretch.
+
+### The worker program auto
+
+`auto` (`WORKFLOW_WORKER_PROGRAM=auto`, or `auto` in `.local/workflow/worker-program`) runs
+Claude in the cloud first and on the machine only when the cloud is full. `claude`, `codex`
+and `cloud` keep their meaning. Under `auto` a draft goes:
+
+- with no screen changes (Codex's screen check), to Codex while fewer than `codex_workers` of
+  `shipline.json` (8 by default) Codex workers run, else to the cloud while it has room, else
+  it waits for the next tick;
+- with screen changes, to the cloud while it has room, else to local Claude within the
+  machine's memory and load limits.
+
+An independent review starts in the cloud while it has room, else as local Claude. Ready pull
+requests come before drafts in a tick, so a review takes a free cloud place before a new build.
+Conflict-resolution and hand-back reviewers stay local. A cloud reviewer follows "Review pull
+request N": it runs the panel where it can run it, and its subagents otherwise; it publishes
+each round with its round marker, puts a sent-back pull request back to draft, and reports by
+`<!-- cloud-worker -->` comments, `review sent back` or `review finished` on the last line. It
+never merges and never runs `merge-when-current`: on its `review finished` the tick runs
+`session cloud-handoff N`, which hands the passed head to the merge line from a clean local
+worktree of the pull request, as a local reviewer would. A refused handoff is named in the wake
+once, and the next tick starts a fresh reviewer.
+
+Cloud room is measured. A worker is in flight until its pull request is ready, a reviewer until
+it publishes a round. A session shows life with its first report comment or its first push.
+The ceiling starts at `cloud_sessions` (20 by default). A launch with no life 20 minutes after
+it started sets the ceiling to the number in flight without the launches waiting with it,
+never below 1. When the cloud is full by the ceiling and every launch of the last hour showed
+life within 15 minutes, the ceiling rises by 2, at most once an hour and up to twice the
+setting. The ceiling is kept in `.local/workflow/cloud-ceiling.json`; `session list` ends with
+`cloud-places  N in flight, ceiling C`, and the wake check-in shows it as `Cloud:`. The usage
+window still holds cloud starts.
+
+A session with no life 20 minutes after its launch counts as waiting in the cloud's queue. Its
+ticket moves to the machine: Codex for no screen work, local Claude for screen work. The tick
+gives the description a first line, `Moved to the machine at <time> UTC: a session started for
+this ticket before then stops now, without pushing or commenting.`, which every cloud prompt
+says to read before each push and each report. The old record is kept as
+`cloud-moved-N-<start>` and the move is named once in the wake, so a ticket never has two live
+builders. A session that showed life but whose pull request (its head and draft state) has not
+changed for 60 minutes (reviewer) or 90 minutes (worker), and that is not blocked or waiting
+for an answer, is stalled: the tick starts one fresh session for it in the same way, on the
+machine with that first line, once per state of the pull request, and names it in the wake.
 
 ## "Fix the failed check of pull request N: job J of run R, first failing test T"
 
@@ -973,7 +1018,7 @@ The orchestrator session does what needs judgment:
   sent back (`shipline decide allowance N --round R`), a hand-back for judgment and a restart
   of a session (`shipline decide hand-back N` or `shipline decide restart N`, with `--session`,
   `--judgment` and `--message`), and the program of a ticket's next worker
-  (`shipline decide program N claude|codex|cloud`). The script checks each against these
+  (`shipline decide program N claude|codex|cloud|auto`). The script checks each against these
   rules, records it in `.local/workflow/decisions.jsonl` of the main checkout, a refusal too,
   and does the act itself: the label, the `start-plan` line, the entry under `Answers given
   for the owner`, `review-N.allow-round`, the `Worker:` line and `worker-program-N`. When the
