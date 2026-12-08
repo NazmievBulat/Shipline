@@ -5,6 +5,7 @@ of usage (RULES.md, "The usage switch").
                                     once, and print `claude=<tight|room> codex=<tight|room>`
     usage_switch.py list <main>     the lines `session list` ends with: each program's
                                     allowance, as the tick last read it, and whether it is tight
+    usage_switch.py rest <main>     keep the switch while no start goes by `auto`, unlisted
 
 Claude's allowance is what `usage` prints, Codex's what `usage codex` prints: its last dated quota
 message and what its command line reports. A program is tight when its 5-hour window is above
@@ -12,8 +13,11 @@ message and what its command line reports. A program is tight when its 5-hour wi
 `weekly_tight_percent`. An allowance that cannot be read is tight, for that program alone.
 
 The tick reads both once a tick under `auto` and keeps them in `usage-switch.json` of the state
-folder; it removes the file under any other program. A switch, the state of the two, is named in
-the wake when it begins and when it ends, once each.
+folder. Under any other program, with no ticket recorded `auto`, the switch rests: kept, so it is
+not named again when `auto` comes back, but no longer listed. A switch, the state of the two, is
+named in the wake when it begins and when it ends, once each. Each name is a note numbered in
+turn (`usage-switch-<number>.json`), whatever the clock says, so the wake reads them in order; a
+run cut before it kept the switch writes the same note again when it runs again.
 """
 
 from __future__ import annotations
@@ -38,6 +42,8 @@ RESET_SECONDS = 3600
 READ_SECONDS = 30
 # A kept reading older than this is read again by the pick.
 FRESH_SECONDS = 600
+# The digits of a note's number, so the wake's name order is the numbers' order.
+NOTE_DIGITS = 12
 WINDOWS = ("five_hour", "seven_day")
 SHOWN = {"five_hour": "5-hour", "seven_day": "weekly"}
 
@@ -209,29 +215,46 @@ def kept(notes: Path) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def _number(value: dict[str, object] | None) -> int:
+    """The number of the last note the kept switch told, 0 before any."""
+    number = value.get("told") if value else None
+    return number if type(number) is int and number >= 0 else 0
+
+
 def note(notes: Path, moment: int, claude: Allowance, codex: Allowance) -> str | None:
-    """Keeps both allowances and tells the wake of a change of the switch, once."""
+    """Keeps both allowances and tells the wake of a change of the switch, once. The note is
+    numbered after the last one kept: a run cut before it kept the switch rewrites that note."""
     folder = _folder(notes)
     before = kept(notes)
     told = line(claude, codex, str(before.get("mode")) if before else "none")
+    number = _number(before)
     if told is not None:
-        pending = folder / "stuck.pending"
-        _write(pending / f"usage-switch-{moment}.json", {"line": told})
-        if not os.environ.get("SHIPLINE_SHADOW"):
-            log = workflow_config.log_folder() / "wake.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with log.open("a") as stream:
-                stream.write(f"{moment} {told}\n")
+        number += 1
+        _write(folder / "stuck.pending" / f"usage-switch-{number:0{NOTE_DIGITS}d}.json",
+               {"line": told})
     _write(
         folder / STATE,
         {
             "at": moment,
             "mode": mode(claude, codex),
+            "told": number,
             "claude": claude.kept(),
             "codex": codex.kept(),
         },
     )
+    if told is not None and not os.environ.get("SHIPLINE_SHADOW"):
+        log = workflow_config.log_folder() / "wake.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as stream:
+            stream.write(f"{moment} {told}\n")
     return told
+
+
+def rest(notes: Path) -> None:
+    """Keeps the switch, its mode and its number, while no start goes by `auto`, unlisted."""
+    value = kept(notes)
+    if value is not None and not value.get("resting"):
+        _write(_folder(notes) / STATE, {**value, "resting": True})
 
 
 def current(notes: Path, moment: int) -> tuple[Allowance, Allowance]:
@@ -267,7 +290,7 @@ def shown(allowance: Allowance) -> str:
 
 def listed(notes: Path) -> list[str]:
     value = kept(notes)
-    if value is None:
+    if value is None or value.get("resting"):
         return []
     lines = []
     for key, program in (("claude", "Claude"), ("codex", "Codex")):
@@ -281,13 +304,16 @@ def listed(notes: Path) -> list[str]:
 
 
 def main() -> int:
-    if len(sys.argv) != 3 or sys.argv[1] not in ("state", "list"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("state", "list", "rest"):
         print(__doc__, file=sys.stderr)
         return 2
     notes = Path(sys.argv[2]) / workflow_config.current().state_folder
     if sys.argv[1] == "list":
         for shown_line in listed(notes):
             print(shown_line)
+        return 0
+    if sys.argv[1] == "rest":
+        rest(notes)
         return 0
     moment = now()
     claude, codex = read(moment)

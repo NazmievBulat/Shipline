@@ -548,7 +548,8 @@ Codex command line reports of its limits in its own session logs, the fuller of 
 program is tight when its 5-hour window is above `tight_percent` of `shipline.json` (85 by
 default) and does not reset within the hour, or its weekly window is above
 `weekly_tight_percent` (92 by default). An allowance that cannot be read is tight, for that
-program alone.
+program alone; so is Codex's when either source names a reset more than 8 days ahead, which no
+window has.
 
 - Claude tight, Codex not: a draft with no screen changes, and its fix round, goes to Codex
   while fewer than `codex_workers` run, else it waits. Screen work waits for Claude: the screen
@@ -562,16 +563,21 @@ program alone.
 A sent-back ticket keeps the program that built its last round for its fix round, unless that
 program is tight. The builder is the newest of the markers `codex-built-N`, `cloud-built-N` and
 `claude-built-N`, which a local Claude worker's start leaves. A ticket moved from the cloud's
-queue goes to the machine as above. A ticket whose worker program the orchestrator recorded
+queue goes to the machine: its fix round keeps the builder of the round before the moved launch,
+which the launch's record keeps (`built_before`), as the moved session itself leaves
+`cloud-built-N` once its address is known; a first round goes as above. A ticket whose worker program the orchestrator recorded
 keeps it, whatever the switch; one recorded as `auto` follows the switch under any default.
 
 A switch is named in the wake once when it begins, `usage: Claude tight until <time>, starts go
 to Codex` or the same of Codex, and once when it ends; with both tight it says which program
-resets first and when. The tick keeps both allowances in `.local/workflow/usage-switch.json`,
+resets first and when. Each name is a note numbered in turn, whatever the clock says, so the
+wake reads a switch before its end; a tick cut before it kept the switch writes the same note
+again. The tick keeps both allowances in `.local/workflow/usage-switch.json`,
 and `session list` ends with `allowance-claude` and `allowance-codex`: each program's windows
 and whether it is tight, which the readers of the list take for no session. When no start
-was routed under `auto` in a tick of another default, the file goes and the list shows no
-allowance.
+was routed under `auto` in a tick of another default, and no ticket is recorded `auto`, the
+switch rests: the list shows no allowance, and the switch is kept, so `auto` coming back names
+only a change since.
 
 ## "Fix the failed check of pull request N: job J of run R, first failing test T"
 

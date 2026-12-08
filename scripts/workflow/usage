@@ -27,7 +27,8 @@
 #     `$CODEX_HOME/sessions` (`~/.codex` by default): the last count that names them.
 #
 # A window neither names, or whose reset has passed, has not started. It fails, printing
-# nothing, only when the kept quota message cannot be read.
+# nothing, when the kept quota message cannot be read or either source names a reset more than
+# 8 days ahead, which no window has (a reset in milliseconds, say).
 #
 # `curl`, `jq` and `date` are found on the PATH, and the paths below can be pointed elsewhere,
 # so a test can replace all of them.
@@ -219,6 +220,9 @@ codex_report() {
   ' 2>/dev/null
 }
 
+# The furthest ahead a Codex window may reset: its weekly window, and a day to spare.
+FURTHEST_RESET=$((8 * 86400))
+
 codex_lines() (
   local config folder quota window percent at
   local five=0 five_at=$((NOW + 5 * 3600)) five_state=" not_started"
@@ -227,7 +231,10 @@ codex_lines() (
   eval "$config"
   folder=$SHIPLINE_REPO/$SHIPLINE_STATE_FOLDER
   while read -r window percent at; do
-    [[ $percent =~ ^[0-9]+$ && $at =~ ^[0-9]+$ ]] && ((at > NOW)) || continue
+    [[ $percent =~ ^[0-9]+$ && $at =~ ^[0-9]{1,18}$ ]] && ((at > NOW)) || continue
+    # No window resets more than a week ahead: a reset beyond that, as one in milliseconds, is
+    # not a time Codex's usage can be judged by, and the read fails for Codex alone.
+    ((at - NOW <= FURTHEST_RESET)) || return 1
     case $window in
       five_hour)
         if [[ -n $five_state ]] || ((percent > five)); then
@@ -243,7 +250,7 @@ codex_lines() (
   done < <(codex_report)
   if [[ -e $folder/codex-quota ]]; then
     read -r quota <"$folder/codex-quota" || return 1
-    [[ $quota =~ ^[0-9]{1,18}$ ]] || return 1
+    [[ $quota =~ ^[0-9]{1,18}$ ]] && ((quota - NOW <= FURTHEST_RESET)) || return 1
     if ((quota > NOW && quota - NOW <= 5 * 3600)); then
       five=100 five_at=$quota five_state=""
     elif ((quota > NOW)); then

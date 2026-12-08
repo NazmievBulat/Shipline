@@ -454,7 +454,8 @@ def test_other_programs_show_no_allowance(workflow: Workflow) -> None:
     done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"})
 
     assert done.returncode == 0, done.stderr
-    assert not (_notes(workflow) / "usage-switch.json").exists()
+    # Kept, so `auto` coming back does not name the switch again, but resting and unlisted.
+    assert json.loads((_notes(workflow) / "usage-switch.json").read_text())["resting"] is True
     listed = workflow.run("list", env={"WORKFLOW_NOW": str(_NOW)})
     assert "allowance-" not in listed.stdout
 
@@ -633,4 +634,23 @@ def test_the_switch_is_kept_while_a_ticket_is_recorded_auto(workflow: Workflow) 
     (_notes(workflow) / "worker-program-9").unlink()
     again = workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 360), "TZ": "UTC"})
     assert again.returncode == 0, again.stderr
-    assert not (_notes(workflow) / "usage-switch.json").exists()
+    assert json.loads((_notes(workflow) / "usage-switch.json").read_text())["resting"] is True
+
+
+def test_a_cloud_pick_gone_to_the_machine_under_auto_is_not_held_by_claudes_usage(
+    workflow: Workflow,
+) -> None:
+    """A draft the pick sent to the cloud whose start goes to Codex after all, Claude having got
+    tight: the machine's pacing holds it, Claude's usage window does not (the route judged it)."""
+    moment = int(time.time())
+    _pick_ready(workflow, moment)
+    _claude(workflow, 95, now=moment)
+    env = {"WORKFLOW_NOW": str(moment)}
+
+    held = workflow.run_python("ticket_starts.py", "machine-holds", str(workflow.repo), env=env)
+    under_auto = workflow.run_python(
+        "ticket_starts.py", "machine-holds", str(workflow.repo), "auto", env=env
+    )
+
+    assert held.returncode == 1 and "usage window" in held.stdout, held.stdout + held.stderr
+    assert under_auto.returncode == 0, under_auto.stdout + under_auto.stderr

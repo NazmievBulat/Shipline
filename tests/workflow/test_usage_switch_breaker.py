@@ -481,18 +481,52 @@ def test_a_fix_round_built_by_codex_after_claude_stays_with_codex(workflow: Work
     assert _started(workflow) == "codex"
 
 
+def _moved_launch(workflow: Workflow, head: str) -> None:
+    """A cloud launch of ticket 7's worker, reserved and given its address as the tick does,
+    whose session then waited in the cloud's queue and was moved to the machine."""
+    notes = _notes(workflow)
+    for command in (
+        ["reserve", str(workflow.repo), "7", "--role", "worker", "--head", head],
+        ["address", str(workflow.repo), "7", "https://claude.ai/code/session_01Cloud?m=0"],
+    ):
+        done = workflow.run_python(
+            "cloud_workers.py", *command, env={"WORKFLOW_NOW": str(_NOW - _HOUR)}
+        )
+        assert done.returncode == 0, done.stderr
+    record = json.loads((notes / "cloud-7").read_text())
+    record.update(moved_at=_NOW - 30 * 60, moved_because="no life", state=[head, True])
+    (notes / f"cloud-moved-7-{record['started_at']}").write_text(json.dumps(record))
+    (notes / "cloud-7").unlink()
+
+
 def test_a_fix_round_moved_from_the_cloud_keeps_claude_that_built_it(workflow: Workflow) -> None:
     """Done means 6: Claude built the last round and has room; its fix round, moved from the
-    cloud's queue to the machine, stays with Claude rather than going to Codex."""
-    workflow.add_pull_request(7)
+    cloud's queue to the machine, stays with Claude rather than going to Codex. The earlier
+    round is a real one: its marker is there before the fix round's launch."""
+    head = workflow.add_pull_request(7)
     _claude(workflow, 20)
     (_notes(workflow) / "cloud-built-7").touch()
-    (_notes(workflow) / "cloud-moved-7-1").write_text(json.dumps({"role": "worker"}))
+    time.sleep(0.02)
+    _moved_launch(workflow, head)
 
     done = _tick(workflow)
 
     assert done.returncode == 0, done.stderr[-600:]
     assert _started(workflow) == "claude"
+
+
+def test_a_first_round_moved_from_the_cloud_still_goes_to_codex(workflow: Workflow) -> None:
+    """#124: a first round with no screen work, moved from the cloud's queue, goes to Codex,
+    though its own address left `cloud-built-7`."""
+    head = workflow.add_pull_request(7)
+    _claude(workflow, 20)
+    _moved_launch(workflow, head)
+    assert (_notes(workflow) / "cloud-built-7").exists()
+
+    done = _tick(workflow)
+
+    assert done.returncode == 0, done.stderr[-600:]
+    assert _started(workflow) == "codex"
 
 
 # 7. The 5-hour window's reset within the hour ignored.
