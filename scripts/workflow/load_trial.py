@@ -754,6 +754,18 @@ def prepare(checkout: Path, repository: str, ci_seconds: int) -> None:
                 f"{repository} is not a load trial's repository: its main has no {MARKER}. "
                 "A trial runs only on a repository with no commit yet, or one a trial seeded."
             ) from None
+        # The tick works on the repository shipline.json names: a trial seeded for another name
+        # would tick that one.
+        for path in (MARKER, "shipline.json"):
+            try:
+                named = json.loads(git(checkout, "show", f"origin/main:{path}")).get("repository")
+            except Refused, ValueError, AttributeError:
+                named = None
+            if named != repository:
+                raise Refused(
+                    f"the trial's repository in {checkout} was seeded for {named}, not "
+                    f"{repository}: its {path} names that one"
+                )
     if git(checkout, "status", "--porcelain"):
         raise Refused(f"the checkout {checkout} has changes of its own; the trial leaves them")
     if has_branches:
@@ -798,9 +810,6 @@ def open_tickets(
         git(checkout, "add", "--all")
         git(checkout, "commit", "--quiet", "-m", f"chore: the shared files of load trial {run}")
         git(checkout, "push", "--quiet", "origin", "HEAD:refs/heads/main")
-    # The marker is read from GitHub too: the pull requests go where the API says, whatever the
-    # checkout's origin is.
-    gh("api", f"repos/{repository}/contents/{MARKER}?ref=main")
     tree = git(checkout, "rev-parse", "HEAD^{tree}")
     parent = git(checkout, "rev-parse", "HEAD")
     branches = {}
@@ -963,6 +972,10 @@ def tick(
             _end(process)
             code = None
             reason = f"timed out after {TICK_TIMEOUT_SECONDS:g} s"
+        except KeyboardInterrupt:
+            # A tick in a session of its own gets no Ctrl-C: it would go on after the run.
+            _end(process)
+            raise
     seconds = time.time() - began
     said = out_path.read_text(errors="replace").splitlines()
     errors = err_path.read_text(errors="replace").splitlines()
@@ -1113,6 +1126,9 @@ def run(arguments: argparse.Namespace) -> int:
     if arguments.create:
         create(repository)
     prepare(checkout, repository, arguments.ci_seconds)
+    # The marker is read from GitHub too, before anything is written there: the label and the
+    # pull requests go where the API says, whatever the checkout's origin is.
+    gh("api", f"repos/{repository}/contents/{MARKER}?ref=main")
     ensure_label(repository)
     # Only now: the folder may be inside the checkout, which the clone and the seed find empty.
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)

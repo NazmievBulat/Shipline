@@ -22,7 +22,8 @@ again.
 - A throwaway repository: none yet (`--create` makes a private one), an empty one, or one a
   trial seeded before. A repository with any branch at all whose `main` holds no
   `load-trial.json` is refused before anything is written to it, so a trial never opens its
-  tickets on a real one.
+  tickets on a real one. So is a trial's repository seeded for another name than the one given,
+  and a name whose `main` on GitHub holds no `load-trial.json`, whatever the checkout's origin.
 - Nothing else working on the machine. The machine's memory, the time of its last start and the
   GitHub budget are shared by every installation on it: another repository's starts hold the
   trial's back, and its calls are counted beside the trial's.

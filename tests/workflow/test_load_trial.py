@@ -1082,6 +1082,71 @@ def test_a_repository_with_another_default_branch_is_refused(setup: Setup) -> No
     assert setup.calls("gh api -X POST") == []
 
 
+def test_a_run_stopped_by_hand_ends_the_tick_that_was_running(setup: Setup) -> None:
+    import signal
+    import time
+
+    tick = setup.bin / "slow-tick"
+    pid = setup.root / "tick.pid"
+    tick.write_text(f"#!/bin/bash\necho $$ > {pid}\nexec sleep 100\n")
+    tick.chmod(0o755)
+    trial = subprocess.Popen(
+        [sys.executable, "-B", str(SCRIPTS / "load_trial.py"), "run", "--repository", REPOSITORY,
+         "--checkout", str(setup.checkout), "--folder", str(setup.root / "trial"),
+         "--tickets", "2", "--open-seconds", "0", "--hours", "1"],
+        cwd=setup.root, env={**setup.env, "SHIPLINE_LOAD_TRIAL_TICK": str(tick)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not pid.exists() or not pid.read_text().strip():
+            assert time.monotonic() < deadline and trial.poll() is None, trial.communicate()
+            time.sleep(0.1)
+        trial.send_signal(signal.SIGINT)
+        trial.communicate(timeout=60)
+    finally:
+        trial.kill()
+    ticking = int(pid.read_text())
+
+    assert "ended: stopped by hand" in (setup.root / "trial" / "report.md").read_text()
+    try:
+        os.kill(ticking, 0)
+    except ProcessLookupError:
+        return
+    os.kill(ticking, 9)
+    pytest.fail("the tick that was running when the run was stopped is still running")
+
+
+def test_a_trial_named_for_another_repository_than_its_checkout_s_writes_nothing_to_it(
+    setup: Setup,
+) -> None:
+    done = setup.run(
+        "run", "--repository", "example/other-app", "--checkout", str(setup.checkout),
+        "--folder", str(setup.root / "trial"), "--tickets", "10", "--hours", "0.01",
+        "--open-seconds", "0",
+    )
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert setup.calls("gh api -X POST") == []
+    assert setup.calls("tick") == []
+
+
+def test_a_trial_s_repository_seeded_for_another_name_is_refused(setup: Setup) -> None:
+    for path, text in load_trial.seed("example/other-app").items():
+        (setup.checkout / path).parent.mkdir(parents=True, exist_ok=True)
+        (setup.checkout / path).write_text(text)
+    setup.git("add", "-A")
+    setup.git("commit", "-qm", "a trial seeded for another repository")
+    setup.git("push", "-q", "origin", "HEAD:main")
+
+    done = tiny_run(setup, "--hours", "0.01")
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "example/other-app" in done.stderr
+    assert setup.calls("gh api -X POST") == []
+    assert setup.calls("tick") == []
+
+
 @pytest.mark.parametrize("given", [("--tickets", "0"), ("--shared", "1.5"), ("--hours", "0")])
 def test_a_run_given_what_cannot_be_run_is_refused_before_anything_is_written(
     setup: Setup, given: tuple[str, str]
