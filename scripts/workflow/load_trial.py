@@ -365,24 +365,32 @@ def measure(
     merges = len(merged_at)
 
     ticks = of("tick")
+    # Each half hour from the start; the last one ends with the run.
+    bounds = [start + HALF_HOUR * at for at in range(math.ceil((end - start) / HALF_HOUR) or 1)]
+
+    def half(at: float) -> int:
+        return min(max(int((at - start) // HALF_HOUR), 0), len(bounds) - 1)
+
+    merged_in = Counter(half(moment) for moment in merged_at.values())
+    samples: dict[int, list[dict[str, Any]]] = {}
+    for tick in ticks:
+        if "window" in tick:
+            samples.setdefault(half(tick["at"]), []).append(tick)
     halves = []
-    at = start
-    while at < end:
-        until = min(at + HALF_HOUR, end)
-        samples = [tick for tick in ticks if at <= tick["at"] < until and "window" in tick]
-        count = sum(at <= moment < until or (until == end and moment == end) for moment in merged_at.values())
+    for at, began in enumerate(bounds):
+        until = min(began + HALF_HOUR, end)
+        sampled = samples.get(at, [])
         halves.append(
             {
-                "from": at,
+                "from": began,
                 "to": until,
-                "merges": count,
-                "per_hour": count / ((until - at) / HOUR),
-                "window_lowest": min((tick["window"] for tick in samples), default=None),
-                "window_highest": max((tick["window"] for tick in samples), default=None),
-                "line_longest": max((tick.get("line", 0) for tick in samples), default=None),
+                "merges": merged_in[at],
+                "per_hour": merged_in[at] / (max(until - began, 1.0) / HOUR),
+                "window_lowest": min((tick["window"] for tick in sampled), default=None),
+                "window_highest": max((tick["window"] for tick in sampled), default=None),
+                "line_longest": max((tick.get("line", 0) for tick in sampled), default=None),
             }
         )
-        at = until
 
     ready: dict[int, list[float]] = {}
     for row in of("ready"):
@@ -814,7 +822,9 @@ def _state_folder(checkout: Path) -> Path:
     return checkout / str(config.get("state_folder") or ".local/workflow")
 
 
-def tick(folder: Path, checkout: Path, bin_folder: Path, number: int, events: Events) -> None:
+def tick(
+    folder: Path, checkout: Path, bin_folder: Path, number: int, events: Events, pin: str | None
+) -> None:
     """One tick, its output kept beside the trial's notes, and what it says about its starts,
     its failure and the merge line noted."""
     program = os.environ.get("SHIPLINE_LOAD_TRIAL_TICK")
@@ -825,12 +835,12 @@ def tick(folder: Path, checkout: Path, bin_folder: Path, number: int, events: Ev
         "SHIPLINE_REPO": str(checkout),
         "WORKFLOW_WORKER_PROGRAM": "claude",
         "WORKFLOW_USAGE_CACHE": str(_usage(folder)),
+        # The day's metrics run and analyst are no part of the tickets' load.
+        "WORKFLOW_METRICS_DAILY_AT": "",
+        "WORKFLOW_ANALYST_DAILY_AT": "",
     }
-    try:
-        # The Shipline under trial stays the one the trial started with.
-        env["SHIPLINE_PIN"] = git(HERE, "rev-parse", "HEAD")
-    except Refused, OSError:
-        pass
+    if pin:
+        env["SHIPLINE_PIN"] = pin
     ticks = folder / "ticks"
     ticks.mkdir(exist_ok=True, mode=0o700)
     out_path, err_path = ticks / f"{number:04d}.out", ticks / f"{number:04d}.err"
@@ -845,7 +855,10 @@ def tick(folder: Path, checkout: Path, bin_folder: Path, number: int, events: Ev
         try:
             code: int | None = process.wait(timeout=TICK_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             process.wait()
             code = None
             reason = f"timed out after {TICK_TIMEOUT_SECONDS:g} s"
@@ -963,11 +976,12 @@ def run(arguments: argparse.Namespace) -> int:
     folder = Path(arguments.folder or checkout / ".local" / "shipline" / f"load-trial-{run_name}").absolute()
     if (folder / "trial.json").exists():
         raise Refused(f"{folder} holds a trial already; name another folder")
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     if arguments.create:
         create(repository)
     prepare(checkout, repository, arguments.ci_seconds)
     ensure_label(repository)
+    # Only now: the folder may be inside the checkout, which the clone and the seed find empty.
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     events = Events(folder)
     tickets = plan(arguments.tickets, arguments.shared, run=run_name)
     settings: dict[str, Any] = {
@@ -990,6 +1004,11 @@ def run(arguments: argparse.Namespace) -> int:
     write_settings(folder, settings)
     bin_folder = write_stand_in(folder)
     numbers = {int(number) for number in settings["tickets"]}
+    try:
+        # The Shipline under trial stays the one the trial started with.
+        pin = git(HERE, "rev-parse", "HEAD")
+    except Refused, OSError:
+        pin = None
 
     start = time.time()
     settings["start"] = start
@@ -997,16 +1016,25 @@ def run(arguments: argparse.Namespace) -> int:
     deadline = start + arguments.hours * HOUR
     count = 0
     ended = "time is up"
-    while True:
-        tick(folder, checkout, bin_folder, count, events)
-        count += 1
-        if not numbers & open_numbers(repository):
-            ended = "every ticket merged"
-            break
-        due = start + count * arguments.tick_seconds
-        if max(due, time.time()) >= deadline:
-            break
-        time.sleep(max(due - time.time(), 0))
+    try:
+        while True:
+            tick(folder, checkout, bin_folder, count, events, pin)
+            count += 1
+            try:
+                left = numbers & open_numbers(repository)
+            except Refused as error:
+                # Asked again after the next tick; the failure is the trial's, not the tick's.
+                events.add("trial-read-failed", reason=str(error))
+                left = numbers
+            if not left:
+                ended = "every ticket merged"
+                break
+            due = start + count * arguments.tick_seconds
+            if max(due, time.time()) >= deadline:
+                break
+            time.sleep(max(due - time.time(), 0))
+    except KeyboardInterrupt:
+        ended = "stopped by hand"
     end = time.time()
     collected = collect(repository, numbers, start)
     if ended == "every ticket merged" and any(pull["merged_at"] is None for pull in collected["pulls"]):
@@ -1035,8 +1063,11 @@ def _draw(link: str, words: str) -> None:
     sys.stdout.flush()
 
 
-def _work(settings: dict[str, Any], kind: str, number: str, events: Events) -> str:
-    """What the stand-in does for a worker or a reviewer; its last words."""
+def _work(
+    settings: dict[str, Any], kind: str, number: str, events: Events, extends: str | None = None
+) -> str:
+    """What the stand-in does for a worker or a reviewer; its last words. A reviewer of a
+    conflict resolution names the passed head the resolution `extends`, as the gate requires."""
     repository = settings["repository"]
     ticket = settings["tickets"].get(number)
     if ticket is None:
@@ -1090,7 +1121,8 @@ def _work(settings: dict[str, Any], kind: str, number: str, events: Events) -> s
         "api", "-X", "POST", f"repos/{repository}/pulls/{number}/reviews",
         "-f", f"commit_id={head}", "-f", "event=COMMENT",
         "-f", f"body=<!-- workflow-review round={round_number} result=passed -->\n"
-        "The load trial's stand-in reviewer: the checks on this head passed.",
+        + (f"<!-- workflow-conflict extends={extends} -->\n" if extends else "")
+        + "The load trial's stand-in reviewer: the checks on this head passed.",
     )
     events.add("review-passed", number=int(number), round=round_number)
     done = subprocess.run(
@@ -1130,7 +1162,8 @@ def model(folder: Path, words: list[str]) -> int:
     sentence = words[-1] if words else ""
     print(f"  Remote Control: {link}")
     found = re.match(
-        r"(Implement|Fix the failed check of|Review conflict resolution for|Review) pull request (\d+)",
+        r"(Implement|Fix the failed check of|Review conflict resolution for|Review) pull request "
+        r"(\d+)(?: extending passed head ([0-9a-f]{40}))?",
         sentence,
     )
     events = Events(folder)
@@ -1141,7 +1174,7 @@ def model(folder: Path, words: list[str]) -> int:
         kind = "review" if found[1].startswith("Review") else "ticket"
         print(f"• Working on pull request {found[2]} (stand-in model, esc to interrupt)", flush=True)
         try:
-            words_said = _work(settings, kind, found[2], events)
+            words_said = _work(settings, kind, found[2], events, found[3])
         except (Refused, OSError, subprocess.SubprocessError, ValueError) as error:
             words_said = f"Blocked: {error}"
             events.add("model-failed", number=int(found[2]), reason=str(error))

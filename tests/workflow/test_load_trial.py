@@ -113,6 +113,10 @@ with (ROOT / "github.lock").open("a") as lock:
         sys.exit(0)
     if rest[0] != "api":
         sys.exit(f"not a call the trial makes: {args}")
+    if rest[1] == "user":
+        answer({"login": REPOSITORY.split("/")[0]})
+    if rest[1] == "user/repos" and method == "POST":
+        answer({"full_name": REPOSITORY.split("/")[0] + "/" + fields["name"]})
     address = urlsplit(rest[1])
     path = address.path.split("/")
     query = {key: values[0] for key, values in parse_qs(address.query).items()}
@@ -149,6 +153,8 @@ with (ROOT / "github.lock").open("a") as lock:
         answer(state["pulls"][str(number)])
     if where == ["pulls"]:
         wanted = query.get("state", "open")
+        if wanted == "open" and (ROOT / "fail-open-list").exists():
+            answer(None, 1, "HTTP 502: Bad Gateway")
         pulls = [pull for pull in state["pulls"].values()
                  if wanted == "all" or pull["state"] == wanted]
         pulls.sort(key=lambda pull: -pull["number"])
@@ -206,6 +212,9 @@ ROOT = Path(os.environ["TRIAL_ROOT"])
 checkout = Path(os.environ["SHIPLINE_REPO"])
 with (ROOT / "calls.log").open("a") as log:
     log.write("tick " + " ".join(sys.argv[1:]) + "\n")
+names = ("PATH", "SHIPLINE_REPO", "SHIPLINE_PIN", "WORKFLOW_WORKER_PROGRAM", "WORKFLOW_USAGE_CACHE",
+         "WORKFLOW_METRICS_DAILY_AT", "WORKFLOW_ANALYST_DAILY_AT")
+(ROOT / "tick-env.json").write_text(json.dumps({name: os.environ.get(name) for name in names}))
 if (ROOT / "tick-fails").exists():
     print("tick: cannot read the open pull requests", file=sys.stderr)
     sys.exit(1)
@@ -729,6 +738,26 @@ def test_the_stand_in_reviewer_waits_for_checks_then_passes_and_hands_off(setup:
     assert kinds == ["reviewer-started", "review-passed", "handed-off"]
 
 
+def test_the_stand_in_reviewer_of_a_conflict_resolution_names_the_head_it_extends(
+    setup: Setup,
+) -> None:
+    folder = setup.root / "trial"
+    prepared_ticket(setup, folder)
+    github = setup.github()
+    github["pulls"]["3"]["draft"] = False
+    (setup.root / "github.json").write_text(json.dumps(github))
+    passed = "a" * 40
+
+    done = model(setup, folder, "--effort", "high", "--remote-control", "trial-review-3",
+                 f"Review conflict resolution for pull request 3 extending passed head {passed} "
+                 "in files shared/one.txt by the rules of AGENTS.md as it is on main")
+
+    assert done.returncode == 0, done.stderr
+    body = setup.github()["reviews"]["3"][-1]["body"]
+    assert body.startswith("<!-- workflow-review round=1 result=passed -->\n")
+    assert f"\n<!-- workflow-conflict extends={passed} -->\n" in body + "\n"
+
+
 def test_a_stand_in_whose_checks_never_finish_says_so_and_does_not_finish(setup: Setup) -> None:
     folder = setup.root / "trial"
     prepared_ticket(setup, folder)
@@ -798,6 +827,33 @@ def test_a_tiny_run_of_ten_tickets_merges_them_all_and_writes_the_report(setup: 
     assert done.stdout.splitlines()[-1].startswith("pass: ")
 
 
+def test_each_tick_runs_with_the_stand_in_the_trial_s_usage_and_the_shipline_under_trial(
+    setup: Setup,
+) -> None:
+    done = tiny_run(setup, "--hours", "0.0005")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    env = json.loads((setup.root / "tick-env.json").read_text())
+    trial = setup.root / "trial"
+    assert env["PATH"].split(os.pathsep)[0] == str(trial / "bin")
+    assert "load_trial.py model --trial" in (trial / "bin" / "claude").read_text()
+    assert env["SHIPLINE_REPO"] == str(setup.checkout)
+    assert env["SHIPLINE_PIN"] == subprocess.run(
+        ["git", "-C", str(SCRIPTS), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    assert env["WORKFLOW_WORKER_PROGRAM"] == "claude"
+    usage = subprocess.run(
+        ["bash", str(SCRIPTS / "usage")], capture_output=True, text=True,
+        env={**setup.env, "WORKFLOW_USAGE_CACHE": env["WORKFLOW_USAGE_CACHE"],
+             "SHIPLINE_REPO": str(setup.checkout)},
+    )
+    assert [line.split()[:2] for line in usage.stdout.splitlines()] == [
+        ["five_hour", "0"], ["seven_day", "0"]
+    ]
+    # The day's metrics run and analyst are no part of a ticket's load, nor of a trial's.
+    assert env["WORKFLOW_METRICS_DAILY_AT"] == env["WORKFLOW_ANALYST_DAILY_AT"] == ""
+
+
 def test_a_run_stops_at_its_time_and_fails_its_target(setup: Setup) -> None:
     (setup.root / "hold-starts").touch()
 
@@ -822,6 +878,32 @@ def test_a_failing_tick_is_counted_and_the_run_goes_on(setup: Setup) -> None:
     assert numbers["ticks"]["why"] == [
         ["tick: cannot read the open pull requests", numbers["ticks"]["count"]]
     ]
+
+
+def test_a_created_repository_is_private_and_the_login_s_own(setup: Setup) -> None:
+    done = setup.run(
+        "run", "--create", REPOSITORY, "--checkout", str(setup.checkout),
+        "--folder", str(setup.root / "trial"), "--tickets", "2", "--worker-minutes", "0",
+        "--reviewer-minutes", "0", "--tick-seconds", "0", "--open-seconds", "0",
+        "--poll-seconds", "0", "--hours", "0.05",
+    )
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    [created] = setup.calls("gh api -X POST user/repos")
+    assert created.split()[5:] == ["-f", "name=trial-app", "-F", "private=true"]
+    assert setup.github()["pulls"]["1"]["state"] == "closed"
+
+
+def test_a_failed_read_of_the_open_tickets_ends_no_run(setup: Setup) -> None:
+    (setup.root / "fail-open-list").touch()
+
+    done = tiny_run(setup, "--hours", "0.0005")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    trial = setup.root / "trial"
+    assert "ended: time is up" in (trial / "report.md").read_text()
+    failed = [row for row in load_trial.Events(trial).read() if row["event"] == "trial-read-failed"]
+    assert failed and "HTTP 502" in failed[0]["reason"]
 
 
 def test_a_repository_that_is_not_a_trial_s_is_refused(setup: Setup) -> None:
