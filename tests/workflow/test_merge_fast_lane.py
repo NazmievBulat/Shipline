@@ -331,6 +331,32 @@ def test_a_squash_github_refuses_right_after_another_is_retried(
         assert "could not merge pull request 9" in done.stdout
 
 
+def test_a_member_behind_the_first_whose_worktree_is_gone_keeps_its_place(github: GitHub) -> None:
+    """The fast-lane pass leaves a member it cannot judge untouched, as the line does today."""
+    workflow = github.workflow
+    members = {"7": ("ticket/seven", "shared.txt"), "8": ("ticket/eight", "eight.txt")}
+    workflow.running("review-8")
+    for number, (branch, path) in members.items():
+        _hand_off(github, number, branch, path)
+    for number in members:
+        workflow.run("stop", f"review-{number}")
+    workflow.git("worktree", "remove", "--force", str(workflow.worktree(8)))
+    old = github.base
+    github.base = _change(workflow, workflow.repo, "other.txt", "main\n", "feat: another")
+    workflow.git("push", "--quiet", "origin", "main")
+    github.main()
+    for number in members:
+        head = github.pulls[number]["headRefOid"]
+        github.ci(github.base, head, tested_base=old, run_id=20 + 10 * int(number))
+    github.batch_mode = True
+    github.driver_mode = True
+    github.save()
+
+    done = workflow.run_script("tick")
+
+    assert (workflow.repo / ".local/workflow/merge-wanted-8").exists(), done.stdout + done.stderr
+
+
 # The wake.
 
 

@@ -587,6 +587,8 @@ def _drive(folder: Path) -> None:
                 or member in driven | refreshed | restack_waits
                 or member in running
                 or not Handoff.path(folder, member).exists()
+                # A member the lane cannot judge keeps its place: its own turn hands it back.
+                or not _worktree(folder, member).is_dir()
             ):
                 continue
             if _drive_gate(folder, member, "--fast-lane"):
