@@ -167,7 +167,8 @@ def listed() -> list[dict[str, Any]]:
     after = None
     # One more page than the limit needs, for the pull requests a page repeats; no more, should
     # GitHub keep saying there is a next page.
-    for number in range(1, LIMIT // PAGE + 2):
+    pages = LIMIT // PAGE + 1
+    for number in range(1, pages + 1):
         page, after = _page(number, min(PAGE, LIMIT - len(pulls)), after, deadline)
         for pull in page:
             # gh leaves out a pull request a page repeats.
@@ -178,8 +179,10 @@ def listed() -> list[dict[str, Any]]:
             if len(pulls) == LIMIT:
                 return pulls
         if after is None:
-            break
-    return pulls
+            return pulls
+    # GitHub still says there is more: what was read is not the whole list, and a reader would
+    # take the pull requests it lacks for closed ones.
+    raise Unlisted(f"GitHub error: the list did not end after {pages} pages")
 
 
 def create(path: Path) -> None:

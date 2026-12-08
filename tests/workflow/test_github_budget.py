@@ -1105,8 +1105,9 @@ _FIELDS = (
 )
 # Answers the single `pr list` call as gh 2.89 does (its GraphQL decoded into Go values, then
 # exported), and the paged GraphQL query from the same pull requests. `plan.json` says what an
-# ask of the page that starts at an offset does, one entry per ask: "error", "throttle" or
-# "slow:<seconds>". `per_pull` is the seconds GitHub takes for each pull request of a page.
+# ask of the page that starts at an offset does, one entry per ask: "error", "throttle",
+# "slow:<seconds>" or "stuck" (the page, and more after it, at the cursor it was asked with).
+# `per_pull` is the seconds GitHub takes for each pull request of a page.
 _PAGED_GH = """#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
@@ -1228,9 +1229,12 @@ if step.startswith('slow:'):
 nodes = pulls[start:start + size]
 time.sleep(plan.get('per_pull', 0) * len(nodes))
 more = start + size < len(pulls)
+cursor = f'cursor:{start + size}' if nodes else None
+if step == 'stuck':
+    more, cursor = True, f'cursor:{start}'
 print(json.dumps({'data': {'repository': {'pullRequests': {
     'nodes': nodes,
-    'pageInfo': {'hasNextPage': more, 'endCursor': f'cursor:{start + size}' if nodes else None},
+    'pageInfo': {'hasNextPage': more, 'endCursor': cursor},
 }}}}))
 with (root / 'pages.jsonl').open('a') as log:
     log.write(json.dumps({'start': start, 'size': size, 'began': began, 'ended': time.time()}) + '\\n')
@@ -1448,6 +1452,21 @@ def test_an_answer_that_holds_no_pull_requests_is_a_github_error(paged: Path) ->
         "cannot list the pull requests: GitHub error: page 1 failed twice: "
         "no pull requests in the answer\n"
     )
+
+
+def test_a_cursor_that_never_moves_is_no_whole_list(paged: Path) -> None:
+    # GitHub keeps saying there is a next page and keeps giving the same one: the pull requests
+    # after it were never read, and a snapshot without them would call them closed.
+    _pulls(paged, 130, **{"50": ["stuck"] * 30})
+
+    done = _create(paged)
+
+    assert done.returncode == 1
+    assert done.stderr == (
+        "cannot list the pull requests: GitHub error: the list did not end after 21 pages\n"
+    )
+    assert not (paged / "pulls-snapshot.json").exists()
+    assert _asks(paged) == [0] + [50] * 20
 
 
 def test_checks_are_exported_as_gh_s_own_test_expects(monkeypatch: pytest.MonkeyPatch) -> None:
