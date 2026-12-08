@@ -290,6 +290,47 @@ def test_three_disjoint_members_merge_in_one_tick(github: GitHub) -> None:
     ]
 
 
+@pytest.mark.parametrize("refusals", [1, 3])
+def test_a_squash_github_refuses_right_after_another_is_retried(
+    github: GitHub, refusals: int
+) -> None:
+    """GitHub refuses a merge for a short while after its base moved: the second fast-lane squash
+    of a tick is tried again, as a batch member's is, and is handed back only after the last."""
+    workflow = github.workflow
+    members = {"7": ("ticket/seven", "seven.txt"), "8": ("ticket/eight", "eight.txt"),
+               "9": ("ticket/nine", "nine.txt")}
+    for number in ("8", "9"):
+        workflow.running(f"review-{number}")
+    for number, (branch, path) in members.items():
+        _hand_off(github, number, branch, path)
+    for number in members:
+        workflow.run("stop", f"review-{number}")
+    old = github.base
+    github.base = _change(workflow, workflow.repo, "other.txt", "main\n", "feat: another")
+    workflow.git("push", "--quiet", "origin", "main")
+    github.main()
+    for number in members:
+        head = github.pulls[number]["headRefOid"]
+        github.ci(github.base, head, tested_base=old, run_id=20 + 10 * int(number))
+    github.batch_mode = True
+    github.driver_mode = True
+    github.refuse_merge = {"9": refusals}
+    github.save()
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    data = json.loads((workflow.state / "github.json").read_text())
+    states = {number: data["pulls"][number]["state"] for number in members}
+    if refusals == 1:
+        assert states == {"7": "MERGED", "8": "MERGED", "9": "MERGED"}, done.stdout + done.stderr
+        assert len(workflow.calls("sleep 10")) == 1
+    else:
+        assert states == {"7": "MERGED", "8": "MERGED", "9": "OPEN"}, done.stdout + done.stderr
+        assert len(workflow.calls("sleep 10")) == 2
+        assert "could not merge pull request 9" in done.stdout
+
+
 # The wake.
 
 

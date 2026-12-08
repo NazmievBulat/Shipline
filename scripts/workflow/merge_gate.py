@@ -1062,10 +1062,19 @@ def _fast_lane_merge(
     if current_health.state not in (*MERGING, "pending"):
         raise Waiting(f"fast lane: main is {current_health.state}")
     head = pull["headRefOid"]
-    done = squash_attempt(number, head, "", folder)
-    if done.returncode:
+    # GitHub refuses a merge for a short while after its base moved, as right after the previous
+    # fast-lane squash of the same tick: retried as a batch member's squash is.
+    for attempt in range(1, SQUASH_ATTEMPTS + 1):
+        done = squash_attempt(number, head, "", folder)
+        if not done.returncode:
+            break
         error = "\n".join((done.stdout, done.stderr)).strip()
-        raise Refused(f"could not merge pull request {number}: {error}")
+        print(f"squash of {number} refused (attempt {attempt}): {error}", flush=True)
+        if git("ls-remote", "origin", "refs/heads/main").split()[0] != base:
+            raise Waiting("main moved during the fast lane check; run this gate again")
+        if attempt == SQUASH_ATTEMPTS:
+            raise Refused(f"could not merge pull request {number}: {error}")
+        command("sleep", str(SQUASH_RETRY_SECONDS))
     train.remove(number)
     if train.prefixes is not None:
         # Main moved under them: the prefixes are built again from the new main.
