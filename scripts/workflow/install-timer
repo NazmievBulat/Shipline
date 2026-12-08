@@ -23,8 +23,9 @@
 # run side by side. It is recorded in the state folder of the main checkout (`session-prefix`),
 # unless `session_prefix` in shipline.json names one. An installation from before keeps its
 # unprefixed names, so no running session is lost. No two installations keep one prefix: a
-# recorded one another installation has taken since is derived anew, and a `session_prefix`
-# another has is refused. One install runs at a time on the machine.
+# recorded one another installation has taken since is derived anew, unless a worktree may hold
+# a session under the old name, and a `session_prefix` another has is refused. One install runs
+# at a time on the machine.
 #
 #   systemctl --user list-timers 'shipline-tick-*'           when each runs next
 #   journalctl --user -u shipline-tick-<owner>-<name>        what each tick did
@@ -76,9 +77,12 @@ install_lock=$HOME/.local/state/workflow/install-timer.lock
 mkdir -p "${install_lock%/*}"
 exec 9>>"$install_lock"
 flock --timeout 120 9 || {
-  echo "another install-timer has held this machine for 2 minutes; nothing was installed" >&2
+  echo "another install-timer has held this machine for 2 minutes; the units were not installed" >&2
   exit 1
 }
+# Read again under the lock: another install of this repository may have recorded its prefix.
+config=$(python3 "$here/workflow_config.py" shell)
+eval "$config"
 
 mkdir -p "$units"
 escaped=${main//%/%%}
@@ -91,9 +95,6 @@ if [[ -e $units/workflow-tick.service ]]; then
     ! grep -qxF "Environment=\"SHIPLINE_REPO=$escaped\"" "$units/workflow-tick.service" || legacy=shipline
   elif grep -qxF "WorkingDirectory=$escaped" "$units/workflow-tick.service"; then
     legacy=own
-    for old in workflow-tick.service workflow-tick.timer; do
-      [[ ! -e $units/$old || -e $units/$old.before-shipline ]] || cp -p "$units/$old" "$units/$old.before-shipline"
-    done
   fi
 fi
 
@@ -105,6 +106,13 @@ for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
   [[ -e $other && $other != "$units/$unit.service" ]] || continue
   repo=$(sed -n 's/^Environment="SHIPLINE_REPO=\(.*\)"$/\1/p' "$other" | head -n 1)
   repo=${repo//%%/%}
+  if [[ -z $repo && ${other##*/} == workflow-tick.service && -z $legacy ]]; then
+    # A repository's own copy of the scripts, from before: its sessions carry no prefix.
+    repo=$(sed -n 's/^WorkingDirectory=\(.*\)$/\1/p' "$other" | head -n 1)
+    taken+=("")
+    taken_by+=("${repo//%%/%}")
+    continue
+  fi
   [[ -n $repo && $repo != "$main" ]] || continue
   # Read with that installation's own configuration, never with this one's.
   own=()
@@ -115,9 +123,12 @@ for other in "$units"/shipline-tick-*.service "$units"/workflow-tick.service; do
     value=${value//\\\\/\\}
     [[ -z $value ]] || own+=("$key=$value")
   done
-  # One whose configuration cannot be read is left out: its names are not known.
+  # One whose configuration cannot be read is left out, and said: its names are not known.
   shell=$(env -u SHIPLINE_CONFIG -u XDG_CONFIG_HOME "${own[@]}" SHIPLINE_REPO="$repo" \
-    python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null) || continue
+    python3 "$here/workflow_config.py" shell "$repo" 2>/dev/null) || {
+    echo "cannot read the configuration of the installation in $repo; its session prefix is not known" >&2
+    continue
+  }
   word=$(sed -n "s/^SHIPLINE_SESSION_PREFIX=//p" <<<"$shell")
   name=$(sed -n "s/^SHIPLINE_REPOSITORY=//p" <<<"$shell")
   taken+=("${word//\'/}")
@@ -133,12 +144,15 @@ done
 # A new installation's session prefix: none of before ran here (no timer of before, no notes in
 # the main checkout, no worktree a session ran in), and nothing names one. One whose prefix
 # another installation now has (or which has none, beside another without one) gets a new one,
-# unless shipline.json names it: that is the owner's to change.
+# unless shipline.json names it (that is the owner's to change) or a worktree may hold a session
+# that runs under the old name: renamed, its tick would no longer see it, and the other's would.
 named=""
 [[ $SHIPLINE_CONFIG_JSON != *'"session_prefix"'* ]] || named=yes
 new=""
 [[ -n $legacy || -e $main/$SHIPLINE_STATE_FOLDER || -e $main/.claude/worktrees || -n $named ]] || new=yes
-if [[ -n $new || ( -n $holder && -z $named ) ]]; then
+sessions=""
+[[ -z $(ls -A "$main/.claude/worktrees" 2>/dev/null) ]] || sessions=yes
+if [[ -n $new || ( -n $holder && -z $named && -z $sessions ) ]]; then
   prefix=$(python3 "$here/workflow_config.py" derive-session-prefix "$SHIPLINE_REPOSITORY" "${words[@]}")
   mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
   printf '%s\n' "$prefix" >"$main/$SHIPLINE_STATE_FOLDER/session-prefix"
@@ -146,8 +160,18 @@ if [[ -n $new || ( -n $holder && -z $named ) ]]; then
     echo "the sessions of $holder are named ${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}ticket-N too"
   echo "the sessions of $SHIPLINE_REPOSITORY are named $prefix-ticket-N and so on"
 elif [[ -n $holder ]]; then
-  echo "the sessions of $holder are named ${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}ticket-N already: name another session_prefix in shipline.json; nothing was installed" >&2
+  if [[ -n $named ]]; then
+    remedy="name another session_prefix in shipline.json"
+  else
+    remedy="install again once the sessions in $main/.claude/worktrees have finished, or name a session_prefix in shipline.json"
+  fi
+  echo "the sessions of $holder are named ${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}ticket-N already: $remedy; the units were not installed" >&2
   exit 1
+fi
+if [[ $legacy == own ]]; then
+  for old in workflow-tick.service workflow-tick.timer; do
+    [[ ! -e $units/$old || -e $units/$old.before-shipline ]] || cp -p "$units/$old" "$units/$old.before-shipline"
+  done
 fi
 
 # systemd gives a service a short PATH. The tick needs the one that finds `gh`, `tmux`,

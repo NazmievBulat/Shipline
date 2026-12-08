@@ -476,8 +476,48 @@ def test_a_repository_installed_again_derives_a_new_prefix_when_a_neighbour_has_
 
     assert done.returncode == 0, done.stderr
     assert (workflow.repo / ".local/workflow/session-prefix").read_text() == "exampleapp2\n"
+    assert "the sessions of other-org/example-app are named exampleapp-ticket-N too" in done.stdout
     assert "exampleapp2-ticket-N" in done.stdout
     assert (_units(workflow) / f"{_UNIT}.timer").is_file()
+
+
+def test_a_repository_installed_again_with_worktrees_keeps_its_prefix_and_is_refused(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """A session may still run under the old name: renamed, its own tick would not see it."""
+    other = _same_named(workflow, programs_folder)
+    assert workflow.run_script("install-timer").returncode == 0
+    assert workflow.run_script("uninstall").returncode == 0
+    assert other.run_script("install-timer").returncode == 0
+    workflow.add_worktree(7)
+
+    done = workflow.run_script("install-timer")
+
+    assert done.returncode != 0
+    assert "other-org/example-app" in done.stderr
+    assert ".claude/worktrees" in done.stderr
+    assert (workflow.repo / ".local/workflow/session-prefix").read_text() == "exampleapp\n"
+    assert not (_units(workflow) / f"{_UNIT}.timer").exists()
+
+
+def test_a_repository_beside_another_s_own_timer_of_before_gets_a_prefix(
+    workflow: Workflow, programs_folder: Path
+) -> None:
+    """That timer runs the other repository's own copy of the scripts, unprefixed."""
+    other = _same_named(workflow, programs_folder)
+    units = _units(workflow)
+    units.mkdir(parents=True, exist_ok=True)
+    (units / "workflow-tick.service").write_text(
+        f"[Service]\nWorkingDirectory={workflow.root / 'elsewhere'}\n"
+        "ExecStart=scripts/workflow/tick\n"
+    )
+    (other.repo / ".local/workflow").mkdir(parents=True)
+
+    done = other.run_script("install-timer")
+
+    assert done.returncode == 0, done.stderr
+    assert (other.repo / ".local/workflow/session-prefix").read_text() == "exampleapp\n"
+    assert (units / "workflow-tick.service").exists()
 
 
 def test_an_unprefixed_repository_beside_an_unprefixed_installation_gets_a_prefix(
@@ -527,11 +567,13 @@ def test_two_installs_at_the_same_moment_both_finish_and_link_the_launcher(
             "gh",
             "#!/bin/bash\n"
             f'touch "{meet}/reached-$$"\n'
-            "for _ in $(seq 200); do\n"
-            f'  [ "$(ls "{meet}" | wc -l)" -ge 2 ] && break\n'
+            # Both meet here, or the test fails: never passes without the overlap.
+            "for _ in $(seq 3000); do\n"
+            f'  [ "$(ls "{meet}" | wc -l)" -ge 2 ] && exec "{real}" "$@"\n'
             "  /bin/sleep 0.02\n"
             "done\n"
-            f'exec "{real}" "$@"\n',
+            "echo 'the other install never came' >&2\n"
+            "exit 1\n",
         )
     running = [
         subprocess.Popen(

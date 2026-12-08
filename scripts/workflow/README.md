@@ -48,8 +48,9 @@ session keeps its own name (`ticket-7`): its notes, its worktree, `WORKFLOW_SESS
 An installation from before keeps its unprefixed names, its paths and its `workflow-tick`
 timer until `install-timer` runs again, which moves the timer to the new name without a gap.
 No two installations keep one prefix (or both none): `install-timer` derives a new one for an
-installation whose recorded prefix another has taken since, and refuses one whose
-`session_prefix` another has. It installs one repository at a time on the machine.
+installation whose recorded prefix another has taken since, unless a worktree of it may still
+hold a session under the old name, and refuses one whose `session_prefix` another has. It
+installs one repository at a time on the machine.
 
 The hooks are one set: each session's environment names its repository (`SHIPLINE_REPO`). What
 every installation shares: the machine's memory, swap and load ceilings, the usage limit, the
