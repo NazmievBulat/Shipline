@@ -538,6 +538,7 @@ def test_a_hand_back_reviewer_waits_while_claude_is_tight(workflow: Workflow) ->
 
     assert "7 waits for Claude: its usage is tight" in done.stdout
     assert not workflow.is_running("review-7")
+    assert not workflow.calls("merge_driver.py --start-hand-back")
 
 
 def test_a_later_quota_message_is_kept_over_an_earlier_one(workflow: Workflow) -> None:
@@ -617,3 +618,19 @@ def test_an_unread_claude_with_codex_tight_holds_starts_as_unread_usage(
     assert done.returncode == 0, done.stdout + done.stderr
     assert _labelled(workflow) == []
     assert "7 waits: the 5-hour usage window could not be read" in done.stdout
+
+
+def test_the_switch_is_kept_while_a_ticket_is_recorded_auto(workflow: Workflow) -> None:
+    """Its mode tells the wake once, so it outlives a tick that routes nothing under `auto`."""
+    _claude(workflow, 95)
+    _state(workflow)
+    (_notes(workflow) / "worker-program-9").write_text("auto\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 180), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stderr
+    assert (_notes(workflow) / "usage-switch.json").exists()
+    (_notes(workflow) / "worker-program-9").unlink()
+    again = workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 360), "TZ": "UTC"})
+    assert again.returncode == 0, again.stderr
+    assert not (_notes(workflow) / "usage-switch.json").exists()

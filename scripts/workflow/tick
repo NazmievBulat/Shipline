@@ -2377,10 +2377,13 @@ while read -r number draft base; do
   fi
 done <<<"$start_order"
 
-# Only `auto` keeps the allowances `session list` shows: the default, or a ticket's record this
-# tick routed.
-((shadow || switch_read)) || [[ $program == auto ]] ||
+# Only `auto` keeps the allowances `session list` shows, and the switch the wake was told of:
+# the default, or a ticket's record. Kept while any ticket is recorded `auto`, so a tick that
+# routes none of them neither tells the switch again nor loses its end.
+if ((shadow == 0 && switch_read == 0)) && [[ $program != auto ]] &&
+    ! grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
   rm -f "$main/$SHIPLINE_STATE_FOLDER/usage-switch.json"
+fi
 
 if ((shadow == 0)); then
   python3 -B "$here/reviewer_start.py" --reconcile "$main/$SHIPLINE_STATE_FOLDER" 9>&- || tick_failed

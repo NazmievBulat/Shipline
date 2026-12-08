@@ -918,6 +918,8 @@ def pick(main: Path, snapshot: Path, program: str = "") -> int:
 
     lines: dict[str, str] = {}
     chosen: dict[str, Any] | None = None
+    # The screen checks of one pick while Claude alone is tight: each asks GitHub for the diff.
+    screen_checks = TOLD_WAITS
     for pull in queue.candidates:
         number = str(pull["number"])
         found = queue.files.of(pull, queue.fetched)
@@ -927,9 +929,13 @@ def pick(main: Path, snapshot: Path, program: str = "") -> int:
         else:
             reason = queue.reason(pull, found)
         # While Claude alone is tight only Codex can start a ticket: one with screen work would
-        # hold its label until Claude has room, and the next pick would label another.
+        # hold its label until Claude has room, and the next pick would label another. A pick
+        # checks at most TOLD_WAITS tickets; the rest wait as screen work for the next pick.
         if reason is None and program == "auto" and claude_alone_tight(notes, now()):
-            if not codex_eligible(number):
+            screen_checks -= 1
+            if screen_checks < 0:
+                reason = "Claude is tight; the next pick looks at its screen work"
+            elif not codex_eligible(number):
                 reason = SCREEN_WAITS
         if reason is None:
             chosen = pull
