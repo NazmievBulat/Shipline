@@ -152,7 +152,8 @@ The tick reads `WORKFLOW_WORKER_PROGRAM` from its environment first, then
 `.local/workflow/worker-program` in the main checkout. The default is `claude`.
 Set the environment value to `cloud`, or put the single word `cloud` in that file,
 to start eligible labelled draft pull requests in the cloud at medium effort.
-Use `claude` to switch back to local Claude, or `codex` for local Codex. Remove an
+Use `claude` to switch back to local Claude, `codex` for local Codex, or `auto` for
+the cloud first and the machine only when the cloud is full. Remove an
 environment override before changing the file; the environment takes precedence.
 Changing the setting affects future starts, leaving running sessions alone.
 
@@ -160,12 +161,25 @@ Cloud uses the same screen exclusions as Codex: screen changes and unclear tasks
 with no diff stay with local Claude. Test IDs and data-only route lists retain the
 existing exceptions. A cloud-built ticket returns to the cloud for a fix round,
 even after the default changes, subject to the same screen exclusions.
-A ticket's own record, the single word `cloud`, `claude` or `codex` in
+A ticket's own record, the single word `cloud`, `claude`, `codex` or `auto` in
 `.local/workflow/worker-program-N`, overrides the default and these fix-round
 markers for that ticket, under the same screen exclusions; only a cloud
 reservation outranks it. A record holding anything else is read as no record,
 and the wake names it once.
-Independent reviewers always stay local.
+Independent reviewers stay local, except under `auto`.
+
+Under `auto`, a draft with no screen changes goes to Codex while fewer than
+`codex_workers` Codex workers run, then to the cloud; screen work goes to the cloud,
+then to local Claude within the memory and load limits. An independent review starts
+in the cloud while it has room, before any new build, and otherwise locally. The
+cloud's room is measured: its ceiling starts at `cloud_sessions`, drops to the number
+in flight when a launch shows no life (no report and no push) within 20 minutes, and
+rises by 2 at most once an hour, up to twice the setting, while the cloud is full and
+every launch of the last hour showed life within 15 minutes. A launch with no life after 20 minutes, or a session
+whose pull request has not changed for 90 minutes (a worker) or 60 minutes (a
+reviewer), moves its ticket to the machine, with a first line in the description that
+tells the earlier session to stop. `session list` and the wake check-in show the
+ceiling and the number in flight. RULES.md, "The worker program auto", has the details.
 
 Cloud starts bypass the local memory and load checks. The tick waits when the
 5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable.
@@ -241,7 +255,9 @@ installation folder, even if the checkout has a file of the same name.
 | `checks.server_tests` | job | The server tests job name without its (k of n) shard suffix. | `"CI: server tests"` |
 | `checks.web` | job | The web suite job name without its (k of n) shard suffix. | `"CI: web"` |
 | `cloud_pre_push.suites` | suites | Named cloud pre-push suites with select, run, workers and optional part and probe commands. | `{}` |
+| `cloud_sessions` | count | Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it. | `20` |
 | `cloud_wake_after_minutes` | minutes | Minutes without a push or report before a cloud worker is woken; 0 disables it. | `30` |
+| `codex_workers` | count | Codex workers the worker program auto runs on the machine at once. | `8` |
 | `commands.advisory_watch` | command | The command that detects an advisory service outage and checks whether the service answers again. | none |
 | `commands.browser` | command | The repository browser test command run by bash from the checkout with the E2E job's arguments. | none |
 | `commands.browser_plan` | command | The command that reads NUL-ended changed paths and prints needed or none. | none |
@@ -273,7 +289,7 @@ installation folder, even if the checkout has a file of the same name.
 | `merge.scratch_prefix` | name | The beginning of scratch branch names for tested merge prefixes, ended by - or /. | `"workflow/merge-batch-"` |
 | `merge_fast_lane` | switch | Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off. | `true` |
 | `merge_train.queued_limit_minutes` | minutes | Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check. | `20` |
-| `merge_window` | count | How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch. | `4` |
+| `merge_window` | window | How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch. | `4` |
 | `parity.known` | name | The expected differences file read by tools/parity; @install/ requires an installation folder. | none |
 | `parity.runner_tests` | name | The runner tests folder compared by tools/parity. | `"tests/runner"` |
 | `parity.workflow_tests` | name | The workflow tests folder compared by tools/parity. | `"tests/workflow"` |

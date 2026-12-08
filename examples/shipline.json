@@ -39,7 +39,9 @@
       }
     }
   },
+  "cloud_sessions": 20,
   "cloud_wake_after_minutes": 45,
+  "codex_workers": 8,
   "commands": {
     "advisory_watch": "tools/shipline/advisory-watch",
     "browser": "tools/run-browser-tests",

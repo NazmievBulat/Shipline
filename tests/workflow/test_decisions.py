@@ -367,6 +367,17 @@ def test_a_recorded_program_choice_routes_the_next_worker(team: Workflow) -> Non
     assert "Worker: Codex" not in (team.state / "body-7").read_text()
 
 
+def test_the_program_auto_is_recorded_for_the_next_worker(team: Workflow) -> None:
+    team.add_pull_request(7, labels=("workflow", "priority:+medium"))
+
+    done = _decide(team, "program", "7", "auto")
+
+    assert done.returncode == 0, done.stderr
+    assert (team.repo / ".local/workflow/worker-program-7").read_text().strip() == "auto"
+    assert "Worker: auto" in (team.state / "body-7").read_text().splitlines()
+    assert json.loads(done.stdout.strip().splitlines()[-1])["rule"] == "Cloud workers"
+
+
 def test_an_interrupted_decision_is_finished_once(team: Workflow) -> None:
     _ticket(team, 8, "docs/two")
     (team.state / "fail-gh-label").touch()
