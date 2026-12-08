@@ -879,10 +879,12 @@ def note_life(record: dict[str, object], pull: dict[str, object] | None, now: in
 def waiting(record: dict[str, object], now: int) -> bool:
     """Whether the launch shows no life 20 minutes after it started: it waits in the cloud's
     queue."""
+    started = _whole(record.get("started_at"))
     return (
         _launched(record)
+        and started is not None
         and not record.get("life_at")
-        and now - int(str(record["started_at"])) >= LIFE_SECONDS
+        and now - started >= LIFE_SECONDS
     )
 
 
@@ -936,9 +938,9 @@ def update_ceiling(
                 "life_at": _whole(launch.get("life_at")),
             }
     for name, record, _ in flights:
-        if not _launched(record):
+        started = _whole(record.get("started_at"))
+        if not _launched(record) or started is None:
             continue
-        started = int(str(record["started_at"]))
         launches[f"{name} {started}"] = {
             "started_at": started,
             "life_at": _whole(record.get("life_at")),

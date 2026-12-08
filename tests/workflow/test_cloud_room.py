@@ -94,6 +94,14 @@ def test_a_record_from_before_first_reports_were_kept_shows_life_by_its_last_rep
     assert not cloud.waiting(older, _NOW)
 
 
+def test_a_record_without_its_start_is_never_judged_waiting() -> None:
+    record = {"url": "", "status": "starting", "last_comment_at": None}
+    assert not cloud.waiting(record, _NOW)
+    state = cloud.update_ceiling({}, [("cloud-8", record, True)], 20, _NOW)
+    assert state["ceiling"] == 20
+    assert state["launches"] == []
+
+
 def test_a_record_without_its_launch_head_takes_the_first_head_it_sees() -> None:
     older = _worker()
     del older["launch_head"]
