@@ -502,8 +502,10 @@ def _poll(notes: Path, scripts: Path) -> int:
             # Read this tick: a wake may go by its reports.
             path.with_suffix(".unread").unlink(missing_ok=True)
             notified = False
+            # Read so far: the session's own last report, or a later one of another session.
+            read = max(record["last_comment_id"], int(record.get("read_comment_id") or 0))
             for comment in comments:
-                if comment["id"] <= record["last_comment_id"]:
+                if comment["id"] <= read:
                     continue
                 if not comment["body"].startswith(MARKER):
                     continue
@@ -514,8 +516,9 @@ def _poll(notes: Path, scripts: Path) -> int:
                 ended_by = _ended_by(body)
                 if ended_by is not None and ended_by != _role(record):
                     # A worker and a reviewer share the marker and the pull request: the other
-                    # session's late end is neither this session's life nor its status.
-                    record["last_comment_id"] = comment["id"]
+                    # session's late end is neither this session's life nor its status, nor the
+                    # question this session may still wait an answer for.
+                    record["read_comment_id"] = comment["id"]
                     _write(path, record)
                     print(f"{path.name}: comment {comment['id']} ends another session's work")
                     continue
@@ -978,7 +981,7 @@ def update_ceiling(
         started = _whole(launch.get("started_at")) if isinstance(launch, dict) else None
         if started is not None:
             life = _whole(launch.get("life_at"))
-            key = f"{launch.get('name')} {launch['started_at']}"
+            key = f"{launch.get('name')} {min(started, now)}"
             launches[key] = {
                 "started_at": min(started, now),
                 "life_at": None if life is None else min(life, now),
@@ -1283,6 +1286,19 @@ def _review_done(
     return True
 
 
+def _note_round(
+    record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
+) -> bool:
+    """Notes a reviewer's round published since its start, once; whether it was noted."""
+    if _role(record) != "review" or not in_flight(record, pull):
+        return False
+    before = int(str(record.get("round_before") or 0))
+    newer = [found for found in _rounds(number) if found[0] > before]
+    if newer:
+        record.update(round_at=now, round_result=max(newer)[1])
+    return bool(newer)
+
+
 def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     """The tick's pass over the cloud records after it read the pull requests: life, rounds and
     the ceiling, a cloud reviewer's end, and, under `auto`, the moves to the machine."""
@@ -1291,11 +1307,15 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
     failed = 0
     if program != "auto":
-        # Only `auto` measures the cloud's room. A cloud reviewer it started still ends, and a
-        # ceiling it kept is no longer shown.
+        # Only `auto` measures the cloud's room. A cloud reviewer it started still has its round
+        # noted and ends, and a ceiling it kept is no longer shown.
         for path in _records(notes):
             try:
-                _review_done(notes, path, json.loads(path.read_text()), pulls.get(path.name.removeprefix("cloud-")))
+                record = json.loads(path.read_text())
+                pull = pulls.get(path.name.removeprefix("cloud-"))
+                if _note_round(record, path.name.removeprefix("cloud-"), pull, now):
+                    _write(path, record)
+                _review_done(notes, path, record, pull)
             except Limited:
                 return failed
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -1312,11 +1332,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             record = json.loads(path.read_text())
             pull = pulls.get(number)
             note_life(record, pull, now)
-            if _role(record) == "review" and in_flight(record, pull):
-                before = int(str(record.get("round_before") or 0))
-                newer = [found for found in _rounds(number) if found[0] > before]
-                if newer:
-                    record.update(round_at=now, round_result=max(newer)[1])
+            _note_round(record, number, pull, now)
             _write(path, record)
             looked.append((path, record, pull))
         except Limited:

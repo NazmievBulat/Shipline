@@ -477,11 +477,13 @@ published, the tick runs `session cloud-handoff N` after it released the lock of
 which hands the passed head to the merge line from a clean local worktree of the pull request,
 as a local reviewer would. A worker and a reviewer share the marker and the pull request: a
 report that ends with the other role's words (`worker finished` for a reviewer's record,
-`review finished` or `review sent back` for a worker's) is neither the record's life nor its
-status. A refused handoff is named in the wake once, and the next tick starts a fresh reviewer.
-A handoff that takes over 15 minutes is stopped with everything it started, named in the wake
-once, and tried again by the next tick. A launch refused before Claude ran is routed again like
-a new start: in the cloud while it has room, else on the machine, its record removed.
+`review finished` or `review sent back` for a worker's) is neither the record's life, nor its
+status, nor the question it waits an answer for. Under any worker program the tick notes a
+cloud reviewer's round and hands it off, so one started by `auto` before a switch still ends. A
+refused handoff is named in the wake once, and the next tick starts a fresh reviewer. A handoff
+that takes over 15 minutes is stopped with everything it started, named in the wake once, and
+tried again by the next tick. A launch refused before Claude ran is routed again like a new
+start: in the cloud while it has room, else on the machine, its record removed.
 
 Cloud room is measured. A worker is in flight until its pull request is ready, a reviewer until
 it publishes a round. A session shows life with its first report comment or its first push. A

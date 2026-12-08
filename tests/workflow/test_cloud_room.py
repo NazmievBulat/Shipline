@@ -224,6 +224,17 @@ def test_the_ceiling_remembers_launches_whose_records_are_gone() -> None:
     assert cloud.update_ceiling(state, _flights(_launched(5, 1)), 20, _NOW)["ceiling"] == 1
 
 
+def test_a_launch_kept_ahead_of_the_clock_is_one_launch_with_its_record() -> None:
+    # Kept by a tick before the clock was set back an hour; this tick clamped the record's start.
+    launch = {"name": "cloud-1", "started_at": _NOW + 3600, "life_at": None}
+    record = _worker(_NOW + 3600, life_at=_NOW)
+    cloud.note_life(record, _pull(), _NOW)
+
+    state = cloud.update_ceiling({"ceiling": 1, "launches": [launch]}, _flights(record), 20, _NOW)
+
+    assert state["launches"] == [{"name": "cloud-1", "started_at": _NOW, "life_at": _NOW}]
+
+
 def test_an_unreadable_ceiling_starts_again_at_the_setting() -> None:
     for kept in ({"ceiling": "x"}, {"ceiling": 0}, {"ceiling": True}, [], {"launches": "x"}):
         assert cloud.update_ceiling(kept, [], 20, _NOW)["ceiling"] == 20
@@ -344,10 +355,10 @@ def _watch(
 
 
 def _watch_and_hand_off(
-    workflow: Workflow, snapshot: Path, at: int, **env: str
+    workflow: Workflow, snapshot: Path, at: int, program: str = "auto", **env: str
 ) -> tuple[int, str, str]:
     """The tick's two passes: `watch` under the lock of decide, then `handoffs` after it."""
-    watched = _watch(workflow, snapshot, at)
+    watched = _watch(workflow, snapshot, at, program)
     if watched[0]:
         return watched
     done = workflow.run_python(
@@ -623,6 +634,26 @@ def test_a_finished_reviewer_of_a_pull_request_on_main_has_its_merge_handed_off(
     assert _stuck(notes) == []
 
 
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_a_cloud_reviewer_started_by_auto_is_handed_off_under_any_program(
+    workflow: Workflow, notes: Path, program: str
+) -> None:
+    # Started under `auto`, for the ticket or before a switch; its round is published since.
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
+    _handoff_stand_in(workflow)
+
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+    done = _watch_and_hand_off(workflow, snapshot, _NOW + 600, program)
+
+    assert done[0] == 0, done[2]
+    assert workflow.calls("merge-when-current") == [
+        f"merge-when-current --handoff 7 in {workflow.worktree(7)}"
+    ]
+    assert not (notes / "cloud-7").exists()
+
+
 def test_a_refused_handoff_is_named_once_and_leaves_the_round_to_a_fresh_reviewer(
     workflow: Workflow, notes: Path
 ) -> None:
@@ -780,6 +811,46 @@ def test_the_first_report_is_kept_as_life(workflow: Workflow, notes: Path) -> No
 
     assert done.returncode == 0, done.stderr
     assert json.loads((notes / "cloud-7").read_text())["first_report_at"] == at
+
+
+def test_another_roles_late_end_leaves_the_open_question_and_its_answer(
+    workflow: Workflow, notes: Path
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    question = f"{_MARKER}\nWhich head should the review read, the old or the new one?"
+    _keep(
+        notes,
+        7,
+        _reviewer(_NOW, status="asking", message=question, last_comment_id=5, first_report_at=_NOW),
+    )
+    at = _NOW + 3 * _MINUTE
+
+    def comment(number: int, body: str) -> dict[str, object]:
+        return {
+            "id": number,
+            "body": body,
+            "created_at": datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "html_url": f"https://github.com/example-org/example-app/pull/7#issuecomment-{number}",
+            "user": {"login": "example-owner"},
+        }
+
+    comments = [
+        comment(5, question),
+        comment(6, "The new one."),
+        comment(7, f"{_MARKER}\nDone.\n\nworker finished"),
+    ]
+    (workflow.state / "comments-7.json").write_text(json.dumps([comments]))
+
+    done = workflow.run_python(
+        "cloud_workers.py", "poll", str(workflow.repo), env={"WORKFLOW_NOW": str(at + 60)}
+    )
+
+    assert done.returncode == 0, done.stderr
+    record = json.loads((notes / "cloud-7").read_text())
+    # The worker's end is passed over, the question stays the session's, and its answer counts.
+    assert record["last_comment_id"] == 5
+    assert record["answer_id"] == 6
+    assert "ends another session's work" in done.stdout
 
 
 # The tick under `auto` starts the right program for each case.
