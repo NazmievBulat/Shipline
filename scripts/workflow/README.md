@@ -256,6 +256,7 @@ installation folder, even if the checkout has a file of the same name.
 | `checks.web` | job | The web suite job name without its (k of n) shard suffix. | `"CI: web"` |
 | `cloud_pre_push.suites` | suites | Named cloud pre-push suites with select, run, workers and optional part and probe commands. | `{}` |
 | `cloud_sessions` | count | Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it. | `20` |
+| `cloud_starts_per_tick` | count | Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick. | `6` |
 | `cloud_wake_after_minutes` | minutes | Minutes without a push or report before a cloud worker is woken; 0 disables it. | `30` |
 | `codex_workers` | count | Codex workers the worker program auto runs on the machine at once. | `8` |
 | `commands.advisory_watch` | command | The command that detects an advisory service outage and checks whether the service answers again. | none |

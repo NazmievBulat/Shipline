@@ -40,6 +40,7 @@
     }
   },
   "cloud_sessions": 20,
+  "cloud_starts_per_tick": 6,
   "cloud_wake_after_minutes": 45,
   "codex_workers": 8,
   "commands": {
