@@ -1331,7 +1331,6 @@ def _merge_prefixes(
         _batch_ready,
         _batch_report,
         _batch_squash,
-        _batch_wait,
         _drop_line,
         _drop_prefix,
         _merge_tree,

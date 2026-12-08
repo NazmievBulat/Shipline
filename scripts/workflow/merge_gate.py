@@ -125,6 +125,8 @@ WINDOW_CEILING = CONFIG.merge_window
 FAST_LANE_RECORD = "fast-lane-merges.json"
 FAST_LANE_PENDING = "fast-lane.pending"
 FAST_LANE_KEPT = 50
+# The first member the fast lane overtook, and whether it has had its turn since.
+FAST_LANE_FRONT = "fast-lane-front.json"
 # A check GitHub still lists as queued or running this long after its run completed was lost:
 # GitHub missed its end, and no wait brings it.
 LOST_AFTER_SECONDS = 10 * 60
@@ -1050,21 +1052,40 @@ def fast_lane(
     return FastLane(older, commits), ""
 
 
+def _overtaken(folder: Path) -> dict[str, Any]:
+    try:
+        held = json.loads((folder / FAST_LANE_FRONT).read_text())
+    except FileNotFoundError, ValueError:
+        return {}
+    return held if isinstance(held, dict) else {}
+
+
+def _front_turn(folder: Path, number: str) -> None:
+    """The first member the fast lane overtook takes its turn: from now the lane waits for it."""
+    held = _overtaken(folder)
+    if held.get("number") == number and not held.get("turn"):
+        write_json(folder / FAST_LANE_FRONT, {"number": number, "turn": True})
+
+
 def _line_first(
     train: "Train", number: str, base: str, health: Health, folder: Path
 ) -> tuple[int | None, str, Health, str]:
-    """Before the fast lane moves main under the line's prefixes, which a move throws away: a
-    first member whose prefix passed merges first, and prefixes started on a main a fast-lane
-    merge made are tested to the end first. So a member on the usual path is overtaken at most
-    once. Returns the call's exit once the caller's own prefix merged too, else main, its
-    health and why the fast lane waits ("": it may go on)."""
-    record, front = train.prefixes, train.front()
-    if record is None or record["base"] != base or front in (None, number):
+    """Before the fast lane moves main under the first member: a first member whose prefix passed
+    merges first, and once the fast lane has overtaken the first member and it has had its turn
+    since, on the main the lane left, the lane waits until it merges or leaves the front. So a
+    member on the usual path is overtaken in one tick at most. Returns the call's exit once the
+    caller's own prefix merged too, else main, its health and why the fast lane waits ("": it
+    may go on)."""
+    front = train.front()
+    if front in (None, number):
         return None, base, health, ""
-    member = next((m for m in record["members"] if m["number"] == front), None)
-    if member is None:
-        return None, base, health, ""
-    if member["scratch"] is not None and health.state in MERGING:
+    record = train.prefixes
+    member = (
+        next((m for m in record["members"] if m["number"] == front), None)
+        if record is not None and record["base"] == base
+        else None
+    )
+    if member is not None and member["scratch"] is not None and health.state in MERGING:
         found = _prefix_state(member, train)
         if found.state == "green":
             merged: list[str] = []
@@ -1075,7 +1096,15 @@ def _line_first(
                 print(message, flush=True)
                 return None
 
-            done = _merge_prefixes(train, folder, number, merged, stop)
+            try:
+                done = _merge_prefixes(train, folder, number, merged, stop)
+            except (Refused, KeyError, TypeError, ValueError, IndexError) as error:
+                if number in merged:
+                    return (
+                        _batch_report(train, merged, number, f"the merge train stopped: {error}"),
+                        base, health, "",
+                    )
+                raise
             if number in merged:
                 return done, base, health, ""
             if not merged:
@@ -1083,9 +1112,11 @@ def _line_first(
             base, health = refresh_health(folder)
             print(health.line, flush=True)
             return _line_first(train, number, base, health, folder)
-    if any(entry.get("commit") == base for entry in _fast_lane_record(folder)):
+    held = _overtaken(folder)
+    if held.get("number") == front and held.get("turn"):
         return None, base, health, (
-            f"the prefix of pull request {front}, started after a fast-lane merge, is tested first"
+            f"pull request {front} was overtaken once and has had its turn since; the fast lane "
+            "waits until it merges"
         )
     return None, base, health, ""
 
@@ -1115,7 +1146,13 @@ def _fast_lane_merge(
         if attempt == SQUASH_ATTEMPTS:
             raise Refused(f"could not merge pull request {number}: {error}")
         command("sleep", str(SQUASH_RETRY_SECONDS))
+    front = train.front()
     train.remove(number)
+    if front not in (None, number) and _overtaken(folder).get("number") != front:
+        try:
+            write_json(folder / FAST_LANE_FRONT, {"number": front, "turn": False})
+        except OSError as error:
+            print(f"could not note the overtaken first member: {error}", flush=True)
     if train.prefixes is not None:
         # Main moved under them: the prefixes are built again from the new main.
         _drop_line(train)
@@ -1202,11 +1239,12 @@ def fast_lane_turn(number: str, folder: Path) -> int:
             # Nothing of this member is judged yet: its turn at the front judges it.
             print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
             return 3
-        if pre_train_checks(number, folder):
-            return 3
         try:
+            if pre_train_checks(number, folder):
+                return 3
             return _fast_lane_merge(train, number, pull, base, lane, folder)
-        except Waiting as error:
+        except Refused as error:
+            # Unread evidence, or a squash GitHub kept refusing: its turn at the front judges it.
             print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
             return 3
 
@@ -1441,6 +1479,9 @@ def merge(number: str, folder: Path, *, delegated: bool = False) -> int:
                         train, number, base, health, folder
                     )
                 except (Refused, KeyError, TypeError, ValueError, IndexError, OSError) as error:
+                    if number in train.blocked and not isinstance(error, Waiting):
+                        # Its own prefix failed: blocked as a failed check, as on its turn.
+                        raise
                     done, moved, moved_health, why = None, base, health, str(error)
                 if done is not None:
                     return done
@@ -1452,6 +1493,8 @@ def merge(number: str, folder: Path, *, delegated: bool = False) -> int:
                     lane, _ = fast_lane(pull, base, health, number, folder)
             if lane is not None:
                 return _fast_lane_merge(train, number, pull, base, lane, folder)
+        if claimed:
+            _front_turn(folder, number)
         # A conflicting caller still needs the existing refresh path to merge main in,
         # even though reconciliation lets another pull request take the train turn.
         if not claimed and not conflicting(pull):

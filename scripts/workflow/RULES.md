@@ -231,9 +231,10 @@ squashes since its last green commit, none of them red, counts as green. The squ
 and a red main stops every merge as before. Each tick, before the first member's turn, the
 tick drives each handed-off member behind it the same way, in the order of the line, so
 independent pull requests can merge in one tick; the others keep their places untouched. A
-fast-lane merge moves main under the line's prefixes, so before it a first member whose prefix
-passed merges first, and prefixes started on a main a fast-lane merge made are tested to the
-end first: a member on the usual path is overtaken at most once. A
+fast-lane merge moves main under the first member, so before it a first member whose prefix
+passed merges first, and once the fast lane has overtaken the first member and it has had its
+turn since, the lane waits until it merges or leaves the front: a member on the usual path is
+overtaken in one tick at most. A
 member whose CI tested the current main keeps its place too, and merges at its turn with its
 proof. The gate's message names the fast lane, and the wake's
 check-in counts these merges. `"merge_fast_lane": false` in `shipline.json` turns it off. Any

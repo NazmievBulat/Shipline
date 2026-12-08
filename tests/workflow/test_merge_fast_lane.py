@@ -303,7 +303,7 @@ def test_a_squash_github_refuses_right_after_another_is_retried(
     github: GitHub, refusals: int
 ) -> None:
     """GitHub refuses a merge for a short while after its base moved: the second fast-lane squash
-    of a tick is tried again, as a batch member's is, and is handed back only after the last."""
+    of a tick is tried again, as a batch member's is; after the last it keeps its place."""
     workflow = github.workflow
     members = {"7": ("ticket/seven", "seven.txt"), "8": ("ticket/eight", "eight.txt"),
                "9": ("ticket/nine", "nine.txt")}
@@ -337,6 +337,8 @@ def test_a_squash_github_refuses_right_after_another_is_retried(
         assert states == {"7": "MERGED", "8": "MERGED", "9": "OPEN"}, done.stdout + done.stderr
         assert len(workflow.calls("sleep 10")) == 2
         assert "could not merge pull request 9" in done.stdout
+        # It keeps its place, handed off: its turn at the front judges it.
+        assert (workflow.repo / ".local/workflow/merge-wanted-9").exists()
 
 
 def test_a_member_behind_the_first_whose_worktree_is_gone_keeps_its_place(github: GitHub) -> None:
@@ -420,35 +422,67 @@ def test_a_first_member_whose_prefix_passed_merges_before_the_fast_lane(
     assert (github.pulls["10"]["state"] == "MERGED") is lane, told
 
 
-def test_prefixes_started_on_a_fast_lane_squash_finish_before_the_lane_runs_again(
+def test_a_first_member_overtaken_once_is_not_overtaken_again_after_its_turn(
     github: GitHub,
 ) -> None:
-    """Prefixes built on a main the fast lane made are not dropped for another fast-lane merge:
-    a member that takes the usual path is overtaken at most once."""
+    """7 touches a hot path and takes the usual path. In one tick 8 overtakes it in the fast
+    lane and 7 has its turn, a refresh on the new main. At the next tick 9, as independent as 8,
+    keeps its place: else each arrival would send 7 back to refresh, and 7 would never merge."""
     workflow = github.workflow
-    tenth = _line_and_ten(github)
-    # Main, under the prefixes, is a fast-lane squash.
-    (workflow.repo / ".local/workflow/fast-lane-merges.json").write_text(json.dumps(
-        {"merges": [{"number": "6", "commit": github.base,
-                     "base": workflow.git("rev-parse", f"{github.base}^")}]}
-    ))
+    _config(github, hot_paths=["web/src/pages/**"])
+    for number in ("8", "9"):
+        workflow.running(f"review-{number}")
+    for number, (branch, path) in {
+        "7": ("ticket/seven", "web/src/pages/seven.tsx"), "8": ("ticket/eight", "eight.txt"),
+    }.items():
+        _hand_off(github, number, branch, path)
+    for number in ("7", "8"):
+        workflow.run("stop", f"review-{number}")
+    old = github.base
+    github.base = _change(workflow, workflow.repo, "other.txt", "main\n", "feat: another")
+    workflow.git("push", "--quiet", "origin", "main")
+    github.main()
+    for number in ("7", "8"):
+        head = github.pulls[number]["headRefOid"]
+        github.ci(github.base, head, tested_base=old, run_id=20 + 10 * int(number))
+    github.batch_mode = True
+    github.driver_mode = True
+    github.save()
 
-    held = _gate_call(github, "10", tenth)
+    first = workflow.run_script("tick")
 
-    told = held.stdout + held.stderr
-    assert held.returncode == 3, told
-    assert "started after a fast-lane merge, is tested first" in held.stdout, told
-    assert github.pulls["10"]["state"] == "OPEN", told
-    assert _numbers(github) == ["7", "8"], told
+    told = first.stdout + first.stderr
+    saved = json.loads((workflow.state / "github.json").read_text())
+    github.api, github.pulls = saved["api"], saved["pulls"]
+    assert github.pulls["8"]["state"] == "MERGED", told
+    assert github.pulls["7"]["state"] == "OPEN", told
+    # GitHub shows 7's refreshed head, whose CI on the new main has not finished.
+    refreshed = workflow.git("ls-remote", "origin", "refs/heads/ticket/seven").split()[0]
+    assert refreshed != github.pulls["7"]["headRefOid"], told
+    github.pulls["7"]["headRefOid"] = refreshed
+    (workflow.state / "pr" / "7").write_text(f"OPEN ticket/seven {refreshed}\n")
+    worktree = workflow.worktree(9)
+    workflow.git("worktree", "add", "--quiet", "-b", "ticket/nine", str(worktree), old)
+    head = _change(workflow, worktree, "nine.txt", "nine\n", "feat: nine")
+    workflow.git("push", "--quiet", "origin", "HEAD:ticket/nine", cwd=worktree)
+    github.pulls["9"] = {**deepcopy(github.pulls["8"]), "state": "OPEN", "headRefOid": head,
+                         "headRefName": "ticket/nine", "labels": [{"name": "workflow"}]}
+    github.ci(github.base, head, tested_base=old, run_id=90)
+    _passed(github, "9", head)
+    workflow.list_pull_request(9, draft=False)
+    (workflow.state / "pr" / "9").write_text(f"OPEN ticket/nine {head}\n")
+    github.save()
+    handed = workflow.run_script("merge-when-current", "--handoff", "9", cwd=worktree)
+    assert handed.returncode == 0, handed.stdout + handed.stderr
+    workflow.run("stop", "review-9")
 
-    # Once 7's prefix passed, 7 merges first; 8's prefix, now on 7's squash, may be overtaken.
-    _finish_prefix(github, "7")
-    through = _gate_call(github, "10", tenth)
+    second = workflow.run_script("tick")
 
-    told = through.stdout + through.stderr
-    assert github.pulls["7"]["state"] == "MERGED", told
-    assert github.pulls["10"]["state"] == "MERGED", told
-    assert "merged in the fast lane" in through.stdout, told
+    told += second.stdout + second.stderr
+    data = json.loads((workflow.state / "github.json").read_text())
+    assert data["pulls"]["9"]["state"] == "OPEN", told
+    assert "pull request 7 was overtaken once" in second.stdout, told
+    assert (workflow.repo / ".local/workflow/merge-wanted-9").exists(), told
 
 
 def test_a_tick_merges_a_first_member_whose_prefix_passed_before_the_fast_lane(
