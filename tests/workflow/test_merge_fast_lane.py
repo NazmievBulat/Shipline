@@ -28,6 +28,14 @@ def _change(workflow: Workflow, checkout: Path, path: str, text: str, message: s
     return workflow.git("rev-parse", "HEAD", cwd=checkout)
 
 
+@pytest.fixture(autouse=True)
+def _fast_lane_on(request: pytest.FixtureRequest) -> None:
+    """The harness's `shipline.json` turns the fast lane off for the tests of the usual path:
+    here it is on, as it is by default."""
+    if "github" in request.fixturenames:
+        _config(request.getfixturevalue("github"), merge_fast_lane=True)
+
+
 def _seven_changes(github: GitHub, path: str) -> None:
     """Pull request 7 changes `path`, and a reviewer passed it on its head."""
     workflow = github.workflow

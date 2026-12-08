@@ -5,6 +5,7 @@
     "hunt_app": "hunt-app",
     "hunt_cursor": "hunt-cursor"
   },
+  "merge_fast_lane": false,
   "runner": {
     "labels": ["example-app-home", "example-app-home-main", "example-app-home-docker", "home-planner"]
   }
