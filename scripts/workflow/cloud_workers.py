@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -866,6 +867,9 @@ def note_life(record: dict[str, object], pull: dict[str, object] | None, now: in
     times = []
     if isinstance(record.get("first_report_at"), int):
         times.append(int(str(record["first_report_at"])))
+    elif isinstance(record.get("last_comment_at"), int):
+        # A record from before first reports were kept: its last report is life too.
+        times.append(int(str(record["last_comment_at"])))
     if isinstance(head, str) and head != record.get("launch_head"):
         times.append(now)
     if times:
@@ -918,6 +922,7 @@ def update_ceiling(
     below 1, once. While the cloud is full by the ceiling and every launch of the last hour
     showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting."""
     kept = state if isinstance(state, dict) else {}
+    setting = max(1, setting)
     most = 2 * setting
     ceiling = _whole(kept.get("ceiling"))
     ceiling = setting if ceiling is None or ceiling < 1 else min(ceiling, most)
@@ -946,7 +951,7 @@ def update_ceiling(
     flying = [record for _, record, flight in flights if flight]
     queued = [record for record in flying if waiting(record, now)]
     if any(not record.get("queue_noted") for record in queued):
-        ceiling = max(1, len(flying) - len(queued))
+        ceiling = min(ceiling, max(1, len(flying) - len(queued)))
         changed = now
         for record in queued:
             record.setdefault("queue_noted", now)
@@ -980,6 +985,7 @@ def update_ceiling(
 
 def room(state: object, flying: int, setting: int) -> int:
     """The free places in the cloud: the ceiling less the sessions in flight."""
+    setting = max(1, setting)
     ceiling = _whole(state.get("ceiling")) if isinstance(state, dict) else None
     if ceiling is None or ceiling < 1:
         ceiling = setting
@@ -1139,23 +1145,36 @@ def _move(
     print(line)
 
 
+class HandoffLate(Exception):
+    """The handoff took longer than the tick may wait: it was stopped, all of it."""
+
+
 def _handoff(number: str) -> str:
     """Hands a cloud reviewer's merge to the tick's merge line, from the clean worktree of the
-    pull request. The reason it was refused, or ""."""
-    try:
-        done = subprocess.run(
-            ["bash", str(HERE / "session"), "cloud-handoff", number],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=HANDOFF_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        return f"it took over {HANDOFF_SECONDS // 60} minutes"
-    if done.returncode == 0:
+    pull request. The reason it was refused, or "". One that takes too long is stopped with
+    every process it started, so none of it goes on after the tick gave it up."""
+    seconds = int(os.environ.get("WORKFLOW_HANDOFF_SECONDS") or HANDOFF_SECONDS)
+    with subprocess.Popen(
+        ["bash", str(HERE / "session"), "cloud-handoff", number],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            out, err = process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            for signal_number in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal_number)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.communicate(timeout=5)
+                    break
+            raise HandoffLate(f"took over {seconds} s") from None
+    if process.returncode == 0:
         return ""
-    said = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
-    return said[-1] if said else f"exit {done.returncode}"
+    said = [line.strip() for line in (err + out).splitlines() if line.strip()]
+    return said[-1] if said else f"exit {process.returncode}"
 
 
 def _review_done(
@@ -1183,7 +1202,16 @@ def _review_done(
         path.unlink()
         print(f"{path.name}: review finished; waits for its base")
         return True
-    refused = _handoff(number)
+    try:
+        refused = _handoff(number)
+    except HandoffLate as late:
+        # Named once; the record stays, so no fresh reviewer starts beside its round.
+        if not record.get("handoff_late"):
+            line = f"{path.name} review finished, but its handoff {late}; the next tick tries it again"
+            _stuck_note(notes, f"handoff-late-{path.name}-{record['started_at']}", line)
+            record["handoff_late"] = int(os.environ.get("WORKFLOW_NOW", time.time()))
+            _write(path, record)
+        return True
     if refused:
         line = f"{path.name} review finished, but its handoff was refused: {refused}"
         _stuck_note(notes, f"handoff-{path.name}-{record['started_at']}", line)
@@ -1244,10 +1272,17 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             _write(path, record)
             if _review_done(notes, path, record, pull) or program != "auto":
                 continue
-            if not in_flight(record, pull) or pull is None:
+            # Reports the poll could not read yet may be the life or the change looked for.
+            if pull is None or path.with_suffix(".unread").exists():
+                continue
+            flying = in_flight(record, pull)
+            # A reviewer that published its round but never reported its end holds its pull
+            # request as long as one still in flight would.
+            ended = _role(record) == "review" and bool(record.get("round_at"))
+            if not flying and not (ended and _launched(record) and pull.get("state") == "OPEN"):
                 continue
             number = path.name.removeprefix("cloud-")
-            if waiting(record, now):
+            if flying and waiting(record, now):
                 _move(notes, path, record, pull, "no life 20 min after its launch", now)
             elif stalled(record, now) and not any(
                 moved.get("state") == _state_of(pull) for _, moved in _moved_records(notes, number)
@@ -1299,6 +1334,7 @@ def main() -> int:
             "poll",
             "refused",
             "retryable",
+            "release",
             "allowed",
             "wake",
             "watch",
@@ -1386,6 +1422,21 @@ def main() -> int:
     if args.command == "retryable":
         record = json.loads(path.read_text())
         return 0 if record.get("status") == "retryable" and not record.get("url") else 1
+    if args.command == "release":
+        # A launch refused before Claude ran stands for no session: under `auto` its ticket may
+        # start on the machine instead.
+        with (notes / f"start-{args.number}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"cloud-{args.number} is being started; it stays", file=sys.stderr)
+                return 1
+            record = json.loads(path.read_text())
+            if record.get("status") != "retryable" or record.get("url"):
+                print(f"cloud-{args.number} may stand for a session; it stays", file=sys.stderr)
+                return 1
+            path.unlink()
+        return 0
     if args.command == "refused":
         record = json.loads(path.read_text())
         record["status"] = "retryable"

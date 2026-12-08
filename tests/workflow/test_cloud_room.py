@@ -3,7 +3,9 @@ ceiling and the moves, with stand-in records, pull request states and a movable 
 
 import importlib
 import json
+import shutil
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +22,7 @@ _HEAD = "a" * 40
 _PUSHED = "b" * 40
 _MINUTE = 60
 _MARKER = "<!-- cloud-worker -->"
+_REAL_SLEEP = shutil.which("sleep", path="/usr/bin:/bin")
 
 
 def _worker(started: int = _NOW, **more: object) -> dict[str, object]:
@@ -83,6 +86,14 @@ def test_life_is_the_first_report_or_the_first_push() -> None:
     assert pushed["life_at"] == _NOW + 7 * _MINUTE
 
 
+def test_a_record_from_before_first_reports_were_kept_shows_life_by_its_last_report() -> None:
+    older = _worker(_NOW - 180 * _MINUTE, last_comment_at=_NOW - 5 * _MINUTE)
+    del older["launch_head"]
+    cloud.note_life(older, _pull(), _NOW)
+    assert older["life_at"] == _NOW - 5 * _MINUTE
+    assert not cloud.waiting(older, _NOW)
+
+
 def test_a_record_without_its_launch_head_takes_the_first_head_it_sees() -> None:
     older = _worker()
     del older["launch_head"]
@@ -131,6 +142,19 @@ def test_a_launch_waits_20_minutes_before_it_counts_as_queued() -> None:
 def test_the_ceiling_never_falls_below_one() -> None:
     queued = _worker(_NOW - 30 * _MINUTE)
     assert cloud.update_ceiling({}, _flights(queued), 20, _NOW)["ceiling"] == 1
+
+
+def test_a_launch_without_life_never_raises_the_ceiling() -> None:
+    early = _NOW - 60 * _MINUTE
+    running = [_worker(early, life_at=early + 2 * _MINUTE) for _ in range(6)]
+    queued = _worker(_NOW - 20 * _MINUTE)
+    assert cloud.update_ceiling({"ceiling": 4}, _flights(*running, queued), 20, _NOW)["ceiling"] == 4
+
+
+def test_a_setting_of_no_cloud_sessions_still_keeps_one_place() -> None:
+    state = cloud.update_ceiling({}, [], 0, _NOW)
+    assert state["ceiling"] == 1
+    assert cloud.room(state, 0, 0) == 1
 
 
 def _launched(minutes_ago: int, life_after: int | None) -> dict[str, object]:
@@ -472,8 +496,8 @@ def test_a_reviewer_leaves_flight_when_it_publishes_its_round(
     record = json.loads((notes / "cloud-7").read_text())
     assert record["round_at"] == _NOW + 30 * _MINUTE
     assert json.loads((notes / "cloud-ceiling.json").read_text())["in_flight"] == 0
-    # It is never moved or counted stalled after its round.
-    assert _watch(workflow, snapshot, _NOW + 300 * _MINUTE)[0] == 0
+    # Its round is a change: it is not moved for 60 minutes after it.
+    assert _watch(workflow, snapshot, _NOW + 89 * _MINUTE)[0] == 0
     assert (notes / "cloud-7").exists()
 
 
@@ -569,6 +593,71 @@ def test_a_refused_handoff_is_named_once_and_leaves_the_round_to_a_fresh_reviewe
     ]
 
 
+def test_a_handoff_that_takes_too_long_is_stopped_whole_and_tried_again(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
+    gate = workflow.script.parent / "merge-when-current"
+    # The harness's own `sleep` returns at once.
+    # A child that would still be waiting for the merge lock after the handoff was given up.
+    gate.write_text(
+        '#!/bin/bash\n(%s 3; echo late >> "%s/late") &\nwait\n' % (_REAL_SLEEP, workflow.state)
+    )
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+
+    done = workflow.run_python(
+        "cloud_workers.py",
+        "watch",
+        str(workflow.repo),
+        str(snapshot),
+        "auto",
+        env={"WORKFLOW_NOW": str(_NOW + 600), "TZ": "UTC", "WORKFLOW_HANDOFF_SECONDS": "1"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    # Kept for the next tick's handoff: no fresh reviewer beside a late one.
+    assert (notes / "cloud-7").exists()
+    assert _stuck(notes) == [
+        "cloud-7 review finished, but its handoff took over 1 s; the next tick tries it again"
+    ]
+    time.sleep(4)
+    assert not (workflow.state / "late").exists()
+
+
+def test_a_reviewer_that_published_its_round_but_never_ended_is_stalled(
+    workflow: Workflow, notes: Path
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "body-7").write_text("## Task\n\nBackend workflow maintenance.")
+    _keep(
+        notes,
+        7,
+        _reviewer(_NOW, launch_head=head, first_report_at=_NOW + _MINUTE, round_at=_NOW + 9 * _MINUTE),
+    )
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+
+    assert _watch(workflow, snapshot, _NOW + 68 * _MINUTE)[0] == 0
+    assert (notes / "cloud-7").exists()
+    done = _watch(workflow, snapshot, _NOW + 69 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    assert not (notes / "cloud-7").exists()
+    assert _stuck(notes) == ["moved cloud-7 to the machine: stalled, no change for 60 min"]
+
+
+def test_a_session_whose_reports_are_unread_is_not_moved(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW, launch_head=head))
+    (notes / "cloud-7.unread").write_text("1\n")
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(head=head)}), _NOW + 30 * _MINUTE)
+
+    assert done[0] == 0, done[2]
+    assert (notes / "cloud-7").exists()
+    assert not list(notes.glob("cloud-moved-7-*"))
+
+
 def test_room_counts_this_installations_records_against_the_ceiling(
     workflow: Workflow, notes: Path
 ) -> None:
@@ -604,6 +693,15 @@ def test_session_list_shows_the_ceiling_with_the_number_in_flight(
 
     assert done.returncode == 0, done.stderr
     assert "cloud-places  1 in flight, ceiling 20" in done.stdout.splitlines()
+
+
+def test_session_list_shows_an_empty_cloud_too(workflow: Workflow, notes: Path) -> None:
+    assert _watch(workflow, _snapshot(workflow, {}), _NOW)[0] == 0
+
+    done = workflow.run("list", env={"WORKFLOW_NOW": str(_NOW)})
+
+    assert done.returncode == 0, done.stderr
+    assert "cloud-places  0 in flight, ceiling 20" in done.stdout.splitlines()
 
 
 @pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
@@ -772,6 +870,85 @@ def test_auto_starts_an_independent_review_in_the_cloud(workflow: Workflow) -> N
     assert len(workflow.calls(f"claude --effort {effort}")) == 1
 
 
+def _refused(workflow: Workflow, number: int, role: str) -> Path:
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    return _keep(
+        notes, number, {"url": "", "status": "retryable", "started_at": _NOW - 600, "role": role}
+    )
+
+
+def test_a_cloud_review_refused_before_claude_ran_is_tried_again(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    record = _refused(workflow, 7, "review")
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    kept = json.loads(record.read_text())
+    assert kept["url"] == _URL
+    assert kept["role"] == "review"
+    assert not workflow.is_running("review-7")
+
+
+def test_a_refused_cloud_review_starts_locally_while_the_cloud_is_full(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    record = _refused(workflow, 7, "review")
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("review-7")
+    assert not record.exists()
+
+
+def test_refused_screen_work_goes_to_local_claude_while_the_cloud_is_full(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    record = _refused(workflow, 7, "worker")
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("ticket-7")
+    assert not record.exists()
+
+
+def test_refused_work_without_screen_changes_waits_for_room_in_the_cloud(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+    record = _refused(workflow, 7, "worker")
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, codex_workers=0, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stderr
+    assert "7 waits: no room for Codex on the machine nor in the cloud" in done.stdout
+    assert json.loads(record.read_text())["status"] == "retryable"
+    assert not workflow.calls("tmux cloud-7 new-session")
+
+
+def test_a_cloud_prompt_names_its_launch_time_for_the_moved_line(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    sentence = _cloud_args(workflow)[3]
+    launched = datetime.fromtimestamp(_NOW, UTC).strftime("%Y-%m-%d %H:%M")
+    assert (
+        f"This session was launched at {launched} UTC. Read the description again before each "
+        "push and each report: when its first line says the ticket moved to the machine at "
+        f"{launched} UTC or later, stop at once without pushing or commenting." in sentence
+    )
+
+
 def test_auto_starts_a_local_review_while_the_cloud_is_full(workflow: Workflow) -> None:
     workflow.add_pull_request(7, draft=False)
     _full_cloud(workflow)
@@ -816,6 +993,43 @@ def test_a_ticket_moved_from_the_cloud_starts_on_the_machine(workflow: Workflow)
     assert workflow.is_running("codex-7")
     assert not workflow.calls("tmux cloud-7 new-session")
     assert (workflow.state / "body-7").read_text().startswith("Moved to the machine at ")
+
+
+def _moving(workflow: Workflow) -> Path:
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    usual = workflow.bin / "gh"
+    (workflow.state / "gh-usual").write_text(usual.read_text())
+    workflow.fake("gh", _GH_PATCH)
+    return notes
+
+
+def test_moved_screen_work_starts_with_local_claude(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    notes = _moving(workflow)
+    _keep(notes, 7, _worker(_NOW - 25 * _MINUTE, launch_head=head))
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    assert list(notes.glob("cloud-moved-7-*"))
+    assert workflow.is_running("ticket-7")
+    assert not workflow.is_running("codex-7")
+    assert not workflow.calls("tmux cloud-7 new-session")
+
+
+def test_a_moved_review_starts_a_local_reviewer(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    notes = _moving(workflow)
+    _keep(notes, 7, _reviewer(_NOW - 25 * _MINUTE, launch_head=head))
+
+    done = workflow.run_script("tick", env=_auto(workflow))
+
+    assert done.returncode == 0, done.stderr
+    assert list(notes.glob("cloud-moved-7-*"))
+    assert workflow.is_running("review-7")
+    assert not (notes / "cloud-7").exists()
 
 
 def test_other_programs_keep_their_meaning_beside_auto(workflow: Workflow) -> None:

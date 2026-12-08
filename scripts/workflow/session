@@ -675,31 +675,37 @@ sentence_of() {
 }
 
 # Cloud launch instructions, kept together here (replacement approved by the owner).
+# $2 is the launch time, which the moved line of the description is compared with.
 cloud_sentence_of() {
+  local launched=$2
   sentence_of "ticket-$1"
-  # Unquoted for the set-up command alone: the text has no other dollar, backtick or backslash.
+  # Unquoted for the set-up command and the launch time alone: the text has no other dollar,
+  # backtick or backslash.
   cat <<EOF
-Cloud differences: work in your own cloud checkout and use the pull request's branch, not a local workflow worktree. Push only to the pull request's branch, never force-push, and never skip or weaken the pre-push hook. Export SHIPLINE_CLOUD_WORKER=1 in every shell before pushing: the pre-push hook then also runs the tests CI will run for this change, as shipline ci-tests-for-changes shows them; run each push in the background and wait for it, since each suite may take up to 25 minutes. When this container runs as root, also export SHIPLINE_CLOUD_TEST_USER naming the unprivileged user the tests run as, give that user the checkout with chown -R, and mark the checkout safe for git with git config --global --add safe.directory, as root and as that user. Only after the server suite timed out in a push, export SHIPLINE_CLOUD_SERVER_PART="1 of 4" (or another part) to run that part as CI parts it, and unset it once it is not needed. Run the repository's setup command, $SHIPLINE_WORKTREE_SETUP, when it has one, before testing and pushing. A database server cannot run as root: run it as a separate unprivileged user when this container runs as root. Run long suites in the background and wait for their results. Use a reviewer subagent in place of codex review, including verdicts for unit, API and browser coverage. Use only the selected local browser tests and at most two workers. Local session protect/unprotect commands and the phone bridge are unavailable here. Every report is a comment on this pull request starting with <!-- cloud-worker -->: report the start, first push, any blocker with the exact error, any question for the owner, and ready. A question for the owner ends on its last line with the question or the short words to type back, with the line Owner only: yes or Owner only: no just before those words. A blocker has a line starting with Blocked and includes the exact error. Never end your turn to wait for checks or answers: check every three minutes instead, with one GitHub call per check. Read the description again before each push and each report: when its first line says the ticket moved to the machine at a time after you started, stop at once without pushing or commenting. Mark ready only after completing the worker's required work, then report with worker finished on the last line. Never merge. If a task explicitly asks for a comment-only smoke test, follow that task and stop after its requested comment.
+Cloud differences: work in your own cloud checkout and use the pull request's branch, not a local workflow worktree. Push only to the pull request's branch, never force-push, and never skip or weaken the pre-push hook. Export SHIPLINE_CLOUD_WORKER=1 in every shell before pushing: the pre-push hook then also runs the tests CI will run for this change, as shipline ci-tests-for-changes shows them; run each push in the background and wait for it, since each suite may take up to 25 minutes. When this container runs as root, also export SHIPLINE_CLOUD_TEST_USER naming the unprivileged user the tests run as, give that user the checkout with chown -R, and mark the checkout safe for git with git config --global --add safe.directory, as root and as that user. Only after the server suite timed out in a push, export SHIPLINE_CLOUD_SERVER_PART="1 of 4" (or another part) to run that part as CI parts it, and unset it once it is not needed. Run the repository's setup command, $SHIPLINE_WORKTREE_SETUP, when it has one, before testing and pushing. A database server cannot run as root: run it as a separate unprivileged user when this container runs as root. Run long suites in the background and wait for their results. Use a reviewer subagent in place of codex review, including verdicts for unit, API and browser coverage. Use only the selected local browser tests and at most two workers. Local session protect/unprotect commands and the phone bridge are unavailable here. Every report is a comment on this pull request starting with <!-- cloud-worker -->: report the start, first push, any blocker with the exact error, any question for the owner, and ready. A question for the owner ends on its last line with the question or the short words to type back, with the line Owner only: yes or Owner only: no just before those words. A blocker has a line starting with Blocked and includes the exact error. Never end your turn to wait for checks or answers: check every three minutes instead, with one GitHub call per check. This session was launched at $launched UTC. Read the description again before each push and each report: when its first line says the ticket moved to the machine at $launched UTC or later, stop at once without pushing or commenting. Mark ready only after completing the worker's required work, then report with worker finished on the last line. Never merge. If a task explicitly asks for a comment-only smoke test, follow that task and stop after its requested comment.
 EOF
 }
 
 # A cloud reviewer's instructions, beside the worker's (the ticket that let reviewers run in the
 # cloud set them).
 cloud_review_sentence_of() {
+  local launched=$2
   sentence_of "review-$1"
   cat <<EOF
-Cloud differences: work in your own cloud checkout of the pull request's branch, not a local workflow worktree. Run the panel, shipline review-panel $1, only where it can run; where it cannot, use reviewer subagents in its place, name in your round what ran and what did not, and judge coverage yourself as the rules say. Local session protect/unprotect commands, the phone bridge and shipline notify waiting are unavailable here. Push your fixes only to the pull request's branch, never force-push, and never skip or weaken the pre-push hook; export SHIPLINE_CLOUD_WORKER=1 in every shell before pushing, run each push in the background and wait for it. Publish every round as the rules say, with its round marker and commit_id set to the reviewed head. For a send-back, publish the round, then gh pr ready $1 --undo, then report review sent back on the last line. When the checks pass and you published a passed round on the current head with no question or finding left, report review finished on the last line: the tick hands the merge to the merge line for you, so never run merge-when-current and never merge. Every report is a comment on this pull request starting with <!-- cloud-worker -->: report the start, any push, any blocker with the exact error, any question for the owner, and the end. A question for the owner ends on its last line with the question or the short words to type back, with the line Owner only: yes or Owner only: no just before those words. A blocker has a line starting with Blocked and includes the exact error. Never end your turn to wait for checks or answers: check every three minutes instead, with one GitHub call per check. Read the description again before each push and each report: when its first line says the ticket moved to the machine at a time after you started, stop at once without pushing or commenting.
+Cloud differences: work in your own cloud checkout of the pull request's branch, not a local workflow worktree. Run the panel, shipline review-panel $1, only where it can run; where it cannot, use reviewer subagents in its place, name in your round what ran and what did not, and judge coverage yourself as the rules say. Local session protect/unprotect commands, the phone bridge and shipline notify waiting are unavailable here. Push your fixes only to the pull request's branch, never force-push, and never skip or weaken the pre-push hook; export SHIPLINE_CLOUD_WORKER=1 in every shell before pushing, run each push in the background and wait for it. Publish every round as the rules say, with its round marker and commit_id set to the reviewed head. For a send-back, publish the round, then gh pr ready $1 --undo, then report review sent back on the last line. When the checks pass and you published a passed round on the current head with no question or finding left, report review finished on the last line: the tick hands the merge to the merge line for you, so never run merge-when-current and never merge. Every report is a comment on this pull request starting with <!-- cloud-worker -->: report the start, any push, any blocker with the exact error, any question for the owner, and the end. A question for the owner ends on its last line with the question or the short words to type back, with the line Owner only: yes or Owner only: no just before those words. A blocker has a line starting with Blocked and includes the exact error. Never end your turn to wait for checks or answers: check every three minutes instead, with one GitHub call per check. This session was launched at $launched UTC. Read the description again before each push and each report: when its first line says the ticket moved to the machine at $launched UTC or later, stop at once without pushing or commenting.
 EOF
 }
 
 start_cloud_worker() {
-  local number=$1 effort=$2 role=${3:-worker} name="cloud-$1" prompt command launch_file status_file invoked_file waited=0
+  local number=$1 effort=$2 role=${3:-worker} name="cloud-$1" prompt launched command launch_file status_file invoked_file waited=0
   local limits_file=$main/$SHIPLINE_STATE_FOLDER/cloud-$1.limits missing memory_bytes swap_bytes
   check_session_limits
+  # The minute of the launch, as the record's start and the moved line give it.
+  launched=$(date -u -d "@${WORKFLOW_NOW:-$(date +%s)}" '+%Y-%m-%d %H:%M') || return 1
   if [[ $role == review ]]; then
-    prompt=$(cloud_review_sentence_of "$number")
+    prompt=$(cloud_review_sentence_of "$number" "$launched")
   else
-    prompt=$(cloud_sentence_of "$number")
+    prompt=$(cloud_sentence_of "$number" "$launched")
   fi
   launch_file=$main/$SHIPLINE_STATE_FOLDER/$name.launch
   status_file=$main/$SHIPLINE_STATE_FOLDER/$name.exit
@@ -1498,9 +1504,9 @@ list_sessions() {
     fi
   done < <(list_running)
   # Python takes tens of milliseconds to start, and the tick lists the sessions many times a run:
-  # it is started only when there is a cloud worker's record to read.
+  # it is started only when there is a cloud worker's record or the cloud's ceiling to read.
   local record
-  for record in "$main/$SHIPLINE_STATE_FOLDER"/cloud-[0-9]*; do
+  for record in "$main/$SHIPLINE_STATE_FOLDER"/cloud-[0-9]* "$main/$SHIPLINE_STATE_FOLDER/cloud-ceiling.json"; do
     if [[ -e $record || -L $record ]]; then
       python3 -B "$script_dir/cloud_workers.py" list "$main"
       break

@@ -1946,9 +1946,18 @@ done <<<"$running"
 # The room in the cloud, from this installation's own records and pull requests: when each
 # session showed life, the rounds of cloud reviewers and the ceiling. A cloud reviewer's ended
 # round is handed off here. Under `auto` a launch waiting in the cloud's queue, or a stalled
-# session, moves to the machine, whose start comes below.
-((shadow)) || python3 -B "$here/cloud_workers.py" watch "$main" "$snapshot" "$program" 9>&- ||
-  tick_failed
+# session, moves to the machine, whose start comes below. A move edits the description, as
+# `decide program` does, so it runs under the lock of `decide`; held too long, it waits a tick.
+if ((shadow == 0)); then
+  exec 5>"$common/shipline-decide.lock"
+  if flock --timeout 60 5; then
+    python3 -B "$here/cloud_workers.py" watch "$main" "$snapshot" "$program" 5>&- 9>&- ||
+      tick_failed
+  else
+    echo "decide holds its lock; the cloud's room is looked at again next tick" >&2
+  fi
+  exec 5>&-
+fi
 
 # A question to the owner marked `Owner only: no` gets its recommended reply once it has waited,
 # from the notes the stop hook wrote (`notify`): the time it was asked and the reply. Once for
@@ -2085,11 +2094,21 @@ codex_candidate() {
 }
 
 # Whether the worker program `auto` routes the ticket's next session: by the program recorded
-# for it, else by the default. A reservation keeps a ticket in the cloud whatever the program.
+# for it, else by the default. A reservation keeps a ticket in the cloud whatever the program;
+# a launch refused before Claude ran is no session, and is routed again.
 auto_candidate() {
-  [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 ]] || return 1
+  [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 ]] ||
+    python3 -B "$here/cloud_workers.py" retryable "$main" "$1" 9>&- || return 1
   recorded_program "$1"
   [[ ${recorded:-$program} == auto ]]
+}
+
+# Before a start on the machine under `auto`: the refused launch's record of ticket N goes, so
+# the local session is not held back by it.
+release_refused() {
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 ]] || return 0
+  ((shadow == 0)) || return 0
+  python3 -B "$here/cloud_workers.py" release "$main" "$1" 9>&-
 }
 
 # Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
@@ -2165,7 +2184,8 @@ while read -r number draft base; do
     { [[ $draft == true ]] && cloud_candidate "$number"; } || auto_candidate "$number" || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    [[ $draft == true ]] && python3 -B "$here/cloud_workers.py" retryable "$main" "$number" || continue
+    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+      python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
     ((local_starts_held == 0)) || continue
@@ -2192,7 +2212,8 @@ while read -r number draft base; do
   fi
   grep -qxF "$number $draft $base" <<<"$now" || continue
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    [[ $draft == true ]] && python3 -B "$here/cloud_workers.py" retryable "$main" "$number" || continue
+    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+      python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
   if [[ $draft == true ]] && auto_candidate "$number"; then
     # No screen work: Codex while fewer than `codex_workers` run, else the cloud while it has
@@ -2206,10 +2227,12 @@ while read -r number draft base; do
         ;;
       codex)
         ((local_starts_held == 0)) || continue
+        release_refused "$number" || { tick_failed; continue; }
         session start worker "$number" medium codex
         ;;
       claude)
         ((local_starts_held == 0)) || continue
+        release_refused "$number" || { tick_failed; continue; }
         session start worker "$number"
         ;;
       *)
@@ -2246,6 +2269,7 @@ while read -r number draft base; do
       fi
     fi
     [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
+    [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     head=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
     mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head

@@ -475,28 +475,36 @@ each round with its round marker, puts a sent-back pull request back to draft, a
 never merges and never runs `merge-when-current`: on its `review finished` the tick runs
 `session cloud-handoff N`, which hands the passed head to the merge line from a clean local
 worktree of the pull request, as a local reviewer would. A refused handoff is named in the wake
-once, and the next tick starts a fresh reviewer.
+once, and the next tick starts a fresh reviewer. A handoff that takes over 15 minutes is
+stopped with everything it started, named in the wake once, and tried again by the next tick. A
+launch refused before Claude ran is routed again like a new start: in the cloud while it has
+room, else on the machine, its record removed.
 
 Cloud room is measured. A worker is in flight until its pull request is ready, a reviewer until
-it publishes a round. A session shows life with its first report comment or its first push.
-The ceiling starts at `cloud_sessions` (20 by default). A launch with no life 20 minutes after
-it started sets the ceiling to the number in flight without the launches waiting with it,
-never below 1. When the cloud is full by the ceiling and every launch of the last hour showed
-life within 15 minutes, the ceiling rises by 2, at most once an hour and up to twice the
-setting. The ceiling is kept in `.local/workflow/cloud-ceiling.json`; `session list` ends with
+it publishes a round. A session shows life with its first report comment or its first push. A
+record from before first reports were kept shows life by its last report. The ceiling starts at
+`cloud_sessions` (20 by default, never below 1). A launch with no life 20 minutes after it
+started lowers the ceiling to the number in flight without the launches waiting with it, never
+below 1. When the cloud is full by the ceiling and every launch of the last hour showed life
+within 15 minutes, the ceiling rises by 2, at most once an hour and up to twice the setting.
+The ceiling is kept in `.local/workflow/cloud-ceiling.json`; `session list` ends with
 `cloud-places  N in flight, ceiling C`, and the wake check-in shows it as `Cloud:`. The usage
 window still holds cloud starts.
 
 A session with no life 20 minutes after its launch counts as waiting in the cloud's queue. Its
 ticket moves to the machine: Codex for no screen work, local Claude for screen work. The tick
 gives the description a first line, `Moved to the machine at <time> UTC: a session started for
-this ticket before then stops now, without pushing or commenting.`, which every cloud prompt
-says to read before each push and each report. The old record is kept as
-`cloud-moved-N-<start>` and the move is named once in the wake, so a ticket never has two live
-builders. A session that showed life but whose pull request (its head and draft state) has not
-changed for 60 minutes (reviewer) or 90 minutes (worker), and that is not blocked or waiting
-for an answer, is stalled: the tick starts one fresh session for it in the same way, on the
-machine with that first line, once per state of the pull request, and names it in the wake.
+this ticket before then stops now, without pushing or commenting.` Every cloud prompt names the
+minute of its launch and says to read the description before each push and each report, and to
+stop when that line names its launch or a later time: a session that waited in the queue starts
+work after the move, so only its launch tells it the line is meant for it. The old record is
+kept as `cloud-moved-N-<start>` and the move is named once in the wake, so a ticket never has
+two live builders. A session that showed life but whose pull request (its head and draft state)
+has not changed for 60 minutes (reviewer) or 90 minutes (worker), and that is not blocked or
+waiting for an answer, is stalled; a reviewer that published its round but never reported its
+end is too, 60 minutes after the round. A record whose reports the tick has not read yet is not
+moved. For a stalled session the tick starts one fresh session in the same way, on the machine
+with that first line, once per state of the pull request, and names it in the wake.
 
 ## "Fix the failed check of pull request N: job J of run R, first failing test T"
 

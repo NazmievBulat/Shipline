@@ -7,6 +7,7 @@ import importlib.util
 import fcntl
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -1584,11 +1585,11 @@ def _texts_sent_to_models(workflow: Workflow, high: str = "priority:+high") -> d
 # and the cloud worker's since they ask for the `Owner only:` line of a question to the owner, and
 # the cloud worker's since it is told never to end a turn to wait for an answer, and since it is
 # told to check every three minutes with one GitHub call per check and to stop when its ticket
-# moved to the machine.
+# moved to the machine after its launch, whose minute it is given.
 _TEXTS_BEFORE = {
     "worker": "325cbf877af37ce9da33010ca5fadb43199e42a93e78235e72d234068a61438c",
     # Since it tells a cloud worker to push as one, so its push runs CI's tests.
-    "cloud": "728be6b9d08d585c3e69b2aff273607075da6aff6736c46d5be01e640d8a7d90",
+    "cloud": "f38cafb53f152bf8ae0b837f67065c1bcbc784a34488d17488549fee1f20e764",
     "review": "ea932fce613e8e9c075daa884a2adee29b64ee5610f1fcd922f27aa6cd39c49a",
     "wake": "af21558438c99d72e165c8fb8ab4febdd80204e43f532a399697b4131441d080",
 }
@@ -1608,6 +1609,14 @@ def test_with_the_defaults_the_texts_sent_to_models_are_as_before(workflow: Work
     field = f" shipline: {installed}."
     assert field in texts["wake"]
     texts["wake"] = texts["wake"].replace(field, "", 1)
+    # So is the minute of a cloud session's launch, which the description's moved line is
+    # compared with.
+    launched = re.search(
+        r"This session was launched at (\d{4}-\d\d-\d\d \d\d:\d\d) UTC\.", texts["cloud"]
+    )
+    assert launched
+    assert texts["cloud"].count(launched[1]) == 2
+    texts["cloud"] = texts["cloud"].replace(launched[1], "<launched>")
     hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in texts.items()}
     assert hashes == _TEXTS_BEFORE
 
