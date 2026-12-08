@@ -125,6 +125,7 @@ jobs:
             # tests/workflow/test_ci_minutes.py: 2.50s
             # tests/workflow/test_cloud_room.py: not yet measured
             # tests/workflow/test_cloud_room_breaker.py: not yet measured
+            # tests/workflow/test_cloud_start_pace.py: not yet measured
             # tests/workflow/test_conflict_review.py: 796.89s
             # tests/workflow/test_dependency_watch.py: 69.70s
             # tests/workflow/test_github_identity.py: 29.82s
@@ -142,6 +143,7 @@ jobs:
               tests/workflow/test_ci_minutes.py
               tests/workflow/test_cloud_room.py
               tests/workflow/test_cloud_room_breaker.py
+              tests/workflow/test_cloud_start_pace.py
               tests/workflow/test_conflict_review.py
               tests/workflow/test_dependency_watch.py
               tests/workflow/test_github_identity.py
