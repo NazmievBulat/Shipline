@@ -57,6 +57,8 @@ _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 # The most such a wait may be: a day. Bash would wrap a number far larger.
 MOST_MINUTES = 24 * 60
+# The most sessions or workers a count of `shipline.json` names.
+MOST_COUNT = 1000
 # The keys of one machine.
 MACHINE_KEYS = ("name", "address")
 
@@ -552,7 +554,9 @@ class Config:
     answer_for_owner_after_minutes: int = option('minutes', 15, 'Minutes before the tick answers a question marked Owner only: no; 0 disables it, at most 1440.', shell=(30, 'ANSWER_FOR_OWNER_AFTER_MINUTES'), position=18)
     checks: Checks = section(position=4)
     cloud_pre_push: CloudPrePush = section(position=20)
+    cloud_sessions: int = option('count', 20, 'Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it.', example=20, optional=True, position=28)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
+    codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, position=29)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
         'conflict', None,
@@ -863,6 +867,14 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
             if type(value) is not int or not 0 <= value <= MOST_MINUTES:
                 raise ConfigError(
                     f"{FILE}: {name} must be a whole number from 0 to {MOST_MINUTES}, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "count":
+            value = given[key]
+            if type(value) is not int or not 0 <= value <= MOST_COUNT:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 0 to {MOST_COUNT}, "
                     f"not {json.dumps(value)}"
                 )
             merged[key] = value

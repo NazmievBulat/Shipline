@@ -91,8 +91,8 @@ def test_cloud_start_records_the_printed_address_without_preparing_a_local_workt
     assert "start, first push, any blocker with the exact error" in arguments[3]
     assert "Owner only: yes or Owner only: no just before those words" in arguments[3]
     assert (
-        "Never end your turn to wait for an answer: poll the pull request's comments every "
-        "three minutes instead." in arguments[3]
+        "Never end your turn to wait for checks or answers: check every three minutes instead, "
+        "with one GitHub call per check." in arguments[3]
     )
 
 

@@ -30,6 +30,8 @@ def _sessions() -> set[str]:
         for line in gate.command("bash", str(gate.HERE / "session"), "list").stdout.splitlines()
         if (fields := line.split())
         and fields[0].startswith(("review-", "audit-", "ticket-", "codex-", "cloud-"))
+        # The cloud's places under `auto`, which `session list` ends with, is no session.
+        and fields[0] != "cloud-places"
     }
 
 

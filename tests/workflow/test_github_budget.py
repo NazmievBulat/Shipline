@@ -311,7 +311,9 @@ def test_tick_batches_metadata_for_many_active_reviewers(workflow: Workflow) -> 
         )
     done = workflow.run_script("tick")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert len(workflow.calls("gh pr list --state open --limit 1000")) == 1
+    # One page of the snapshot holds them all.
+    assert len(workflow.calls("gh api graphql -f query=fragment pr on PullRequest")) == 1
+    assert workflow.calls("gh pr list --state open --limit 1000") == []
     assert workflow.calls("gh pr view") == []
     assert workflow.calls("tmux review-7 send-keys") == []
     assert workflow.calls("tmux review-8 send-keys") == []
@@ -1093,3 +1095,522 @@ def test_tick_does_not_repeat_reset_notification_when_wake_hits_backoff(workflow
     [message] = workflow.sent()
     assert "ticket-7" in message
     assert budget.exists()
+
+
+# The tick's snapshot of the open pull requests (`tick_snapshot.py`), read in pages.
+_SNAPSHOT = _ROOT / "scripts/workflow/tick_snapshot.py"
+_FIELDS = (
+    "number,isDraft,baseRefName,headRefOid,headRefName,statusCheckRollup,mergeable,"
+    "mergeStateStatus,state,labels,body"
+)
+# Answers the single `pr list` call as gh 2.89 does (its GraphQL decoded into Go values, then
+# exported), and the paged GraphQL query from the same pull requests. `plan.json` says what an
+# ask of the page that starts at an offset does, one entry per ask: "error", "throttle",
+# "slow:<seconds>" or "stuck" (the page, and more after it, at the cursor it was asked with).
+# `per_pull` is the seconds GitHub takes for each pull request of a page.
+_PAGED_GH = """#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ['HOME'])
+arguments = sys.argv[1:]
+pulls = json.loads((root / 'pulls.json').read_text())
+plan = json.loads((root / 'plan.json').read_text()) if (root / 'plan.json').exists() else {}
+FIELDS = '@FIELDS@'
+
+def text(value):
+    return '' if value is None else value
+
+def moment(value):
+    return '0001-01-01T00:00:00Z' if value is None else value
+
+def exported(node):
+    commits = ((node.get('statusCheckRollup') or {}).get('nodes')) or []
+    checks = None
+    if commits:
+        rollup = ((commits[0] or {}).get('commit') or {}).get('statusCheckRollup') or {}
+        checks = []
+        for check in ((rollup.get('contexts') or {}).get('nodes')) or []:
+            if check['__typename'] == 'CheckRun':
+                run = (check.get('checkSuite') or {}).get('workflowRun') or {}
+                checks.append({
+                    '__typename': 'CheckRun',
+                    'name': text(check.get('name')),
+                    'workflowName': text((run.get('workflow') or {}).get('name')),
+                    'status': text(check.get('status')),
+                    'conclusion': text(check.get('conclusion')),
+                    'startedAt': moment(check.get('startedAt')),
+                    'completedAt': moment(check.get('completedAt')),
+                    'detailsUrl': text(check.get('detailsUrl')),
+                })
+            else:
+                checks.append({
+                    '__typename': check['__typename'],
+                    'context': text(check.get('context')),
+                    'state': text(check.get('state')),
+                    'targetUrl': text(check.get('targetUrl')),
+                    'startedAt': moment(check.get('createdAt')),
+                })
+    return {
+        'number': node['number'],
+        'isDraft': node['isDraft'],
+        'baseRefName': text(node['baseRefName']),
+        'headRefOid': text(node['headRefOid']),
+        'headRefName': text(node['headRefName']),
+        'statusCheckRollup': checks,
+        'mergeable': text(node['mergeable']),
+        'mergeStateStatus': text(node['mergeStateStatus']),
+        'state': text(node['state']),
+        'labels': [
+            {key: text(label.get(key)) for key in ('id', 'name', 'description', 'color')}
+            for label in node['labels']['nodes']
+        ],
+        'body': text(node['body']),
+    }
+
+if arguments == ['pr', 'list', '--state', 'open', '--limit', '1000', '--json', FIELDS]:
+    print(json.dumps([exported(node) for node in pulls]))
+    sys.exit(0)
+assert arguments[:2] == ['api', 'graphql'], arguments
+fields = {}
+headers = []
+for flag, value in zip(arguments[2::2], arguments[3::2]):
+    if flag == '-H':
+        headers.append(value)
+        continue
+    assert flag in ('-f', '-F'), arguments
+    key, _, value = value.partition('=')
+    fields[key] = (flag, value)
+# The headers gh's own GraphQL client sends.
+assert headers == [
+    'Accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview',
+    'GraphQL-Features: merge_queue',
+], headers
+query = fields.pop('query')[1]
+assert '\\n' not in query
+for wanted in ('states: [OPEN]', 'orderBy: {field: CREATED_AT, direction: DESC}', 'first: $limit',
+               'after: $endCursor', 'repository(owner: $owner, name: $repo)'):
+    assert wanted in query, wanted
+assert fields.pop('owner') == ('-F', '{owner}') and fields.pop('repo') == ('-F', '{repo}')
+flag, size = fields.pop('limit')
+assert flag == '-F'
+size = int(size)
+start = 0
+if 'endCursor' in fields:
+    flag, cursor = fields.pop('endCursor')
+    assert flag == '-f' and cursor.startswith('cursor:')
+    start = int(cursor.removeprefix('cursor:'))
+assert not fields, fields
+asked = root / f'asked-{start}'
+ask = int(asked.read_text()) if asked.exists() else 0
+asked.write_text(str(ask + 1))
+began = time.time()
+with (root / 'pages.jsonl').open('a') as log:
+    log.write(json.dumps({'start': start, 'size': size, 'began': began}) + '\\n')
+step = (plan.get(str(start)) or [])[ask:ask + 1]
+step = step[0] if step else 'ok'
+if step == 'error':
+    print('gh: Something went wrong while executing your query.', file=sys.stderr)
+    sys.exit(1)
+if step == 'throttle':
+    print('* Request at now', file=sys.stderr)
+    print('< HTTP/2.0 403 Forbidden', file=sys.stderr)
+    print('< Retry-After: 60', file=sys.stderr)
+    print('', file=sys.stderr)
+    print(json.dumps({'message': 'You have exceeded a secondary rate limit.'}), file=sys.stderr)
+    print('* Request took 1ms', file=sys.stderr)
+    print('gh: You have exceeded a secondary rate limit.', file=sys.stderr)
+    sys.exit(1)
+if step == 'malformed':
+    print(json.dumps({'data': {'repository': {'pullRequests': {
+        'nodes': ['not a pull request'], 'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}))
+    sys.exit(0)
+if step.startswith('slow:'):
+    time.sleep(float(step.removeprefix('slow:')))
+nodes = pulls[start:start + size]
+time.sleep(plan.get('per_pull', 0) * len(nodes))
+more = start + size < len(pulls)
+cursor = f'cursor:{start + size}' if nodes else None
+if step == 'stuck':
+    more, cursor = True, f'cursor:{start}'
+print(json.dumps({'data': {'repository': {'pullRequests': {
+    'nodes': nodes,
+    'pageInfo': {'hasNextPage': more, 'endCursor': cursor},
+}}}}))
+with (root / 'pages.jsonl').open('a') as log:
+    log.write(json.dumps({'start': start, 'size': size, 'began': began, 'ended': time.time()}) + '\\n')
+"""
+
+
+def _nodes(count: int) -> list[dict[str, Any]]:
+    """Open pull requests as GitHub's GraphQL gives them, newest first, in every shape gh
+    decodes: missing conclusions and times, checks of no workflow, status contexts, a head with
+    no rollup, no commit at all, labels without a description."""
+    nodes = []
+    for index in range(count):
+        number = 1000 - index
+        kind = index % 6
+        contexts: list[dict[str, Any]] = [
+            {
+                "__typename": "CheckRun",
+                "name": "CI result",
+                "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}},
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-01T10:00:00Z",
+                "completedAt": "2026-12-01T10:05:00Z",
+                "detailsUrl": f"https://example.invalid/runs/{number}",
+            }
+        ]
+        if kind == 1:
+            contexts.append(
+                {
+                    "__typename": "CheckRun",
+                    "name": "CI: server tests (1 of 8)",
+                    "checkSuite": {"workflowRun": None},
+                    "status": "IN_PROGRESS",
+                    "conclusion": None,
+                    "startedAt": "2026-12-01T10:00:00Z",
+                    "completedAt": None,
+                    "detailsUrl": None,
+                }
+            )
+        if kind == 2:
+            contexts.append(
+                {
+                    "__typename": "StatusContext",
+                    "context": "example-app/deploy",
+                    "state": "PENDING",
+                    "targetUrl": None,
+                    "createdAt": "2026-12-01T10:01:00Z",
+                    "description": "waiting",
+                }
+            )
+        commits: Any = {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+            "nodes": contexts, "pageInfo": {"hasNextPage": False, "endCursor": "x"}}}}}]}
+        if kind == 3:
+            commits = {"nodes": [{"commit": {"statusCheckRollup": None}}]}
+        if kind == 4:
+            commits = {"nodes": []}
+        nodes.append(
+            {
+                "number": number,
+                "isDraft": kind in (0, 4),
+                "baseRefName": "main",
+                "headRefOid": f"{number:040x}",
+                "headRefName": f"ticket/example-{number}",
+                "statusCheckRollup": commits,
+                "mergeable": "UNKNOWN" if kind == 5 else "MERGEABLE",
+                "mergeStateStatus": "BLOCKED" if kind == 5 else "CLEAN",
+                "state": "OPEN",
+                "labels": {
+                    "nodes": [
+                        {"id": f"L{number}", "name": "workflow", "description": None,
+                         "color": "ededed"}
+                    ][: kind % 2],
+                    "totalCount": kind % 2,
+                },
+                "body": f"## Task\n\nTicket {number} for example-app, ü.\n",
+            }
+        )
+    return nodes
+
+
+@pytest.fixture
+def paged(programs_folder: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(programs_folder))
+    monkeypatch.delenv("WORKFLOW_GH", raising=False)
+    monkeypatch.delenv("WORKFLOW_GITHUB_RAW_GH", raising=False)
+    monkeypatch.delenv("WORKFLOW_STEP_ERROR", raising=False)
+    bin_folder = programs_folder / "bin"
+    bin_folder.mkdir()
+    gh = bin_folder / "gh"
+    gh.write_text(_PAGED_GH.replace("@FIELDS@", _FIELDS))
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_folder}:{os.environ['PATH']}")
+    return programs_folder
+
+
+def _pulls(home: Path, count: int, **plan: Any) -> dict[str, Any]:
+    """Serve `count` open pull requests; the snapshot one `gh pr list` call gives of them."""
+    (home / "pulls.json").write_text(json.dumps(_nodes(count)))
+    (home / "plan.json").write_text(json.dumps(plan))
+    listed = subprocess.run(
+        [str(home / "bin/gh"), "pr", "list", "--state", "open", "--limit", "1000",
+         "--json", _FIELDS],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return {str(pull["number"]): pull for pull in json.loads(listed.stdout)}
+
+
+def _pages(home: Path) -> list[dict[str, Any]]:
+    """The asks the stand-in answered in full, in order."""
+    lines = (home / "pages.jsonl").read_text().splitlines()
+    return [row for row in map(json.loads, lines) if "ended" in row]
+
+
+def _asks(home: Path) -> list[int]:
+    lines = (home / "pages.jsonl").read_text().splitlines()
+    return [row["start"] for row in map(json.loads, lines) if "ended" not in row]
+
+
+def _snapshot_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setattr(sys, "path", [str(_SNAPSHOT.parent), *sys.path])
+    for name in ("tick_snapshot", "github_budget"):
+        sys.modules.pop(name, None)
+    return importlib.import_module("tick_snapshot")
+
+
+def _create(home: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(_SNAPSHOT), "create", str(home / "pulls-snapshot.json")],
+        capture_output=True, text=True, timeout=60, env={**os.environ, **env},
+    )
+
+
+def test_the_paged_snapshot_equals_the_single_call_snapshot(paged: Path) -> None:
+    single = _pulls(paged, 120)
+
+    done = _create(paged)
+
+    assert done.returncode == 0, done.stderr
+    snapshot = json.loads((paged / "pulls-snapshot.json").read_text())
+    assert snapshot == single
+    # Newest first, as `gh pr list` gives them.
+    assert list(snapshot) == list(single)
+    assert [(page["start"], page["size"]) for page in _pages(paged)] == [
+        (0, 50), (50, 50), (100, 50)
+    ]
+
+
+def test_a_page_that_fails_once_is_tried_again(paged: Path) -> None:
+    single = _pulls(paged, 120, **{"50": ["error"]})
+
+    done = _create(paged)
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads((paged / "pulls-snapshot.json").read_text()) == single
+    assert _asks(paged) == [0, 50, 50, 100]
+
+
+def test_a_slow_page_beyond_the_timeout_is_retried(
+    paged: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    single = _pulls(paged, 120, **{"50": ["slow:20"]})
+    snapshot = _snapshot_module(monkeypatch)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
+
+    snapshot.create(paged / "pulls-snapshot.json")
+
+    assert json.loads((paged / "pulls-snapshot.json").read_text()) == single
+    assert _asks(paged).count(50) == 2
+
+
+def test_a_page_that_times_out_twice_says_so_once_with_the_reason(
+    paged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _pulls(paged, 120, **{"50": ["slow:20", "slow:20"]})
+    snapshot = _snapshot_module(monkeypatch)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
+    step = paged / "step-error"
+    monkeypatch.setenv("WORKFLOW_STEP_ERROR", str(step))
+
+    assert snapshot.main(["create", str(paged / "pulls-snapshot.json")]) == 1
+
+    line = "cannot list the pull requests: timeout: page 2 took over 3 s twice"
+    assert capsys.readouterr().err == line + "\n"
+    # The tick's error for this step, which the wake names when the tick keeps failing.
+    assert step.read_text() == line + "\n"
+    assert step.stat().st_mode & 0o077 == 0
+    assert not (paged / "pulls-snapshot.json").exists()
+    assert _asks(paged).count(50) == 2
+    assert 100 not in _asks(paged)
+
+
+def test_the_whole_list_has_a_deadline_of_its_own(
+    paged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Each page inside its own timeout, but not the three of them inside the list's.
+    _pulls(paged, 120, **{start: ["slow:1.5"] for start in ("0", "50", "100")})
+    snapshot = _snapshot_module(monkeypatch)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
+    monkeypatch.setattr(snapshot, "LIST_SECONDS", 2.5)
+
+    assert snapshot.main(["create", str(paged / "pulls-snapshot.json")]) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith("cannot list the pull requests: timeout: "), err
+    assert not (paged / "pulls-snapshot.json").exists()
+
+
+def test_an_answer_that_holds_no_pull_requests_is_a_github_error(paged: Path) -> None:
+    _pulls(paged, 20, **{"0": ["malformed", "malformed"]})
+
+    done = _create(paged)
+
+    assert done.returncode == 1
+    assert done.stderr == (
+        "cannot list the pull requests: GitHub error: page 1 failed twice: "
+        "no pull requests in the answer\n"
+    )
+
+
+def test_a_cursor_that_never_moves_is_no_whole_list(paged: Path) -> None:
+    # GitHub keeps saying there is a next page and keeps giving the same one: the pull requests
+    # after it were never read, and a snapshot without them would call them closed.
+    _pulls(paged, 130, **{"50": ["stuck"] * 30})
+
+    done = _create(paged)
+
+    assert done.returncode == 1
+    assert done.stderr == (
+        "cannot list the pull requests: GitHub error: the list did not end after 21 pages\n"
+    )
+    assert not (paged / "pulls-snapshot.json").exists()
+    assert _asks(paged) == [0] + [50] * 20
+
+
+def test_checks_are_exported_as_gh_s_own_test_expects(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The input and output of gh 2.89's `api/export_pr_test.go`, case "status checks".
+    snapshot = _snapshot_module(monkeypatch)
+    node = {
+        "number": 1, "isDraft": False, "baseRefName": "main", "headRefOid": "a" * 40,
+        "headRefName": "example", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        "state": "OPEN", "body": "", "labels": {"nodes": [], "totalCount": 0},
+        "statusCheckRollup": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+            {
+                "__typename": "CheckRun",
+                "name": "mycheck",
+                "checkSuite": {"workflowRun": {"workflow": {"name": "myworkflow"}}},
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2020-08-31T15:44:24+02:00",
+                "completedAt": "2020-08-31T15:45:24+02:00",
+                "detailsUrl": "http://example.com/details",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "mycontext",
+                "state": "SUCCESS",
+                "createdAt": "2020-08-31T15:44:24+02:00",
+                "targetUrl": "http://example.com/details",
+            },
+        ]}}}}]},
+    }
+
+    assert snapshot.exported(node)["statusCheckRollup"] == [
+        {
+            "__typename": "CheckRun",
+            "name": "mycheck",
+            "workflowName": "myworkflow",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2020-08-31T15:44:24+02:00",
+            "completedAt": "2020-08-31T15:45:24+02:00",
+            "detailsUrl": "http://example.com/details",
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "mycontext",
+            "state": "SUCCESS",
+            "startedAt": "2020-08-31T15:44:24+02:00",
+            "targetUrl": "http://example.com/details",
+        },
+    ]
+
+
+def test_a_github_error_twice_gives_up_with_github_s_message(paged: Path) -> None:
+    _pulls(paged, 120, **{"0": ["error", "error"]})
+    step = paged / "step-error"
+
+    done = _create(paged, WORKFLOW_STEP_ERROR=str(step))
+
+    assert done.returncode == 1
+    line = (
+        "cannot list the pull requests: GitHub error: page 1 failed twice: "
+        "gh: Something went wrong while executing your query."
+    )
+    assert done.stderr == line + "\n"
+    assert step.read_text() == line + "\n"
+    assert "Traceback" not in done.stderr
+    assert _asks(paged) == [0, 0]
+
+
+def test_a_rate_limit_stops_the_snapshot_at_once_with_its_cause(paged: Path) -> None:
+    _pulls(paged, 120, **{"50": ["throttle"]})
+    step = paged / "step-error"
+
+    done = _create(paged, WORKFLOW_STEP_ERROR=str(step))
+
+    assert done.returncode == 75
+    reason = step.read_text()
+    assert reason.startswith(
+        "cannot list the pull requests: rate limit: GitHub's secondary limit (403 from tick); "
+        "requests pause until "
+    ), reason
+    assert reason in done.stderr
+    # The throttled page is not asked again: the budget keeps its pause.
+    assert _asks(paged) == [0, 50]
+
+
+def test_a_refused_call_names_the_limit_it_waits_for(
+    host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    _answer(host, remaining=499)
+    module.call("test", "api", "repos/owner/repo/actions/runners")
+
+    with pytest.raises(module.Limited) as refused:
+        module.call("test", "api", "repos/owner/repo/actions/runs")
+
+    assert str(refused.value).startswith("GitHub's hourly limit (499 left, resets ")
+    assert "requests pause until " in str(refused.value)
+
+
+def test_300_open_pull_requests_stay_under_the_timeout(
+    paged: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 210 open pull requests took 13 to 15 s in one call when GitHub was quick, and more than
+    # the 30 s timeout when it was slower: about 0.07 s for each. The test runs ten times as
+    # fast, against a timeout ten times as short.
+    scale = 10
+    slower = 3
+    single = _pulls(paged, 300, per_pull=15 / 210 / scale)
+    snapshot = _snapshot_module(monkeypatch)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", snapshot.PAGE_SECONDS / scale)
+
+    snapshot.create(paged / "pulls-snapshot.json")
+
+    assert json.loads((paged / "pulls-snapshot.json").read_text()) == single
+    pages = _pages(paged)
+    assert len(pages) == 6
+    slowest = max(page["ended"] - page["began"] for page in pages)
+    # A page fits inside its timeout even when GitHub is three times slower ...
+    assert slowest * slower < snapshot.PAGE_SECONDS
+    # ... where one call for all 300 would not.
+    assert slowest * len(pages) * slower > snapshot.PAGE_SECONDS
+
+
+def test_a_tick_that_cannot_list_says_why_once_in_the_wake(workflow: Workflow) -> None:
+    from workflow.test_notify import _TOKEN, _USER
+
+    keys = workflow.root / "home/agents/.env"
+    keys.parent.mkdir(exist_ok=True)
+    keys.write_text(f"PUSHOVER_USER={_USER}\nPUSHOVER_TOKEN={_TOKEN}\n")
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "main-status").write_text("main: green\n")
+    workflow.script.with_name("main-status").write_text("#!/bin/bash\nexit 0\n")
+    workflow.add_pull_request(7)
+    (workflow.state / "fail-gh-list").touch()
+    reason = (
+        "cannot list the pull requests: GitHub error: page 1 failed twice: "
+        "gh: Something went wrong while executing your query."
+    )
+
+    for _ in range(4):
+        done = workflow.run_script("tick")
+        assert done.returncode != 0
+        assert reason in done.stderr
+
+    [push] = workflow.pushes()
+    assert f"Tick failed 3 runs in a row: {reason}\n" in push.message
