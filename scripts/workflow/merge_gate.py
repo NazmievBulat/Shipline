@@ -117,8 +117,14 @@ SQUASH_RETRY_SECONDS = 10
 # other than the memory shortage, or a push that keeps stalling, is a refusal.
 BATCH_PUSH_ATTEMPTS = 3
 # How many members of the merge train are tested at once, at most, each as a cumulative prefix:
-# main and every member ahead of it. The one place to change when the runners can take more.
-WINDOW_CEILING = 4
+# main and every member ahead of it: `merge_window` in `shipline.json`, as many as the runners
+# can take.
+WINDOW_CEILING = CONFIG.merge_window
+# The gate's own fast-lane squashes, newest last, and the pending notices the wake counts. Main
+# pending on more of them in a row than it remembers waits for main's CI.
+FAST_LANE_RECORD = "fast-lane-merges.json"
+FAST_LANE_PENDING = "fast-lane.pending"
+FAST_LANE_KEPT = 50
 # A check GitHub still lists as queued or running this long after its run completed was lost:
 # GitHub missed its end, and no wait brings it.
 LOST_AFTER_SECONDS = 10 * 60
@@ -877,6 +883,253 @@ def _usual_reviewer(folder: Path, number: str, head: str, why: str) -> NoReturn:
     )
 
 
+Round = tuple[int, str | None, str | None]
+
+
+def _latest_round(reviews: list[dict[str, Any]]) -> tuple[list[Round], Round | None]:
+    """Every independent review round, as (round, result, head), and the latest of them."""
+    rounds = []
+    for review in reviews:
+        match = re.match(
+            r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->",
+            review.get("body") or "",
+        )
+        if match:
+            rounds.append((int(match[1]), match[2], review.get("commit_id")))
+    latest = max(enumerate(rounds), key=lambda r: (r[1][0], r[0]))[1] if rounds else None
+    return rounds, latest
+
+
+@dataclass
+class FastLane:
+    """What lets a pull request merge in the fast lane: the older main its CI tested, and how many
+    commits main took since."""
+
+    older: str
+    commits: int
+
+
+def _fast_lane_record(folder: Path) -> list[dict[str, Any]]:
+    """The gate's own fast-lane squashes, newest last. An unreadable record holds none: main
+    pending on them then waits for main's CI, as for any other push."""
+    try:
+        merges = json.loads((folder / FAST_LANE_RECORD).read_text())["merges"]
+    except FileNotFoundError, ValueError, KeyError, TypeError:
+        return []
+    return [entry for entry in merges if isinstance(entry, dict)] if isinstance(merges, list) else []
+
+
+def _fast_lane_main(base: str, health: Health, folder: Path) -> str | None:
+    """Why main stops the fast lane, or None: main's latest CI is green, or main is pending only
+    on the gate's own fast-lane squashes since its last green commit, none of them red."""
+    if health.state in MERGING:
+        return None
+    if health.state != "pending":
+        return f"main is {health.state}"
+    squashes = {entry.get("commit") for entry in _fast_lane_record(folder)}
+    commit, state = base, health.state
+    for _ in range(FAST_LANE_KEPT + 1):
+        if state == "red":
+            return f"main is red at {commit[:12]}"
+        if state in MERGING:
+            return None
+        if commit not in squashes:
+            return "main is pending on a commit the fast lane did not merge"
+        parent = command("git", "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
+        if parent.returncode:
+            return "main is pending, and its history cannot be read"
+        commit = parent.stdout.strip()
+        state = push_health(commit).state
+    return "main is pending on too many fast-lane merges"
+
+
+def _tested_older_main(parts: list[dict[str, Any]], base: str, head: str) -> tuple[str, str] | None:
+    """The merge with an older main its CI tested, and that main: one main has since moved past."""
+    for job in parts:
+        if job["name"] != CI_PLAN:
+            continue
+        for note in job_notes(job):
+            if note.get("title") != NOTES.merge_tested:
+                continue
+            merge = note["message"].strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", merge):
+                continue
+            parents = [parent["sha"] for parent in api(f"{API}/git/commits/{merge}")["parents"]]
+            if (
+                len(parents) == 2
+                and parents[1] == head
+                and parents[0] != base
+                and not command(
+                    "git", "merge-base", "--is-ancestor", parents[0], base, check=False
+                ).returncode
+            ):
+                return merge, parents[0]
+    return None
+
+
+def _main_files_since(older: str, base: str) -> set[str]:
+    """Every file one of main's commits after `older` changed, each by its own commit."""
+    listed = command(
+        "git", "log", "--format=", "--name-only", "-z", "--no-renames",
+        "--diff-merges=first-parent", f"{older}..{base}",
+    ).stdout
+    return {path.strip("\n") for path in listed.split("\0") if path.strip("\n")}
+
+
+def fast_lane(
+    pull: dict[str, Any], base: str, health: Health, number: str, folder: Path
+) -> tuple[FastLane | None, str]:
+    """Whether a pull request merges as it is: a passed review on its head, every check green on
+    it, GitHub reporting it mergeable, and CI that tested its merge with an older main M, when
+    none of main's commits since M changed one of its files or a hot path, and main's latest CI
+    is green. Returns what lets it, or None and why not. A pull request that needs more than its
+    own CI (a whole suite in a prefix, image checks) takes the usual path."""
+    if not CONFIG.merge_fast_lane:
+        return None, "the fast lane is turned off"
+    head = pull["headRefOid"]
+    try:
+        if conflicting(pull) or pull["mergeable"] != "MERGEABLE":
+            return None, "GitHub does not report it mergeable"
+        if failed_checks(pull) or not _passing_rollup(pull):
+            return None, "not every check passed on its head"
+        if health.state not in (*MERGING, "pending"):
+            return None, f"main is {health.state}"
+        ci = runs("ci", head, pull=True)
+        if not ci:
+            return None, f"{CI_RESULT} has not run on its head"
+        parts = jobs(ci[0])
+        if verdict(ci[0], parts)[0] != "green":
+            return None, "its latest CI run is not green"
+        if command("git", "cat-file", "-e", head, check=False).returncode:
+            git("fetch", "origin", head)
+        tested = _tested_older_main(parts, base, head)
+        if tested is None:
+            return None, "its CI tested no merge with an older main"
+        merge_sha, older = tested
+        latest = _latest_round(api(f"{API}/pulls/{number}/reviews"))[1]
+        if latest is None or latest[1:] != ("passed", head):
+            return None, "no passed review on its head"
+        own = set(changed_files(older, head))
+        since = _main_files_since(older, base)
+        if shared := sorted(own & since):
+            return None, "main's newer commits changed " + ", ".join(shared[:5])
+        if hot := sorted(path for path in own | since if CONFIG.hot_paths_of(path)):
+            return None, "a hot path is changed: " + ", ".join(hot[:5])
+        tree = api(f"{API}/git/commits/{merge_sha}")["tree"]["sha"]
+        local = _merge_tree(older, head)
+        if local != tree:
+            return None, "a local merge differs from the merge its CI tested"
+        if server_tests_selected(parts) or (
+            "server_whole" in CONFIG.checks.prefix_only
+            and (NOTES.server_tests, "none") not in _planner_notes(parts, CI_PLAN)
+        ):
+            return None, "it needs every server test on its merge"
+        if browser_needed(older, local):
+            own_e2e = [] if "browser_whole" in CONFIG.checks.prefix_only else runs(
+                "e2e", head, pull=True
+            )[:1]
+            if not (own_e2e and whole_suite(own_e2e[0], jobs(own_e2e[0]), tree)):
+                return None, "it needs the whole browser suite on its merge"
+        if images_needed(head, older, pull["statusCheckRollup"]):
+            return None, f"it needs {IMAGES} checks"
+        # Main last: reading the commits it is pending on costs a read each.
+        why = _fast_lane_main(base, health, folder)
+        if why:
+            return None, why
+        commits = len(nonblank_lines(command("git", "rev-list", f"{older}..{base}").stdout))
+    except Waiting:
+        raise
+    except Refused as error:
+        return None, str(error)
+    return FastLane(older, commits), ""
+
+
+def _fast_lane_merge(
+    train: "Train", number: str, pull: dict[str, Any], base: str, lane: FastLane, folder: Path
+) -> int:
+    """Squash the pull request as it is, with no Workflow-Proof line: the gate proved nothing of
+    the merged tree, and main's CI runs whole on it. A red main then stops every merge."""
+    current_base, current_health = refresh_health(folder)
+    if current_base != base:
+        raise Waiting("main moved during the fast lane check; run this gate again")
+    why = _fast_lane_main(current_base, current_health, folder)
+    if why:
+        raise Waiting(f"fast lane: {why}")
+    head = pull["headRefOid"]
+    done = squash_attempt(number, head, "", folder)
+    if done.returncode:
+        error = "\n".join((done.stdout, done.stderr)).strip()
+        raise Refused(f"could not merge pull request {number}: {error}")
+    train.remove(number)
+    if train.prefixes is not None:
+        # Main moved under them: the prefixes are built again from the new main.
+        _drop_line(train)
+    try:
+        _note_fast_lane(folder, number, base)
+    except (Refused, OSError, ValueError) as error:
+        # The squash succeeded. Without the note, main pending on it waits for main's CI.
+        print(f"could not note the fast-lane merge: {error}", flush=True)
+    print(
+        f"merge train: pull request {number} merged in the fast lane: its CI passed with main "
+        f"{lane.older[:12]}, and main's {lane.commits} newer commits changed none of its files; "
+        "main's CI runs whole on the merge",
+        flush=True,
+    )
+    print(done.stdout.strip(), flush=True)
+    return 0
+
+
+def _note_fast_lane(folder: Path, number: str, base: str) -> None:
+    """The wake counts the merge; the record names its squash, on which main may be pending."""
+    write_json(folder / FAST_LANE_PENDING / f"{uuid.uuid4().hex}.json", {"number": number})
+    git("fetch", "--quiet", "origin", "main")
+    squash = git("rev-parse", "FETCH_HEAD")
+    parent = command("git", "rev-parse", "--verify", "--quiet", f"{squash}^", check=False)
+    if parent.stdout.strip() != base:
+        # Another push landed too: main pending on it waits for main's CI.
+        return
+    merges = _fast_lane_record(folder)[-(FAST_LANE_KEPT - 1):]
+    write_json(
+        folder / FAST_LANE_RECORD,
+        {"merges": [*merges, {"number": number, "commit": squash, "base": base}]},
+    )
+
+
+def fast_lane_turn(number: str, folder: Path) -> int:
+    """The tick's call for a handed-off member behind the first: it merges in the fast lane, or
+    keeps its place untouched (3)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "merge.lock").open("w") as lock, _sweeping(folder):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            pull = read_pull(number)
+            head = pull["headRefOid"]
+            train = Train(folder)
+            if (
+                not ready(pull)
+                or not authorized(folder, number, head)
+                or (folder / f"merge-refresh-{number}.json").exists()
+            ):
+                raise Waiting("its handoff is not at its current head")
+            if number not in train.queue or number in train.blocked:
+                raise Waiting("it is not waiting in the line")
+            base, health = refresh_health(folder)
+            lane, why = fast_lane(pull, base, health, number, folder)
+            if lane is None:
+                raise Waiting(why)
+        except Refused as error:
+            # Nothing of this member is judged yet: its turn at the front judges it.
+            print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
+            return 3
+        if pre_train_checks(number, folder):
+            return 3
+        try:
+            return _fast_lane_merge(train, number, pull, base, lane, folder)
+        except Waiting as error:
+            print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
+            return 3
+
+
 def handoff(number: str, folder: Path) -> int:
     """A published passed round is required before the reviewer can leave.
 
@@ -899,15 +1152,7 @@ def handoff(number: str, folder: Path) -> int:
     if git("branch", "--show-current") != pull["headRefName"]:
         raise Refused("handoff requires the pull request branch")
     reviews = api(f"{API}/pulls/{number}/reviews")
-    rounds = []
-    for review in reviews:
-        match = re.match(
-            r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->",
-            review.get("body") or "",
-        )
-        if match:
-            rounds.append((int(match[1]), match[2], review.get("commit_id")))
-    latest = max(enumerate(rounds), key=lambda r: (r[1][0], r[0]))[1] if rounds else None
+    rounds, latest = _latest_round(reviews)
     if latest is None or latest[1:] != ("passed", head):
         raise Refused("the latest independent round must have passed on the current head")
     from conflict_review import Scope, named_reviewer, passed
@@ -1105,6 +1350,12 @@ def merge(number: str, folder: Path, *, delegated: bool = False) -> int:
         print(health.line, flush=True)
         train = Train(folder)
         claimed = train.claim(number, pull)
+        # A pull request whose CI passed with an older main that has since changed none of its
+        # files merges as it is, wherever it waits in the line; a saved refresh finishes first.
+        if not (delegated and pending is not None):
+            lane, _ = fast_lane(pull, base, health, number, folder)
+            if lane is not None:
+                return _fast_lane_merge(train, number, pull, base, lane, folder)
         # A conflicting caller still needs the existing refresh path to merge main in,
         # even though reconciliation lets another pull request take the train turn.
         if not claimed and not conflicting(pull):
@@ -1302,7 +1553,8 @@ def main() -> int:
     install_signal_handlers()
     delegated = len(sys.argv) == 3 and sys.argv[1] == "--drive" and sys.argv[2].isdigit()
     handing_off = len(sys.argv) == 3 and sys.argv[1] == "--handoff" and sys.argv[2].isdigit()
-    if not (delegated or handing_off) and (
+    fast = len(sys.argv) == 3 and sys.argv[1] == "--fast-lane" and sys.argv[2].isdigit()
+    if not (delegated or handing_off or fast) and (
         len(sys.argv) != 2
         or (
             sys.argv[1] not in ("--main-status", "--tick-main-status", "--train-status")
@@ -1310,7 +1562,8 @@ def main() -> int:
         )
     ):
         print(
-            "usage: merge-when-current N | --handoff N | --drive N | --main-status | --train-status",
+            "usage: merge-when-current N | --handoff N | --drive N | --fast-lane N | --main-status"
+            " | --train-status",
             file=sys.stderr,
         )
         return 1
@@ -1326,6 +1579,8 @@ def main() -> int:
             return handoff(sys.argv[2], folder)
         if delegated:
             return merge(sys.argv[2], folder, delegated=True)
+        if fast:
+            return fast_lane_turn(sys.argv[2], folder)
         if sys.argv[1] in ("--main-status", "--tick-main-status"):
             _, health = refresh_health(folder, retry=sys.argv[1] == "--tick-main-status")
             print(health.line)
@@ -1343,10 +1598,10 @@ def main() -> int:
             f"round, run merge-when-current --handoff {sys.argv[1]} and end with review finished"
         )
         print(f"merge waiting: {error}; {later}", file=sys.stderr)
-        return 3 if delegated else 1
+        return 3 if delegated or fast else 1
     except Waiting as error:
         print(f"merge waiting: {error}", file=sys.stderr)
-        return 3 if delegated else 1
+        return 3 if delegated or fast else 1
     except (Refused, KeyError, TypeError, ValueError, StopIteration, OSError) as error:
         print(f"merge refused: {error}", file=sys.stderr)
         return 1

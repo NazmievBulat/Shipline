@@ -418,7 +418,7 @@ def _restack_child(folder: Path, number: str, parent_branch: str) -> None:
         _hand_back(folder, number, "stacked base merged; review the branch against main")
 
 
-def _drive_gate(folder: Path, number: str) -> bool:
+def _drive_gate(folder: Path, number: str, call: str = "--drive") -> bool:
     worktree = _worktree(folder, number)
     if not worktree.is_dir():
         _hand_back(folder, number, "the pull request worktree is missing")
@@ -429,7 +429,7 @@ def _drive_gate(folder: Path, number: str) -> bool:
         done = gate.command(
             "bash",
             str(gate.HERE / "merge-when-current"),
-            "--drive",
+            call,
             number,
             check=False,
         )
@@ -583,6 +583,21 @@ def _drive(folder: Path) -> None:
         and _drive_gate(folder, number)
     ):
         driven.add(number)
+    if gate.CONFIG.merge_fast_lane:
+        # Behind the first, each handed-off member whose CI passed with an older main that has
+        # since changed none of its files merges in the fast lane, in the order of the line; the
+        # others keep their places untouched.
+        running = _sessions()
+        for member in gate.Train(folder).line():
+            if (
+                member == number
+                or member in driven | refreshed | restack_waits
+                or member in running
+                or not Handoff.path(folder, member).exists()
+            ):
+                continue
+            if _drive_gate(folder, member, "--fast-lane"):
+                driven.add(member)
     # Finish merges in this same tick, including every member of a batch.
     for path in sorted(folder.glob("merge-wanted-*")):
         number = path.name.removeprefix("merge-wanted-")

@@ -148,9 +148,9 @@ metrics count these cases with lost checks. A shadow tick changes none of this s
 The gate keeps the passed review while a matching, recent recovery cancellation or its
 published empty commit waits for GitHub's metadata; an unrelated or failed later attempt
 still reaches the ordinary failure handling.
-How many it tests, the window, starts at 4, grows by one after each
-merge and halves after a failed prefix, never below 1 and never above 4 (`WINDOW_CEILING` in
-`scripts/workflow/merge_gate.py`). A member merges as soon as its own prefix passed and every
+How many it tests, the window, starts at `merge_window` in `shipline.json` (4 by default), grows
+by one after each merge and halves after a failed prefix, never below 1 and never above
+`merge_window`. A member merges as soon as its own prefix passed and every
 member ahead of it merged; its squash must match its prefix's tree, and main inherits that
 prefix's green result. A first member whose own CI tested its merge with the current main
 merges by its own checks; any listed `checks.prefix_only` groups must first pass on its
@@ -219,6 +219,21 @@ on the pushed head, or lost on a run that did not pass, is refused and reported.
 wakes the first member's reviewer or audit for a lost check, once for each turn of the line,
 state of main and head, or drives its handoff, and the wake tells the orchestrator
 `lost check: <check> of run <id> on pull request N` at any hour, once per head.
+
+The fast lane: a pull request with a passed review on its head, every check green on that head
+and GitHub reporting it mergeable, whose CI tested its merge with an older main, merges as it
+is, without a refresh or a prefix and wherever it waits in the line, when none of main's
+commits since that main changed one of its files, no hot path is among its files or theirs,
+its merge needs nothing beyond its own CI (no whole suite of a `checks.prefix_only` group, no
+image checks), and main's latest CI is green. Main pending only on the gate's own fast-lane
+squashes since its last green commit, none of them red, counts as green. The squash carries no
+`Workflow-Proof` line, so main's CI runs whole on it, as for any push the gate did not prove,
+and a red main stops every merge as before. The tick drives each handed-off member behind the
+first the same way, in the order of the line, so independent pull requests merge in one tick;
+the others keep their places untouched. The gate's message names the fast lane, and the wake's
+check-in counts these merges. `"merge_fast_lane": false` in `shipline.json` turns it off. Any
+other pull request, one sharing a file with main's newer commits or touching a hot path
+included, takes the usual path.
 
 A stale run is refreshed by merging current main into the clean pull request worktree,
 clearing the ignored, untracked generated output listed in `refresh.clear_generated` in that

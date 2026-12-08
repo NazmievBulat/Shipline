@@ -1,0 +1,283 @@
+"""The merge fast lane: a pull request whose CI passed with a main that has since changed none
+of its files merges as it is, and main's own CI checks the result right after."""
+
+import json
+import subprocess
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from workflow_harness import Workflow
+
+from workflow.merge_gate_fixtures import GitHub, _REPO, github
+
+__all__ = ["github"]
+
+_PASSED = "<!-- workflow-review round=1 result=passed -->\nReviewed."
+
+
+def _passed(github: GitHub, number: str, head: str) -> None:
+    github.api[f"{_REPO}/pulls/{number}/reviews"] = [{"body": _PASSED, "commit_id": head}]
+
+
+def _change(workflow: Workflow, checkout: Path, path: str, text: str, message: str) -> str:
+    (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / path).write_text(text)
+    workflow.git("add", path, cwd=checkout)
+    workflow.git("commit", "--quiet", "-m", message, cwd=checkout)
+    return workflow.git("rev-parse", "HEAD", cwd=checkout)
+
+
+def _seven_changes(github: GitHub, path: str) -> None:
+    """Pull request 7 changes `path`, and a reviewer passed it on its head."""
+    workflow = github.workflow
+    github.head = _change(workflow, workflow.repo, path, "changed by seven\n", "feat: seven")
+    workflow.git("push", "--quiet", "origin", "HEAD:ticket/seven")
+    github.pulls["7"]["headRefOid"] = github.head
+    github.ci(github.base, github.head)
+    _passed(github, "7", github.head)
+    github.save()
+
+
+def _main_moves(github: GitHub, path: str, text: str = "changed on main\n") -> str:
+    """Another pull request's squash lands on main and changes `path`; the pull request's CI
+    tested the main before it. Returns that older main."""
+    workflow = github.workflow
+    old = github.base
+    workflow.git("checkout", "--quiet", "main")
+    github.base = _change(workflow, workflow.repo, path, text, "feat: another")
+    workflow.git("push", "--quiet", "origin", "main")
+    workflow.git("checkout", "--quiet", "ticket/seven")
+    github.main()
+    github.ci(github.base, github.head, tested_base=old)
+    github.save()
+    return old
+
+
+def _config(github: GitHub, **values: object) -> None:
+    """Main's `shipline.json` holds `values`, and the pull request has merged that main."""
+    workflow = github.workflow
+    workflow.git("checkout", "--quiet", "main")
+    path = workflow.repo / "shipline.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **values}))
+    workflow.git("add", "shipline.json")
+    workflow.git("commit", "--quiet", "-m", "chore: configure")
+    workflow.git("push", "--quiet", "origin", "main")
+    github.base = workflow.git("rev-parse", "main")
+    workflow.git("checkout", "--quiet", "ticket/seven")
+    workflow.git("merge", "--quiet", "--no-edit", "main")
+    github.head = workflow.git("rev-parse", "HEAD")
+    workflow.git("push", "--quiet", "origin", "HEAD:ticket/seven")
+    github.pulls["7"]["headRefOid"] = github.head
+    github.main()
+    github.ci(github.base, github.head)
+    github.save()
+
+
+def _squash_messages(workflow: Workflow, since: str) -> list[str]:
+    origin = workflow.root / "origin.git"
+    listed = subprocess.run(
+        ["git", "--git-dir", str(origin), "log", "--format=%B%x00", f"{since}..main"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return [message.strip() for message in listed.split("\0") if message.strip()]
+
+
+def test_a_disjoint_pull_request_on_a_moved_main_merges_without_a_refresh(github: GitHub) -> None:
+    workflow = github.workflow
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "other.txt")
+    github.batch_mode = True
+    base = github.base
+
+    done = github.run()
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "fast lane" in done.stdout
+    assert any(
+        f"--squash --match-head-commit {github.head}" in call
+        for call in workflow.calls("gh pr merge")
+    )
+    # No refresh: the branch is as it was reviewed, and nothing was pushed to it.
+    assert workflow.git("ls-remote", "origin", "refs/heads/ticket/seven").split()[0] == github.head
+    [squash] = _squash_messages(workflow, base)
+    # The gate proved nothing of the merged tree: main's CI runs whole.
+    assert "Workflow-Proof" not in squash
+    record = json.loads((workflow.repo / ".local/workflow/fast-lane-merges.json").read_text())
+    assert [entry["number"] for entry in record["merges"]] == ["7"]
+
+
+def test_a_pull_request_sharing_a_file_with_main_is_refreshed(github: GitHub) -> None:
+    workflow = github.workflow
+    _seven_changes(github, "shared.txt")
+    # Main changed the same file, to the same text: the merge is clean, the file still shared.
+    _main_moves(github, "shared.txt", "changed by seven\n")
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "fast lane" not in done.stdout
+    assert not (workflow.state / "merged").exists()
+    assert workflow.git("rev-parse", "HEAD^2") == github.base
+
+
+def test_a_pull_request_touching_a_hot_path_is_refreshed(github: GitHub) -> None:
+    workflow = github.workflow
+    _config(github, hot_paths=["web/src/pages/**"])
+    _seven_changes(github, "web/src/pages/seven.tsx")
+    _main_moves(github, "other.txt")
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not (workflow.state / "merged").exists()
+    assert workflow.git("rev-parse", "HEAD^2") == github.base
+
+
+def test_a_main_whose_newer_commit_touched_a_hot_path_refreshes_the_pull_request(
+    github: GitHub,
+) -> None:
+    workflow = github.workflow
+    _config(github, hot_paths=["web/src/pages/**"])
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "web/src/pages/other.tsx")
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not (workflow.state / "merged").exists()
+
+
+def test_a_red_main_stops_the_fast_lane(github: GitHub) -> None:
+    workflow = github.workflow
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "other.txt")
+    github.main("failure")
+    github.save()
+
+    done = github.run()
+
+    assert not (workflow.state / "merged").exists(), done.stdout + done.stderr
+    assert "fast lane" not in done.stdout
+
+
+def test_a_pull_request_without_a_passed_review_on_its_head_takes_the_usual_path(
+    github: GitHub,
+) -> None:
+    workflow = github.workflow
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "other.txt")
+    _passed(github, "7", github.base)
+    github.save()
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not (workflow.state / "merged").exists()
+
+
+def test_the_fast_lane_turned_off_refreshes_the_pull_request(github: GitHub) -> None:
+    workflow = github.workflow
+    _config(github, merge_fast_lane=False)
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "other.txt")
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not (workflow.state / "merged").exists()
+    assert workflow.git("rev-parse", "HEAD^2") == github.base
+
+
+# The tick: three handed-off members, each changing its own file, all tested on an older main.
+
+
+def _hand_off(github: GitHub, number: str, branch: str, path: str) -> None:
+    workflow = github.workflow
+    worktree = workflow.worktree(int(number))
+    if number == "7":
+        workflow.git("checkout", "--quiet", "main")
+        workflow.git("worktree", "add", "--quiet", str(worktree), branch)
+    else:
+        workflow.git("worktree", "add", "--quiet", "-b", branch, str(worktree), github.base)
+    head = _change(workflow, worktree, path, f"changed by {number}\n", f"feat: {number}")
+    workflow.git("push", "--quiet", "origin", f"HEAD:{branch}", cwd=worktree)
+    github.pulls[number] = {
+        **deepcopy(github.pulls["7"]),
+        "headRefOid": head,
+        "headRefName": branch,
+        "labels": [{"name": "workflow"}],
+    }
+    if number == "7":
+        github.head = head
+    github.ci(github.base, head, run_id=20 + 10 * int(number))
+    _passed(github, number, head)
+    workflow.list_pull_request(int(number), draft=False)
+    (workflow.state / "pr" / number).write_text(f"OPEN {branch} {head}\n")
+    github.save()
+    done = workflow.run_script("merge-when-current", "--handoff", number, cwd=worktree)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_three_disjoint_members_merge_in_one_tick(github: GitHub) -> None:
+    workflow = github.workflow
+    members = {"7": ("ticket/seven", "seven.txt"), "8": ("ticket/eight", "eight.txt"),
+               "9": ("ticket/nine", "nine.txt")}
+    for number in ("8", "9"):
+        workflow.running(f"review-{number}")
+    for number, (branch, path) in members.items():
+        _hand_off(github, number, branch, path)
+    for number in members:
+        workflow.run("stop", f"review-{number}")
+    old = github.base
+    github.base = _change(workflow, workflow.repo, "other.txt", "main\n", "feat: another")
+    workflow.git("push", "--quiet", "origin", "main")
+    github.main()
+    for number in members:
+        head = github.pulls[number]["headRefOid"]
+        github.ci(github.base, head, tested_base=old, run_id=20 + 10 * int(number))
+    github.batch_mode = True
+    github.driver_mode = True
+    github.save()
+    base = github.base
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    data = json.loads((workflow.state / "github.json").read_text())
+    assert {number: data["pulls"][number]["state"] for number in members} == {
+        "7": "MERGED", "8": "MERGED", "9": "MERGED",
+    }, done.stdout + done.stderr
+    squashes = _squash_messages(workflow, base)
+    assert len(squashes) == 3
+    assert not any("Workflow-Proof" in squash for squash in squashes)
+    # No member's branch was refreshed.
+    for number, (branch, _) in members.items():
+        listed = workflow.git("ls-remote", "origin", f"refs/heads/{branch}").split()[0]
+        assert listed == data["pulls"][number]["headRefOid"]
+    # The wake's check-in counts them.
+    pending = workflow.repo / ".local/workflow/fast-lane.pending"
+    assert sorted(json.loads(path.read_text())["number"] for path in pending.iterdir()) == [
+        "7", "8", "9",
+    ]
+
+
+# The wake.
+
+
+def test_the_wake_check_in_counts_fast_lane_merges_once(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    pending = workflow.repo / ".local/workflow/fast-lane.pending"
+    pending.mkdir(parents=True)
+    for event, number in (("a" * 32, "7"), ("b" * 32, "9")):
+        (pending / f"{event}.json").write_text(json.dumps({"number": number}))
+    night = {"WORKFLOW_NOW": "1791932400", "TZ": "UTC"}
+
+    done = workflow.run_script("wake", env=night)
+    again = workflow.run_script("wake", env={"WORKFLOW_NOW": "1791934200", "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stderr
+    assert again.returncode == 0, again.stderr
+    [prompt] = workflow.sent()
+    assert "Fast-lane merges since the last check-in: 2 (7, 9)." in prompt
+    assert not list(pending.iterdir())
