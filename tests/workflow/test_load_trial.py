@@ -10,9 +10,11 @@ off. The stand-in model itself is the trial's own.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -695,6 +697,30 @@ def test_a_trial_stopped_while_its_tickets_opened_reports_them_and_passes_nothin
     text = (folder / "report.md").read_text()
     assert "ended: stopped by hand while its tickets opened" in text
     assert "only a run that kept to its time or merged every ticket can pass" in text
+
+
+def test_a_run_whose_tickets_were_closed_unmerged_passes_nothing() -> None:
+    """Closed by hand, or by a second run on the repository: no ticket left open is not a whole
+    run, however fast the few merges came."""
+    rows = events(*[(-60, "ticket-opened", {"number": n, "shared": False}) for n in range(1, 11)])
+    pulls = [{"number": n, "merged_at": START + 60 * n} for n in range(1, 6)]
+    numbers = measured(rows, end=START + 600, pulls=pulls + [
+        {"number": n, "merged_at": None} for n in range(6, 11)])
+
+    passed, line = load_trial.verdict(numbers, 20, "no ticket left open")
+
+    assert numbers["merges_per_hour"] == 30
+    assert not passed and line.startswith("fail: 30.0 merges an hour"), line
+    assert load_trial.verdict(numbers, 20, "every ticket merged")[0]
+
+
+def test_a_second_ctrl_c_waits_for_what_a_stop_finishes() -> None:
+    with load_trial._unstoppable():
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.1)
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(1)
 
 
 def test_the_written_report_has_every_part(tmp_path: Path) -> None:

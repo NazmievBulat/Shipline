@@ -43,7 +43,8 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,7 +84,8 @@ STAGE_GRACE = 1800.0
 SHORT_TAIL = 300.0
 FINISHED = {"ticket": "worker finished", "review": "review finished"}
 # How a run ends when it kept to its time or merged its tickets; any other end is cut short.
-WHOLE = frozenset({"time is up", "every ticket merged", "no ticket left open"})
+# Tickets closed unmerged (by hand, or by a second run) leave "no ticket left open": cut short.
+WHOLE = frozenset({"time is up", "every ticket merged"})
 # How long a tick that ran out of time has to end before it is killed.
 KILL_SECONDS = 30.0
 # What the caller's environment may name that would point the trial's tick at another
@@ -96,6 +98,22 @@ FOREIGN = frozenset({
 
 class Refused(Exception):
     """The trial cannot go on; the message says why."""
+
+
+@contextmanager
+def _unstoppable() -> Iterator[None]:
+    """What a stop does to finish cleanly, as noting a ticket or ending a tick, done whole: a
+    further Ctrl-C meanwhile is let pass."""
+    try:
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:
+        # Not the main thread, which alone gets signals.
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
 
 
 # What the trial opens.
@@ -875,14 +893,16 @@ def open_tickets(
             return ""
 
     def note(number: str, ticket: Ticket) -> None:
-        opened[number] = {
-            "index": ticket.index,
-            "path": ticket.path,
-            "slot": ticket.slot,
-            "branch": branches[ticket.index],
-        }
-        noted(number, opened[number])
-        events.add("ticket-opened", number=int(number), shared=ticket.slot is not None)
+        # trial.json and events.jsonl both name it, or neither.
+        with _unstoppable():
+            opened[number] = {
+                "index": ticket.index,
+                "path": ticket.path,
+                "slot": ticket.slot,
+                "branch": branches[ticket.index],
+            }
+            noted(number, opened[number])
+            events.add("ticket-opened", number=int(number), shared=ticket.slot is not None)
 
     for ticket in tickets:
         if opened:
@@ -909,9 +929,10 @@ def open_tickets(
                         raise
                 time.sleep(RETRY_SECONDS)
         except KeyboardInterrupt:
-            number = found(ticket)
-            if number:
-                note(number, ticket)
+            with _unstoppable():
+                number = found(ticket)
+                if number:
+                    note(number, ticket)
             raise
         note(number, ticket)
     return opened
@@ -1032,7 +1053,8 @@ def tick(
             reason = f"timed out after {TICK_TIMEOUT_SECONDS:g} s"
         except KeyboardInterrupt:
             # A tick in a session of its own gets no Ctrl-C: it would go on after the run.
-            _end(process)
+            with _unstoppable():
+                _end(process)
             raise
     seconds = time.time() - began
     said = out_path.read_text(errors="replace").splitlines()

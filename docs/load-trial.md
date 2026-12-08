@@ -157,10 +157,12 @@ to 2,000. A private repository spends the account's Actions minutes; a public on
   that still held tickets at the end for longer than their part takes (the stand-ins' minutes
   and two ticks, and for a reviewer or the merge line half an hour more for CI); failed ticks;
   and GitHub's throttling. A run cut short (stopped by hand, killed, or stopped while its
-  tickets opened) never passes: only one that kept to its time or merged every ticket can.
+  tickets opened) never passes: only one that kept to its time or merged every ticket can. Nor
+  does one whose tickets were closed unmerged (`ended: no ticket left open`), as by hand or by a
+  second run on the repository.
   Starts count only this run's tickets.
 
 `run` and `report` exit 0 on a pass or without a target, 1 on a fail, and 2 when the trial was
 refused (a repository that is not a trial's, a checkout with changes of its own, options it
-cannot run with), GitHub refused its tickets while they opened, or GitHub could not be read at
-its end.
+cannot run with) or GitHub could not be read at its end. `run` also exits 2 when GitHub refused
+its tickets while they opened; `report` on that folder then reports those opened.
