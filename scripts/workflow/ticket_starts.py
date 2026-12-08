@@ -538,18 +538,45 @@ def machine_wait(notes: Path, usage: bool = True) -> str | None:
 BOTH_TIGHT = "Claude and Codex are both tight"
 
 
+SCREEN_WAITS = "its screen work waits for Claude, whose usage is tight"
+
+
+def claude_alone_tight(notes: Path, moment: int) -> bool:
+    """Whether the usage switch has Claude tight and Codex with room."""
+    import usage_switch
+
+    claude, codex = usage_switch.current(notes, moment)
+    return claude.tight and not codex.tight
+
+
+def codex_eligible(number: str) -> bool:
+    """Whether the ticket has no screen work, by Codex's screen check, as the tick routes it."""
+    try:
+        done = subprocess.run(
+            ["node", str(here / "codex-eligible.mjs"), number],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_SECONDS,
+        )
+    except subprocess.SubprocessError, OSError:
+        return False
+    return done.returncode == 0
+
+
 def auto_wait(notes: Path, pulls: dict[str, dict[str, Any]], moment: int) -> str | None:
     """Why the worker program `auto` holds a start now, or None. Under the usage switch
-    (`usage_switch.py`) only both programs tight hold it. While Claude has room and the cloud a
-    free place, the cloud starts it and the machine holds it no longer; otherwise it may start
-    on the machine, which holds it by memory, load and the last start."""
+    (`usage_switch.py`) only both programs tight hold it; an unread Claude among them holds it
+    as unread usage does. While Claude has room and the cloud a free place, the cloud starts it
+    and the machine holds it no longer; otherwise it may start on the machine, which holds it by
+    memory, load and the last start."""
     import usage_switch
 
     # Measured first, so the minutes of room are counted whatever holds the start.
     machine = machine_wait(notes, usage=False)
     claude, codex = usage_switch.current(notes, moment)
     if claude.tight and codex.tight:
-        return BOTH_TIGHT
+        return USAGE_UNREAD if claude.windows is None else BOTH_TIGHT
     if not claude.tight and cloud_has_room(notes, pulls):
         return None
     return machine
@@ -899,6 +926,11 @@ def pick(main: Path, snapshot: Path, program: str = "") -> int:
             reason = f"a decision on {number} is not finished"
         else:
             reason = queue.reason(pull, found)
+        # While Claude alone is tight only Codex can start a ticket: one with screen work would
+        # hold its label until Claude has room, and the next pick would label another.
+        if reason is None and program == "auto" and claude_alone_tight(notes, now()):
+            if not codex_eligible(number):
+                reason = SCREEN_WAITS
         if reason is None:
             chosen = pull
             break

@@ -167,14 +167,19 @@ def line(claude: Allowance, codex: Allowance, before: str) -> str | None:
     if now_mode == "codex":
         return f"usage: {_until(codex)}, starts go to Claude"
     if now_mode == "both":
+        both = "usage: Claude and Codex both tight, nothing new starts; "
         known = [a for a in (claude, codex) if a.until is not None]
         if not known:
-            return "usage: Claude and Codex both tight, nothing new starts; neither can be read"
+            return both + "neither usage can be read"
         first = min(known, key=lambda allowance: allowance.until or 0)
-        return (
-            "usage: Claude and Codex both tight, nothing new starts; "
-            f"{first.program} resets first, at {_minute(first.until or 0)}"
-        )
+        if len(known) == 1:
+            # The other may reset sooner: it cannot be told.
+            unread = codex if first is claude else claude
+            return (
+                f"{both}{first.program} resets at {_minute(first.until or 0)}, "
+                f"{unread.program}'s usage cannot be read"
+            )
+        return f"{both}{first.program} resets first, at {_minute(first.until or 0)}"
     ended = {"claude": "Claude has", "codex": "Codex has", "both": "Claude and Codex have"}
     return f"usage: {ended.get(before, 'Claude and Codex have')} room again, starts go by kind as before"
 

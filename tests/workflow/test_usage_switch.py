@@ -255,10 +255,10 @@ def test_session_list_keeps_a_codex_workers_dated_quota_message(workflow: Workfl
         "■ You've hit your usage limit. Try again at 2026-10-15 16:00 UTC.\n› \n", "codex-7"
     )
 
-    done = workflow.run("list", env={"TZ": "UTC"})
+    resets = int(datetime(2026, 10, 15, 16, tzinfo=UTC).timestamp())
+    done = workflow.run("list", env={"TZ": "UTC", "WORKFLOW_NOW": str(resets - _HOUR)})
 
     assert done.returncode == 0, done.stderr
-    resets = int(datetime(2026, 10, 15, 16, tzinfo=UTC).timestamp())
     assert (_notes(workflow) / "codex-quota").read_text() == f"{resets}\n"
 
 
@@ -462,11 +462,19 @@ def test_other_programs_show_no_allowance(workflow: Workflow) -> None:
 # The pick under `auto`: only both programs tight hold the next ticket.
 
 
+_BACKEND_DIFF = (
+    "diff --git a/scripts/example.py b/scripts/example.py\n"
+    "--- a/scripts/example.py\n+++ b/scripts/example.py\n@@ -1 +1 @@\n-old = 1\n+new = 1\n"
+)
+
+
 def _pick_ready(workflow: Workflow, moment: int) -> None:
+    """Ticket 7 waits for the pick with no screen work, and the machine has had room."""
     from workflow.test_ticket_starts import _draft, _model, _room_since
 
     _model(workflow)
-    _draft(workflow, 7, "web")
+    _draft(workflow, 7, "scripts")
+    (workflow.state / "diff-7").write_text(_BACKEND_DIFF)
     _room_since(workflow, moment)
 
 
@@ -485,7 +493,7 @@ def test_a_tight_claude_alone_does_not_hold_the_next_ticket(workflow: Workflow) 
     )
 
     assert done.returncode == 0, done.stdout + done.stderr
-    assert _labelled(workflow) == ["7"]
+    assert _labelled(workflow) == ["7"], done.stderr
 
 
 def test_both_tight_hold_the_next_ticket(workflow: Workflow) -> None:
@@ -501,3 +509,111 @@ def test_both_tight_hold_the_next_ticket(workflow: Workflow) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert _labelled(workflow) == []
     assert "7 waits: Claude and Codex are both tight" in done.stdout
+
+
+# What the first review of the change found.
+
+
+def test_a_ticket_recorded_auto_under_another_program_follows_the_switch(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    _claude(workflow, 95)
+    (_notes(workflow) / "worker-program-7").write_text("auto\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stderr
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    assert not (_notes(workflow) / "cloud-7").exists()
+    assert not workflow.is_running("ticket-7")
+
+
+def test_a_hand_back_reviewer_waits_while_claude_is_tight(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    (_notes(workflow) / "merge-review-7").write_text('{"reason": "a conflict"}\n')
+
+    done = workflow.run_script("tick", env=_auto(workflow, 95))
+
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    assert not workflow.is_running("review-7")
+
+
+def test_a_later_quota_message_is_kept_over_an_earlier_one(workflow: Workflow) -> None:
+    later = int(datetime(2026, 10, 15, 16, tzinfo=UTC).timestamp())
+    _quota(workflow, later)
+    workflow.add_worktree(7)
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    workflow.running("ticket-7")
+    workflow.running("codex-7")
+    workflow.screen(
+        "■ You've hit your usage limit. Try again at 2026-10-15 14:00 UTC.\n› \n", "codex-7"
+    )
+
+    done = workflow.run("list", env={"TZ": "UTC", "WORKFLOW_NOW": str(later - 4 * _HOUR)})
+
+    assert done.returncode == 0, done.stderr
+    assert (_notes(workflow) / "codex-quota").read_text() == f"{later}\n"
+
+
+def test_a_quota_message_whose_time_has_passed_is_not_kept(workflow: Workflow) -> None:
+    workflow.add_worktree(7)
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    workflow.running("ticket-7")
+    workflow.running("codex-7")
+    workflow.screen(
+        "■ You've hit your usage limit. Try again at 2026-10-15 14:00 UTC.\n› \n", "codex-7"
+    )
+    passed = int(datetime(2026, 10, 15, 15, tzinfo=UTC).timestamp())
+
+    done = workflow.run("list", env={"TZ": "UTC", "WORKFLOW_NOW": str(passed)})
+
+    assert done.returncode == 0, done.stderr
+    assert not (_notes(workflow) / "codex-quota").exists()
+
+
+def test_both_tight_with_one_unread_names_the_other_reset(workflow: Workflow) -> None:
+    _quota(workflow, _NOW + 2 * _HOUR)
+
+    assert _state(workflow) == "claude=tight codex=tight"
+    assert _stuck(workflow) == [
+        "usage: Claude and Codex both tight, nothing new starts; Codex resets at "
+        f"{_minute(_NOW + 2 * _HOUR)}, Claude's usage cannot be read"
+    ]
+
+
+def test_a_tight_claude_labels_no_ticket_with_screen_work(workflow: Workflow) -> None:
+    moment = int(time.time())
+    _pick_ready(workflow, moment)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    _claude(workflow, 95, now=moment)
+
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_NOW": str(moment), "WORKFLOW_WORKER_PROGRAM": "auto"}
+    )
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _labelled(workflow) == []
+    from workflow.test_ticket_starts import _told
+
+    assert "7 waits: its screen work waits for Claude, whose usage is tight" in _told(workflow)
+
+
+def test_an_unread_claude_with_codex_tight_holds_starts_as_unread_usage(
+    workflow: Workflow,
+) -> None:
+    moment = int(time.time())
+    _pick_ready(workflow, moment)
+    # No figures kept and no sign-in to ask with: Claude's usage cannot be read.
+    _quota(workflow, moment + 2 * _HOUR)
+
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_NOW": str(moment), "WORKFLOW_WORKER_PROGRAM": "auto"}
+    )
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _labelled(workflow) == []
+    assert "7 waits: the 5-hour usage window could not be read" in done.stdout

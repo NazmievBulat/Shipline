@@ -193,7 +193,8 @@ when it begins and once when it ends, and `session list` shows both allowances. 
 "The usage switch", has the details.
 
 Cloud starts bypass the local memory and load checks. The tick waits when the
-5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable.
+5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable;
+under `auto` the usage switch above decides instead.
 An existing cloud reservation prevents a local worker or reviewer from starting.
 A launch refused before Claude was invoked is retried on a later tick, keeping
 its reservation. A missing View address after invocation is ambiguous: the tick

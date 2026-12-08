@@ -2136,6 +2136,7 @@ builder_of() {
 # worker or review; `eligible` is 1 for a worker with no screen work.
 auto_route() {
   local number=$1 kind=$2
+  read_switch
   eligible=0
   if [[ $kind == worker ]] && node "$here/codex-eligible.mjs" "$number" 9>&-; then
     eligible=1
@@ -2191,23 +2192,26 @@ else
   unfinished=""
 fi
 
-# Under `auto` both allowances are read once a tick (`usage_switch.py`): a program that is tight
-# gets no new work while the other has room, and with both tight nothing new starts. A switch is
-# named in the wake once, when it begins and when it ends. Unread, both count as tight; any other
-# program keeps no allowance.
+# Under `auto`, the default or a ticket's recorded program, both allowances are read once a tick
+# (`usage_switch.py`), before the first start `auto` routes: a program that is tight gets no new
+# work while the other has room, and with both tight nothing new starts. A switch is named in the
+# wake once, when it begins and when it ends. If the switch cannot be read, both count as tight.
+# A tick that routes nothing under `auto` keeps no allowance.
 claude_tight=0
 codex_tight=0
-if [[ $program == auto ]]; then
-  if ((starts_go)) && ! switch=$(python3 -B "$here/usage_switch.py" state "$main" 9>&- 8>&-); then
+switch_read=0
+read_switch() {
+  ((switch_read == 0)) || return 0
+  switch_read=1
+  if ! switch=$(python3 -B "$here/usage_switch.py" state "$main" </dev/null 9>&- 8>&-); then
     echo "cannot read the usage switch; starts under auto wait for the next tick" >&2
     switch="claude=tight codex=tight"
     tick_failed
   fi
-  [[ ${switch:-} != *claude=tight* ]] || claude_tight=1
-  [[ ${switch:-} != *codex=tight* ]] || codex_tight=1
-elif ((shadow == 0)); then
-  rm -f "$main/$SHIPLINE_STATE_FOLDER/usage-switch.json"
-fi
+  [[ $switch != *claude=tight* ]] || claude_tight=1
+  [[ $switch != *codex=tight* ]] || codex_tight=1
+}
+((starts_go == 0)) || [[ $program != auto ]] || read_switch
 
 # A start that waits for memory (75) holds later local starts. Cloud starts use no
 # local worker memory, so they can still go ahead; nothing else is asked about.
@@ -2243,6 +2247,15 @@ while read -r number draft base; do
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
     ((local_starts_held == 0)) || continue
+    # A hand-back's reviewer is local Claude: under `auto` it waits while Claude is tight.
+    if auto_candidate "$number"; then
+      read_switch
+      eligible=0
+      if ((claude_tight)); then
+        auto_wait "$number"
+        continue
+      fi
+    fi
     # A hand-back's fresh reviewer, at its pull request's place in the order.
     if ((shadow)); then
       shadow_hand_back "$number"
@@ -2363,6 +2376,11 @@ while read -r number draft base; do
     ((started == 0 || started == 2)) || tick_failed
   fi
 done <<<"$start_order"
+
+# Only `auto` keeps the allowances `session list` shows: the default, or a ticket's record this
+# tick routed.
+((shadow || switch_read)) || [[ $program == auto ]] ||
+  rm -f "$main/$SHIPLINE_STATE_FOLDER/usage-switch.json"
 
 if ((shadow == 0)); then
   python3 -B "$here/reviewer_start.py" --reconcile "$main/$SHIPLINE_STATE_FOLDER" 9>&- || tick_failed

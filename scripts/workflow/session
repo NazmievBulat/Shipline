@@ -49,7 +49,7 @@
 #                               Under the worker program `auto` the list ends with
 #                               `allowance-claude` and `allowance-codex`: each program's
 #                               usage as the tick last read it, and whether it is tight
-#   session load               the 5-minute load average and the ceiling above which a start
+#   session load                the 5-minute load average and the ceiling above which a start
 #                               waits, as it waits while memory is short
 #   session room                succeeds when a start would not wait for memory or the
 #                               processors now; otherwise says why and fails (the tick's
@@ -2362,13 +2362,15 @@ codex_limit() {
 
 # The last dated quota message of a Codex worker, which `usage codex` reads for the usage switch
 # of the worker program `auto`: its reset, in seconds since 1970, replaced whole and private. A
-# shadow run keeps nothing.
+# time that has passed is not kept, and an earlier one does not replace a later one still ahead:
+# two workers stopped at once keep the later reset. A shadow run keeps nothing.
 keep_codex_quota() {
-  local file=$main/$SHIPLINE_STATE_FOLDER/codex-quota kept="" temporary
+  local file=$main/$SHIPLINE_STATE_FOLDER/codex-quota kept="" temporary now=${WORKFLOW_NOW:-$(date +%s)}
   [[ -z ${SHIPLINE_SHADOW:-} ]] || return 0
+  (($1 > now)) || return 0
   mkdir -p "$main/$SHIPLINE_STATE_FOLDER" || return 0
   [[ ! -r $file ]] || read -r kept <"$file" || kept=""
-  [[ $kept != "$1" ]] || return 0
+  [[ ! $kept =~ ^[0-9]{1,18}$ ]] || ((kept <= now || kept < $1)) || return 0
   temporary=$(umask 077 && mktemp "$file.XXXXXX") || return 0
   printf '%s\n' "$1" >"$temporary" && mv -f "$temporary" "$file" || rm -f "$temporary"
 }
