@@ -39,7 +39,8 @@ _ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class Limited(Exception):
-    """A background client must leave the remaining budget for interactive work."""
+    """A background client must leave the remaining budget for interactive work. Its text is
+    the limit the call waits for."""
 
 
 class Unusable(Exception):
@@ -129,6 +130,13 @@ def _runner_token(program: str) -> str | None:
 def delay(
     program: str, *, background: bool = True, identity: str | None = None
 ) -> float:
+    return pause(program, background=background, identity=identity)[0]
+
+
+def pause(
+    program: str, *, background: bool = True, identity: str | None = None
+) -> tuple[float, str]:
+    """The seconds a call must wait, and the limit it waits for (said once a pause)."""
     now = time.time()
     identity = _effective(identity)
     with locked() as path:
@@ -140,35 +148,32 @@ def delay(
             and row["reset"] >= now
         ]
         if not paused:
-            return 0
+            return 0, ""
         resource, row = max(paused, key=lambda item: float(item[1]["reset"]))
         until = float(row["reset"]) + 1
         marker = path / (
             "logged-"
             + hashlib.sha256((_prefix(identity) + program).encode()).hexdigest()
         )
-        if read(marker).get("until") != until:
-            reset = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(until))
-            quota = row.get("cause") if resource == "secondary" else None
-            if resource == "secondary" and quota is None:
-                cause = "GitHub's secondary limit"
-                if "status" in row and "program" in row:
-                    cause += f" ({row['status']} from {row['program']})"
-            else:
-                source = quota if quota is not None else row
-                source_resource = source.get("resource", resource)
-                name = "hourly" if source_resource in HOURLY else source_resource
-                server_reset = time.strftime(
-                    '%Y-%m-%d %H:%M:%S UTC', time.gmtime(source["reset"])
-                )
-                cause = f"GitHub's {name} limit ({source['remaining']} left, resets {server_reset})"
-            print(
-                f"{program}: {cause}; requests pause until {reset}",
-                file=sys.stderr,
-                flush=True,
+        reset = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(until))
+        quota = row.get("cause") if resource == "secondary" else None
+        if resource == "secondary" and quota is None:
+            cause = "GitHub's secondary limit"
+            if "status" in row and "program" in row:
+                cause += f" ({row['status']} from {row['program']})"
+        else:
+            source = quota if quota is not None else row
+            source_resource = source.get("resource", resource)
+            name = "hourly" if source_resource in HOURLY else source_resource
+            server_reset = time.strftime(
+                '%Y-%m-%d %H:%M:%S UTC', time.gmtime(source["reset"])
             )
+            cause = f"GitHub's {name} limit ({source['remaining']} left, resets {server_reset})"
+        why = f"{cause}; requests pause until {reset}"
+        if read(marker).get("until") != until:
+            print(f"{program}: {why}", file=sys.stderr, flush=True)
             save(marker, {"until": until})
-        return until - now
+        return until - now, why
 
 
 def wait(program: str, *, background: bool = True, identity: str | None = None) -> None:
@@ -592,16 +597,16 @@ def call(
         identity = identity if token else None
     if not background:
         wait(program, background=False, identity=identity)
-    if delay(program, background=background, identity=identity):
-        raise Limited()
+    if (paused := pause(program, background=background, identity=identity))[0]:
+        raise Limited(paused[1])
     key = None if execute is _terminal_execute else _cache_key(arguments, identity)
     cached = read(folder() / key) if key else {}
     command = [raw_gh(), *arguments]
     if cached.get("etag"):
         command.extend(["-H", "If-None-Match: " + cached["etag"]])
     with admitted(arguments, identity) as slot:
-        if delay(program, background=background, identity=identity):
-            raise Limited()
+        if (paused := pause(program, background=background, identity=identity))[0]:
+            raise Limited(paused[1])
         environment = {**os.environ, "GH_DEBUG": "api", SLOT_ENV: str(slot)}
         if token:
             # gh prefers GH_TOKEN to its login; GITHUB_TOKEN must not stand in for it.

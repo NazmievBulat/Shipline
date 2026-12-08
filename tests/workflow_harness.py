@@ -127,8 +127,8 @@ def instruction(sentence: str) -> str:
 _FAKE_GH = """#!/bin/bash
 echo "gh $*" >> "@STATE@/calls.log"
 snapshot_fields=number,isDraft,baseRefName,headRefOid,headRefName,statusCheckRollup,mergeable,mergeStateStatus,state,labels,body
-if [ "$*" = "pr list --state open --limit 1000 --json $snapshot_fields" ]; then
-  [ ! -e "@STATE@/fail-gh-list" ] || exit 1
+# The open pull requests, as `gh pr list --json $snapshot_fields` prints them.
+open_pulls() {
   for listed in "@STATE@"/listing/*; do
     [ -f "$listed" ] || continue
     number=${listed##*/}
@@ -155,6 +155,44 @@ if [ "$*" = "pr list --state open --limit 1000 --json $snapshot_fields" ]; then
         statusCheckRollup: ($checks[0] // []), body: $body,
         labels: ($labels | split(" ") | map(select(. != "")) | map({name: gsub("[+]"; " ")}))}'
   done | jq -s .
+}
+if [ "$*" = "pr list --state open --limit 1000 --json $snapshot_fields" ]; then
+  [ ! -e "@STATE@/fail-gh-list" ] || exit 1
+  open_pulls
+  exit 0
+fi
+# A page of the tick's snapshot (`tick_snapshot.py`): the same pull requests as GitHub's GraphQL
+# gives them, `limit` of them after the cursor, which is how many came before.
+if [[ "$1 $2 $3" == "api graphql -f" && $4 == "query=fragment pr on PullRequest{"* ]]; then
+  [ "$5 $6 $7 $8 $9" = "-F owner={owner} -F repo={repo} -F" ] || exit 1
+  [[ ${10} =~ ^limit=([0-9]+)$ ]] || exit 1
+  limit=${BASH_REMATCH[1]}
+  shift 10
+  after=0
+  if [[ ${1:-} == -f ]]; then
+    [[ $2 =~ ^endCursor=([0-9]+)$ ]] || exit 1
+    after=${BASH_REMATCH[1]}
+    shift 2
+  fi
+  # The headers gh's own GraphQL client sends.
+  [[ $# == 4 && "$1 $3 $4" == "-H -H GraphQL-Features: merge_queue" &&
+    $2 == "Accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview" ]] ||
+    exit 1
+  if [ -e "@STATE@/fail-gh-list" ]; then
+    echo "gh: Something went wrong while executing your query." >&2
+    exit 1
+  fi
+  open_pulls | jq --argjson after "$after" --argjson limit "$limit" '
+    def check: if (.__typename // "CheckRun") == "CheckRun" then
+        {__typename: "CheckRun", name, status, conclusion, startedAt, completedAt, detailsUrl,
+         checkSuite: {workflowRun: {workflow: {name: .workflowName}}}}
+      else {__typename, context, state, targetUrl, createdAt: .startedAt} end;
+    {data: {repository: {pullRequests: {
+      nodes: (.[$after:$after + $limit] | map(.labels = {nodes: .labels} |
+        .statusCheckRollup = {nodes: [{commit: {statusCheckRollup: {contexts: {nodes:
+          (.statusCheckRollup | map(check))}}}}]})),
+      pageInfo: {hasNextPage: (length > $after + $limit),
+        endCursor: ($after + $limit | tostring)}}}}}'
   exit 0
 fi
 if [ "$1 $2 $4 $5" = "pr view --json $snapshot_fields" ]; then

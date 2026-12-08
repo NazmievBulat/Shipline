@@ -1933,7 +1933,9 @@ def test_capacity_local_recovery_survives_github_listing_errors(
     gh.write_text(gh.read_text().replace(
         '#!/bin/bash\n',
         '#!/bin/bash\n'
-        f'if [[ $1 == pr && $2 == list ]]; then exit {listing_status}; fi\n',
+        # The tick's snapshot of the open pull requests (`tick_snapshot.py`) asks in pages.
+        '[[ "$1 $2" == "api graphql" && $4 == "query=fragment pr on PullRequest{"* ]] && '
+        f'exit {listing_status}\n',
         1,
     ))
     for seconds in (0, 299, 300, 3600):

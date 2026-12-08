@@ -795,6 +795,8 @@ def _github_beside_the_tick(workflow: Workflow) -> None:
     workflow.fake(
         "gh",
         '#!/bin/bash\ncase "$*" in\n'
+        # The tick's snapshot of the open pull requests (`tick_snapshot.py`) is the tick's own.
+        '  "api graphql -f query=fragment pr on PullRequest{"*) ;;\n'
         '  "api graphql "* | *actions/runs*) exec "$(dirname "$0")/gh-metrics" "$@" ;;\n'
         'esac\nexec "$(dirname "$0")/gh-tick" "$@"\n',
     )
@@ -870,7 +872,11 @@ def test_the_tick_leaves_the_daily_run_alone_when_it_is_switched_off(workflow: W
 
     assert done.returncode == 0, done.stderr
     assert not (workflow.repo / ".local" / "analyses").exists()
-    assert not [call for call in workflow.calls("gh ") if "graphql" in call]
+    # The metrics' questions; the tick's snapshot asks in GraphQL too.
+    snapshot = "gh api graphql -f query=fragment pr on PullRequest{"
+    assert not [
+        call for call in workflow.calls("gh ") if "graphql" in call and not call.startswith(snapshot)
+    ]
 
 
 def test_the_daily_run_leaves_the_tick_lock_free_while_it_runs(workflow: Workflow) -> None:
