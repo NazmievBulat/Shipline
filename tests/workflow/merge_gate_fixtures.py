@@ -32,6 +32,25 @@ import sys
 from functools import partial
 from pathlib import Path
 state = Path("@STATE@")
+def gh_checks(checks):
+    # Checks as gh prints them: every field of their kind, a null as "" or Go's zero time.
+    def text(value):
+        return "" if value is None else value
+    def moment(value):
+        return "0001-01-01T00:00:00Z" if value is None else value
+    printed = []
+    for check in checks:
+        kind = check.get("__typename") or ("StatusContext" if "state" in check else "CheckRun")
+        if kind == "CheckRun":
+            printed.append({"__typename": kind, **{key: text(check.get(key)) for key in (
+                "name", "workflowName", "status", "conclusion", "detailsUrl")}, **{
+                key: moment(check.get(key)) for key in ("startedAt", "completedAt")}})
+        else:
+            printed.append({"__typename": kind, "startedAt": moment(check.get("startedAt")), **{
+                key: text(check.get(key)) for key in ("context", "state", "targetUrl")}})
+    return printed
+
+
 def answer(args, cwd, env, out, err):
     # A program's answer, run by the test's server (stand_in_server.py).
     print = partial(builtins.print, file=out)
@@ -78,9 +97,8 @@ def answer(args, cwd, env, out, err):
             moved = bare("commit-tree", "main^{tree}", "-p", "main", "-m", "concurrent push")
             bare("update-ref", "refs/heads/main", moved)
             (state / "github.json").write_text(json.dumps(data))
-        for check in data["pulls"][args[2]]["statusCheckRollup"]:
-            check.setdefault("__typename", "StatusContext" if "state" in check else "CheckRun")
-        print(json.dumps(data["pulls"][args[2]]))
+        pull = data["pulls"][args[2]]
+        print(json.dumps({**pull, "statusCheckRollup": gh_checks(pull["statusCheckRollup"])}))
         changed = data.get("after_view", {}).pop(args[2], None)
         if changed:
             # The pull request changes on GitHub right after this read.
@@ -127,10 +145,8 @@ def answer(args, cwd, env, out, err):
                           "labels": [{"name": label.replace("+", " ")} for label in labels]}
         members.update({n: {"number": int(n), "labels": [], "body": "Backend workflow maintenance.",
                             **members.get(n, {}), **p} for n, p in data["pulls"].items()})
-        for member in members.values():
-            for check in member["statusCheckRollup"]:
-                check.setdefault("__typename", "StatusContext" if "state" in check else "CheckRun")
-        listed = [p for p in members.values() if p["state"] == "OPEN"]
+        listed = [{**p, "statusCheckRollup": gh_checks(p["statusCheckRollup"])}
+                  for p in members.values() if p["state"] == "OPEN"]
         if args[0] == "pr":
             print(json.dumps(listed))
         else:
