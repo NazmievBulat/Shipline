@@ -153,6 +153,7 @@ jobs:
             # Projected test time 620.04s; 3720.27 measured worker-s.
             # tests/runner/test_programs.py: 0.13s
             # tests/workflow/test_break_45.py: 332.24s
+            # tests/workflow/test_break_128.py: not yet measured
             # tests/workflow/test_install_hooks.py: 11.67s
             # tests/workflow/test_merge_driver.py: 2937.77s
             # tests/workflow/test_merge_train_metrics.py: 0.74s
@@ -165,6 +166,7 @@ jobs:
               tests/runner/test_programs.py
               tests/workflow/test_break_45.py
               tests/workflow/test_break_105_queue_recovery.py
+              tests/workflow/test_break_128.py
               tests/workflow/test_install_hooks.py
               tests/workflow/test_merge_driver.py
               tests/workflow/test_merge_fast_lane.py
