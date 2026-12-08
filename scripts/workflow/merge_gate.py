@@ -990,6 +990,9 @@ def fast_lane(
     try:
         if conflicting(pull) or pull["mergeable"] != "MERGEABLE":
             return None, "GitHub does not report it mergeable"
+        if pull.get("mergeStateStatus") in ("BEHIND", "BLOCKED"):
+            # The repository wants branches up to date, or more than this gate checks.
+            return None, f"GitHub reports it {pull['mergeStateStatus'].lower()}"
         if failed_checks(pull) or not _passing_rollup(pull):
             return None, "not every check passed on its head"
         if health.state not in (*MERGING, "pending"):
@@ -1041,6 +1044,9 @@ def fast_lane(
         raise
     except Refused as error:
         return None, str(error)
+    except (KeyError, TypeError, ValueError, IndexError, StopIteration) as error:
+        # Unreadable evidence proves nothing: the usual path judges the pull request.
+        return None, f"unreadable evidence: {error!r}"
     return FastLane(older, commits), ""
 
 
@@ -1052,9 +1058,9 @@ def _fast_lane_merge(
     current_base, current_health = refresh_health(folder)
     if current_base != base:
         raise Waiting("main moved during the fast lane check; run this gate again")
-    why = _fast_lane_main(current_base, current_health, folder)
-    if why:
-        raise Waiting(f"fast lane: {why}")
+    # The same main: its pending commits were judged a moment ago.
+    if current_health.state not in (*MERGING, "pending"):
+        raise Waiting(f"fast lane: main is {current_health.state}")
     head = pull["headRefOid"]
     done = squash_attempt(number, head, "", folder)
     if done.returncode:
@@ -1083,10 +1089,16 @@ def _note_fast_lane(folder: Path, number: str, base: str) -> None:
     """The wake counts the merge; the record names its squash, on which main may be pending."""
     write_json(folder / FAST_LANE_PENDING / f"{uuid.uuid4().hex}.json", {"number": number})
     git("fetch", "--quiet", "origin", "main")
-    squash = git("rev-parse", "FETCH_HEAD")
+    squash = git("rev-parse", "origin/main")
     parent = command("git", "rev-parse", "--verify", "--quiet", f"{squash}^", check=False)
     if parent.stdout.strip() != base:
-        # Another push landed too: main pending on it waits for main's CI.
+        # Another push landed too, or GitHub has not moved main yet: main pending on it waits
+        # for main's CI.
+        print(
+            f"fast lane: main {squash[:12]} is not the squash of {number} on {base[:12]}; "
+            "the next fast-lane merge waits for main's CI",
+            flush=True,
+        )
         return
     merges = _fast_lane_record(folder)[-(FAST_LANE_KEPT - 1):]
     write_json(
@@ -1105,19 +1117,29 @@ def fast_lane_turn(number: str, folder: Path) -> int:
             pull = read_pull(number)
             head = pull["headRefOid"]
             train = Train(folder)
+            note = Handoff.read(folder, number)
             if (
                 not ready(pull)
+                or note is None
+                or note.branch != pull["headRefName"]
                 or not authorized(folder, number, head)
                 or (folder / f"merge-refresh-{number}.json").exists()
             ):
                 raise Waiting("its handoff is not at its current head")
+            # The worktree its pre-train checks run in holds the head that merges.
+            if (
+                git("rev-parse", "HEAD") != head
+                or git("status", "--porcelain")
+                or git("branch", "--show-current") != pull["headRefName"]
+            ):
+                raise Waiting("its worktree is not clean at its head")
             if number not in train.queue or number in train.blocked:
                 raise Waiting("it is not waiting in the line")
             base, health = refresh_health(folder)
             lane, why = fast_lane(pull, base, health, number, folder)
             if lane is None:
                 raise Waiting(why)
-        except Refused as error:
+        except (Refused, KeyError, TypeError, ValueError, OSError) as error:
             # Nothing of this member is judged yet: its turn at the front judges it.
             print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
             return 3

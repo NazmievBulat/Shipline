@@ -176,6 +176,21 @@ def test_a_pull_request_without_a_passed_review_on_its_head_takes_the_usual_path
     assert not (workflow.state / "merged").exists()
 
 
+def test_a_pull_request_github_says_is_behind_takes_the_usual_path(github: GitHub) -> None:
+    """A repository whose branch protection wants branches up to date refuses the squash of a
+    pull request behind main: it is refreshed, not handed back."""
+    workflow = github.workflow
+    _seven_changes(github, "seven.txt")
+    _main_moves(github, "other.txt")
+    github.pulls["7"]["mergeStateStatus"] = "BEHIND"
+    github.save()
+
+    done = github.run()
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert not (workflow.state / "merged").exists()
+
+
 def test_the_fast_lane_turned_off_refreshes_the_pull_request(github: GitHub) -> None:
     workflow = github.workflow
     _config(github, merge_fast_lane=False)
@@ -222,8 +237,8 @@ def _hand_off(github: GitHub, number: str, branch: str, path: str) -> None:
 def test_three_disjoint_members_merge_in_one_tick(github: GitHub) -> None:
     workflow = github.workflow
     members = {"7": ("ticket/seven", "seven.txt"), "8": ("ticket/eight", "eight.txt"),
-               "9": ("ticket/nine", "nine.txt")}
-    for number in ("8", "9"):
+               "9": ("ticket/nine", "nine.txt"), "10": ("ticket/ten", "other.txt")}
+    for number in ("8", "9", "10"):
         workflow.running(f"review-{number}")
     for number, (branch, path) in members.items():
         _hand_off(github, number, branch, path)
@@ -245,13 +260,18 @@ def test_three_disjoint_members_merge_in_one_tick(github: GitHub) -> None:
 
     assert done.returncode == 0, done.stdout + done.stderr
     data = json.loads((workflow.state / "github.json").read_text())
+    # Ten shares other.txt with main's newer commit: it keeps its place, handed off, untouched.
     assert {number: data["pulls"][number]["state"] for number in members} == {
-        "7": "MERGED", "8": "MERGED", "9": "MERGED",
+        "7": "MERGED", "8": "MERGED", "9": "MERGED", "10": "OPEN",
     }, done.stdout + done.stderr
+    folder = workflow.repo / ".local/workflow"
+    assert (folder / "merge-wanted-10").exists()
+    assert not (folder / "merge-review-10").exists()
+    assert "10" in json.loads((folder / "merge-train.json").read_text())["waiting"]
     squashes = _squash_messages(workflow, base)
     assert len(squashes) == 3
     assert not any("Workflow-Proof" in squash for squash in squashes)
-    # No member's branch was refreshed.
+    # No member's branch was refreshed by the fast lane.
     for number, (branch, _) in members.items():
         listed = workflow.git("ls-remote", "origin", f"refs/heads/{branch}").split()[0]
         assert listed == data["pulls"][number]["headRefOid"]

@@ -225,12 +225,14 @@ and GitHub reporting it mergeable, whose CI tested its merge with an older main,
 is, without a refresh or a prefix and wherever it waits in the line, when none of main's
 commits since that main changed one of its files, no hot path is among its files or theirs,
 its merge needs nothing beyond its own CI (no whole suite of a `checks.prefix_only` group, no
-image checks), and main's latest CI is green. Main pending only on the gate's own fast-lane
+image checks), GitHub does not report it behind or blocked, and main's latest CI is green. Main pending only on the gate's own fast-lane
 squashes since its last green commit, none of them red, counts as green. The squash carries no
 `Workflow-Proof` line, so main's CI runs whole on it, as for any push the gate did not prove,
-and a red main stops every merge as before. The tick drives each handed-off member behind the
-first the same way, in the order of the line, so independent pull requests merge in one tick;
-the others keep their places untouched. The gate's message names the fast lane, and the wake's
+and a red main stops every merge as before. Each tick, before the first member's turn, the
+tick drives each handed-off member behind it the same way, in the order of the line, so
+independent pull requests can merge in one tick; the others keep their places untouched. A
+member whose CI tested the current main keeps its place too, and merges at its turn with its
+proof. The gate's message names the fast lane, and the wake's
 check-in counts these merges. `"merge_fast_lane": false` in `shipline.json` turns it off. Any
 other pull request, one sharing a file with main's newer commits or touching a hot path
 included, takes the usual path.

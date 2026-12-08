@@ -575,18 +575,11 @@ def _drive(folder: Path) -> None:
     # merged members keep their worktrees until the next pass finishes their children.
     status = gate.command("bash", str(gate.HERE / "merge-when-current"), "--train-status")
     number = json.loads(status.stdout)["first"]
-    if (
-        number
-        and number not in refreshed
-        and number not in _sessions()
-        and Handoff.path(folder, number).exists()
-        and _drive_gate(folder, number)
-    ):
-        driven.add(number)
     if gate.CONFIG.merge_fast_lane:
-        # Behind the first, each handed-off member whose CI passed with an older main that has
+        # Each handed-off member behind the first whose CI passed with an older main that has
         # since changed none of its files merges in the fast lane, in the order of the line; the
-        # others keep their places untouched.
+        # others keep their places untouched. Before the first's turn, so that a prefix or a
+        # refresh it starts is built on the main these merges leave.
         running = _sessions()
         for member in gate.Train(folder).line():
             if (
@@ -598,6 +591,14 @@ def _drive(folder: Path) -> None:
                 continue
             if _drive_gate(folder, member, "--fast-lane"):
                 driven.add(member)
+    if (
+        number
+        and number not in refreshed
+        and number not in _sessions()
+        and Handoff.path(folder, number).exists()
+        and _drive_gate(folder, number)
+    ):
+        driven.add(number)
     # Finish merges in this same tick, including every member of a batch.
     for path in sorted(folder.glob("merge-wanted-*")):
         number = path.name.removeprefix("merge-wanted-")
