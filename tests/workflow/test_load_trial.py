@@ -106,7 +106,7 @@ with (ROOT / "github.lock").open("a") as lock:
         pull = state["pulls"][rest[2]]
         pull["draft"] = False
         # Marking ready starts the pull request's CI run.
-        state["runs"].append({"id": len(state["runs"]) + 1,
+        state["runs"].append({"id": len(state["runs"]) + 1, "conclusion": "success",
                               "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         save()
         print(f"Pull request #{rest[2]} is marked as ready for review")
@@ -150,7 +150,14 @@ with (ROOT / "github.lock").open("a") as lock:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         save()
+        if (ROOT / "fail-after-creating").exists():
+            (ROOT / "fail-after-creating").unlink()
+            answer(None, 1, "HTTP 502: Bad Gateway")
         answer(state["pulls"][str(number)])
+    if where == ["pulls"] and "head" in query:
+        owner, _, branch = query["head"].partition(":")
+        answer([pull for pull in state["pulls"].values()
+                if owner == REPOSITORY.split("/")[0] and pull["head"]["ref"] == branch])
     if where == ["pulls"]:
         wanted = query.get("state", "open")
         if wanted == "open" and (ROOT / "fail-open-list").exists():
@@ -184,22 +191,31 @@ with (ROOT / "github.lock").open("a") as lock:
                                {"name": "CI result", "status": "completed",
                                 "conclusion": "success"}]})
     if where == ["actions", "runs"]:
+        if (ROOT / "fail-runs").exists():
+            answer(None, 1, "HTTP 502: Bad Gateway")
         size = int(query.get("per_page", 30))
         page = int(query.get("page", 1))
-        answer({"workflow_runs": state["runs"][(page - 1) * size: page * size]})
+        newest = sorted(state["runs"], key=lambda run: -run["id"])
+        answer({"workflow_runs": newest[(page - 1) * size: page * size]})
     sys.exit(f"not a call the trial makes: {args}")
 """.replace("REPOSITORY", repr(REPOSITORY))
 
-# `shipline`, as the stand-in reviewer calls it: a handoff is noted for the stand-in tick.
+# `shipline`, as the stand-in calls it: a handoff is noted for the stand-in tick, and the hooks
+# Claude Code would run are noted.
 _SHIPLINE = r"""#!/bin/bash
+if [ "$1" = notify ]; then
+  echo "shipline notify $(jq -r .hook_event_name) for $WORKFLOW_SESSION" >> "$TRIAL_ROOT/calls.log"
+  exit 0
+fi
 echo "shipline $* in $PWD" >> "$TRIAL_ROOT/calls.log"
 [ "$1 $2" = "merge-when-current --handoff" ] || exit 1
 echo "$PWD" > "$TRIAL_ROOT/handoff-$3"
 echo "merge handed to the tick: $3"
 """
 
-# What the tick does to the trial's tickets, one step of each kind a tick. It prints what the real
-# tick prints about its starts and leaves the merge line where the real gate keeps it.
+# What the tick does to the trial's tickets, one step of each kind a tick. It prints and notes what
+# the real tick prints and notes about its starts, and leaves the merge line where the real gate
+# keeps it.
 _TICK = r"""#!/usr/bin/env python3
 import json
 import os
@@ -213,7 +229,7 @@ checkout = Path(os.environ["SHIPLINE_REPO"])
 with (ROOT / "calls.log").open("a") as log:
     log.write("tick " + " ".join(sys.argv[1:]) + "\n")
 names = ("PATH", "SHIPLINE_REPO", "SHIPLINE_PIN", "WORKFLOW_WORKER_PROGRAM", "WORKFLOW_USAGE_CACHE",
-         "WORKFLOW_METRICS_DAILY_AT", "WORKFLOW_ANALYST_DAILY_AT")
+         "WORKFLOW_METRICS_DAILY_AT", "WORKFLOW_ANALYST_DAILY_AT", "SHIPLINE_CONFIG", "GH_REPO")
 (ROOT / "tick-env.json").write_text(json.dumps({name: os.environ.get(name) for name in names}))
 if (ROOT / "tick-fails").exists():
     print("tick: cannot read the open pull requests", file=sys.stderr)
@@ -244,6 +260,7 @@ def worktree(number):
 
 
 def model(name, number, sentence):
+    os.environ["WORKFLOW_SESSION"] = name
     done = subprocess.run(
         ["claude", "--effort", "medium", "--remote-control", f"trial-{name}",
          f"{sentence} pull request {number} by the rules of AGENTS.md as it is on main"],
@@ -256,7 +273,8 @@ for number, pull in pulls.items():
     if pull["state"] == "open" and (ROOT / f"handoff-{number}").exists():
         pull["state"] = "closed"
         pull["merged_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        state["runs"].append({"id": len(state["runs"]) + 1, "created_at": pull["merged_at"]})
+        state["runs"].append({"id": len(state["runs"]) + 1, "conclusion": "success",
+                              "created_at": pull["merged_at"]})
         handed.append(number)
 save()
 for number, pull in list(pulls.items()):
@@ -272,17 +290,23 @@ state = gh_state()
 pulls = state["pulls"]
 drafts = sorted((int(n) for n, pull in pulls.items()
                  if pull["state"] == "open" and pull["draft"] and "workflow" not in pull["labels"]))
+notes = checkout / ".local" / "workflow"
+notes.mkdir(parents=True, exist_ok=True)
+# As ticket_starts.py: the reason of each draft that waits goes to start-status.json, and only the
+# machine's own reason is printed.
+status = {}
 if drafts and not (ROOT / "hold-starts").exists():
     pulls[str(drafts[0])]["labels"].append("workflow")
     save()
     print(f"started {drafts[0]} (priority medium)")
     if drafts[1:]:
-        print(f"{drafts[1]} waits: shares shared/one.txt with {drafts[0]}")
+        status[str(drafts[1])] = f"{drafts[1]} waits: shares shared/one.txt with {drafts[0]}"
 elif drafts:
     print(f"{drafts[0]} waits: the machine has had room for 3 minutes, not 10")
+    status["next"] = f"{drafts[0]} waits: the machine has had room for 3 minutes, not 10"
+if drafts:
+    (notes / "start-status.json").write_text(json.dumps(status))
 waiting = [n for n, pull in pulls.items() if pull["state"] == "open" and not pull["draft"]]
-notes = checkout / ".local" / "workflow"
-notes.mkdir(parents=True, exist_ok=True)
 (notes / "merge-train.json").write_text(json.dumps({"waiting": waiting, "window": 1 + len(handed)}))
 """
 
@@ -355,12 +379,15 @@ def setup() -> Iterator[Setup]:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def tiny_run(setup: Setup, *extra: str) -> subprocess.CompletedProcess[str]:
+def tiny_run(
+    setup: Setup, *extra: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return setup.run(
         "run", "--repository", REPOSITORY, "--checkout", str(setup.checkout),
         "--folder", str(setup.root / "trial"), "--tickets", "10", "--shared", "0.2",
         "--worker-minutes", "0", "--reviewer-minutes", "0", "--tick-seconds", "0",
         "--open-seconds", "0", "--poll-seconds", "0", *extra,
+        env=env,
     )
 
 
@@ -452,6 +479,9 @@ def measured(rows: list[dict], **given) -> dict:
         "pulls": [],
         "requests": [],
         "runs": [],
+        "worker_seconds": 600,
+        "reviewer_seconds": 300,
+        "tick_seconds": 180,
     }
     return load_trial.measure(rows, **{**defaults, **given})
 
@@ -467,6 +497,16 @@ def test_the_report_counts_merges_an_hour_overall_and_per_half_hour() -> None:
     assert numbers["merges"] == 3
     assert numbers["merges_per_hour"] == 3.0
     assert [(half["merges"], half["per_hour"]) for half in numbers["halves"]] == [(2, 4.0), (1, 2.0)]
+
+
+def test_a_last_half_hour_of_minutes_is_counted_with_the_one_before() -> None:
+    pulls = [{"number": 1, "merged_at": START + 1850}]
+    rows = events((0, "ticket-opened", {"number": 1}))
+
+    numbers = measured(rows, pulls=pulls, end=START + 1920)
+
+    [half] = numbers["halves"]
+    assert (half["to"], half["merges"], half["per_hour"]) == (START + 1920, 1, 1.875)
 
 
 def test_ready_to_merged_has_its_median_and_worst_and_names_what_still_waits() -> None:
@@ -560,14 +600,16 @@ def test_github_calls_an_hour_by_caller_inside_the_run_only() -> None:
     }
 
 
-def test_ci_runs_per_merge() -> None:
-    runs = [{"created_at": START + at} for at in (-60, 10, 20, 30, 40, 50, 60)]
+def test_ci_runs_per_merge_count_the_runs_that_ran() -> None:
+    runs = [{"created_at": START + at, "conclusion": "success"} for at in (-60, 10, 20, 30, 40, 50, 60)]
+    # A draft's push runs a workflow whose every job is skipped.
+    runs += [{"created_at": START + 70, "conclusion": "skipped"}]
     pulls = [{"number": n, "merged_at": START + 100} for n in (1, 2, 3)]
     rows = events(*((0, "ticket-opened", {"number": n}) for n in (1, 2, 3)))
 
     numbers = measured(rows, runs=runs, pulls=pulls)
 
-    assert numbers["ci"] == {"runs": 6, "per_merge": 2.0}
+    assert numbers["ci"] == {"runs": 6, "per_merge": 2.0, "skipped": 1}
 
 
 def test_a_target_met_passes() -> None:
@@ -599,6 +641,26 @@ def test_a_target_missed_fails_naming_what_held_it_back() -> None:
     assert "starts (3.0 tickets started an hour; most often: shares a with N)" in held
     assert "merge line (2 handed off and not merged at the end" in held
     assert "ticks (1 of 2 failed: cannot read the open pull requests)" in held
+
+
+def test_a_stage_with_work_still_inside_its_own_time_is_not_named() -> None:
+    rows = events(
+        *((0, "ticket-opened", {"number": n}) for n in range(1, 4)),
+        (0, "tick", {"exit": 0, "seconds": 1, "started": [1, 2, 3]}),
+        *((60, "worker-started", {"number": n}) for n in (1, 2)),
+        *((700, "ready", {"number": n}) for n in (1, 2)),
+        *((1000, "handed-off", {"number": n}) for n in (1, 2)),
+        # Started five minutes before the end; a worker takes ten.
+        (3300, "worker-started", {"number": 3}),
+    )
+    pulls = [{"number": n, "merged_at": START + 1200} for n in (1, 2)]
+
+    passed, line = load_trial.verdict(measured(rows, pulls=pulls), 20)
+
+    assert not passed
+    held = line.split("held back by: ", 1)[1]
+    assert held.startswith("starts (3.0 tickets started an hour)")
+    assert "workers" not in held and "reviewers" not in held and "merge line" not in held
 
 
 def test_the_written_report_has_every_part(tmp_path: Path) -> None:
@@ -633,7 +695,9 @@ def test_the_written_report_has_every_part(tmp_path: Path) -> None:
 # The stand-in model.
 
 
-def prepared_ticket(setup: Setup, folder: Path, number: int = 3) -> load_trial.Ticket:
+def prepared_ticket(
+    setup: Setup, folder: Path, number: int = 3, worktree: Path | None = None
+) -> load_trial.Ticket:
     """One opened ticket of a trial, its branch pushed and its worktree made, as a tick makes it."""
     [ticket] = load_trial.plan(1, 0.0, run="r1")
     setup.git("commit", "-q", "--allow-empty", "-m", "seed")
@@ -659,17 +723,25 @@ def prepared_ticket(setup: Setup, folder: Path, number: int = 3) -> load_trial.T
         },
     )
     setup.git("worktree", "add", "-q", "-B", "ticket/trial-r1-001",
-              str(setup.root / "worktree"), "origin/ticket/trial-r1-001")
+              str(worktree or setup.root / "worktree"), "origin/ticket/trial-r1-001")
     return ticket
 
 
-def model(setup: Setup, folder: Path, *words: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def model(
+    setup: Setup,
+    folder: Path,
+    *words: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    typed: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPTS / "load_trial.py"), "model", "--trial", str(folder),
          *words],
         cwd=cwd or setup.root / "worktree",
-        env=setup.env,
-        stdin=subprocess.DEVNULL,
+        env={**setup.env, "WORKFLOW_SESSION": "ticket-3", **(env or {})},
+        input=typed,
+        stdin=subprocess.DEVNULL if typed is None else None,
         capture_output=True,
         text=True,
         timeout=60,
@@ -695,6 +767,41 @@ def test_the_stand_in_worker_changes_its_file_pushes_and_marks_ready(setup: Setu
     assert setup.github()["pulls"]["3"]["draft"] is False
     kinds = [row["event"] for row in load_trial.Events(folder).read()]
     assert kinds == ["worker-started", "ready"]
+
+
+def test_the_stand_in_ends_its_turn_through_the_stop_hook_as_claude_does(setup: Setup) -> None:
+    folder = setup.root / "trial"
+    worktree = setup.checkout / ".claude" / "worktrees" / "ticket-3"
+    prepared_ticket(setup, folder, worktree=worktree)
+    # The real `notify`, through the real launcher: it is what marks a session idle for the tick.
+    real = setup.root / "real-bin"
+    real.mkdir()
+    (real / "shipline").symlink_to(LAUNCHER)
+
+    done = model(setup, folder, "--effort", "medium", "--remote-control", "trial-ticket-3",
+                 "Implement pull request 3", cwd=worktree,
+                 env={"PATH": f"{real}:{setup.env['PATH']}", "SHIPLINE_REPO": str(setup.checkout)})
+
+    assert done.returncode == 0, done.stderr
+    notes = worktree / ".local" / "workflow"
+    assert (notes / "ticket-3.idle").exists()
+    assert (notes / "ticket-3.stop-message").read_text() == "worker finished\n"
+
+
+def test_what_is_typed_into_the_stand_in_starts_a_turn_that_ends_as_the_last(setup: Setup) -> None:
+    folder = setup.root / "trial"
+    prepared_ticket(setup, folder)
+
+    done = model(setup, folder, "--effort", "medium", "--remote-control", "trial-ticket-3",
+                 "Implement pull request 3", typed="Are you finished?\n")
+
+    assert done.returncode == 0, done.stderr
+    assert setup.calls("shipline notify") == [
+        "shipline notify Stop for ticket-3",
+        "shipline notify UserPromptSubmit for ticket-3",
+        "shipline notify Stop for ticket-3",
+    ]
+    assert done.stdout.rsplit("\x1b[2J", 1)[1].count("● worker finished") == 1
 
 
 def test_the_stand_in_worker_of_a_ready_pull_request_finishes_without_building(setup: Setup) -> None:
@@ -778,7 +885,8 @@ def test_a_stand_in_whose_checks_never_finish_says_so_and_does_not_finish(setup:
     assert "CI result" in screen
     [failed] = [row for row in load_trial.Events(folder).read() if row["event"] == "model-failed"]
     assert "CI result" in failed["reason"]
-    assert setup.calls("shipline") == []
+    # Nothing handed off; the turn ends blocked, as Claude's would.
+    assert setup.calls("shipline") == ["shipline notify Stop for ticket-3"]
 
 
 def test_the_stand_in_answers_the_tick_s_files_question_and_its_agent_list(setup: Setup) -> None:
@@ -824,6 +932,8 @@ def test_a_tiny_run_of_ten_tickets_merges_them_all_and_writes_the_report(setup: 
     assert numbers["ready_to_merged"]["count"] == 10
     assert any(caller == "load-trial" for caller, *_ in numbers["github"]["callers"])
     assert numbers["ci"]["runs"] == 20
+    # Read from the tick's start-status.json, as ticket_starts.py notes them.
+    assert ["shares shared/one.txt with N", 9] in numbers["waits"]
     assert done.stdout.splitlines()[-1].startswith("pass: ")
 
 
@@ -865,6 +975,44 @@ def test_a_run_stops_at_its_time_and_fails_its_target(setup: Setup) -> None:
     last = done.stdout.splitlines()[-1]
     assert last.startswith("fail: 0.0 merges an hour against a target of 20; held back by: starts")
     assert "the machine has had room for N minutes, not N" in last
+
+
+def test_a_start_status_the_tick_did_not_write_is_not_counted_again(setup: Setup) -> None:
+    folder = setup.root / "trial"
+    folder.mkdir()
+    notes = setup.checkout / ".local" / "workflow"
+    notes.mkdir(parents=True)
+    (notes / "start-status.json").write_text(json.dumps({"5": "5 waits: shares a with 4"}))
+    os.utime(notes / "start-status.json", (1_000_000_000, 1_000_000_000))
+    quiet = setup.root / "quiet-tick"
+    quiet.write_text("#!/bin/bash\necho 'session ticket-9 waits: memory is short; the next tick tries this start again' >&2\n")
+    quiet.chmod(0o755)
+    events = load_trial.Events(folder)
+
+    old = os.environ.get("SHIPLINE_LOAD_TRIAL_TICK")
+    os.environ["SHIPLINE_LOAD_TRIAL_TICK"] = str(quiet)
+    try:
+        load_trial.tick(folder, setup.checkout, setup.bin, 0, events, None)
+        (notes / "start-status.json").write_text(json.dumps({"5": "5 waits: shares a with 4"}))
+        load_trial.tick(folder, setup.checkout, setup.bin, 1, events, None)
+    finally:
+        if old is None:
+            os.environ.pop("SHIPLINE_LOAD_TRIAL_TICK")
+        else:
+            os.environ["SHIPLINE_LOAD_TRIAL_TICK"] = old
+
+    first, second = (row["waits"] for row in events.read())
+    assert first == ["session ticket-9 waits: memory is short; the next tick tries this start again"]
+    assert second == [*first, "5 waits: shares a with 4"]
+
+
+def test_the_trial_s_tick_reads_no_configuration_or_repository_of_the_caller_s(setup: Setup) -> None:
+    done = tiny_run(setup, "--hours", "0.0005", env={"SHIPLINE_CONFIG": "/elsewhere/shipline.json",
+                                                    "GH_REPO": "example/real-app"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    env = json.loads((setup.root / "tick-env.json").read_text())
+    assert env["SHIPLINE_CONFIG"] is None and env["GH_REPO"] is None
 
 
 def test_a_failing_tick_is_counted_and_the_run_goes_on(setup: Setup) -> None:
@@ -920,6 +1068,71 @@ def test_a_repository_that_is_not_a_trial_s_is_refused(setup: Setup) -> None:
     assert setup.calls("tick") == []
 
 
+def test_a_repository_with_another_default_branch_is_refused(setup: Setup) -> None:
+    (setup.checkout / "README.md").write_text("an application\n")
+    setup.git("add", "-A")
+    setup.git("commit", "-qm", "an application")
+    setup.git("push", "-q", "origin", "HEAD:refs/heads/master")
+
+    done = tiny_run(setup, "--hours", "0.01")
+
+    assert done.returncode == 2
+    assert "not a load trial's repository" in done.stderr
+    assert setup.git("ls-remote", "--heads", str(setup.origin)).endswith("refs/heads/master")
+    assert setup.calls("gh api -X POST") == []
+
+
+@pytest.mark.parametrize("given", [("--tickets", "0"), ("--shared", "1.5"), ("--hours", "0")])
+def test_a_run_given_what_cannot_be_run_is_refused_before_anything_is_written(
+    setup: Setup, given: tuple[str, str]
+) -> None:
+    done = tiny_run(setup, *given)
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert setup.git("ls-remote", "--heads", str(setup.origin)) == ""
+    assert setup.calls("gh") == []
+
+
+def test_a_ticket_whose_creation_answered_with_an_error_is_found_by_its_branch(setup: Setup) -> None:
+    (setup.root / "fail-after-creating").touch()
+
+    done = tiny_run(setup, "--hours", "0.05")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(setup.github()["pulls"]) == 10
+    numbers = json.loads((setup.root / "trial" / "report.json").read_text())
+    assert numbers["tickets"] == numbers["merges"] == 10
+
+
+def test_a_failed_read_at_the_end_leaves_a_report_to_write_later(setup: Setup) -> None:
+    (setup.root / "fail-runs").touch()
+
+    done = tiny_run(setup, "--hours", "0.05")
+
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "shipline load-trial report" in done.stderr
+    trial = setup.root / "trial"
+    assert json.loads((trial / "trial.json").read_text())["ended"] == "every ticket merged"
+    (setup.root / "fail-runs").unlink()
+
+    again = setup.run("report", str(trial))
+
+    assert again.returncode == 0, again.stderr
+    assert json.loads((trial / "report.json").read_text())["merges"] == 10
+
+
+def test_a_github_call_that_timed_out_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import github_budget
+
+    def hangs(*arguments: str, **given: object) -> None:
+        raise subprocess.TimeoutExpired(["gh", *arguments], 30)
+
+    monkeypatch.setattr(github_budget, "call", hangs)
+
+    with pytest.raises(load_trial.Refused, match="timed out"):
+        load_trial.gh("api", "repos/example/trial-app/pulls?state=open")
+
+
 def test_a_second_run_on_the_same_repository_opens_tickets_of_its_own(setup: Setup) -> None:
     first = tiny_run(setup, "--hours", "0.05")
     assert first.returncode == 0, first.stdout + first.stderr
@@ -931,6 +1144,8 @@ def test_a_second_run_on_the_same_repository_opens_tickets_of_its_own(setup: Set
     assert len(setup.github()["pulls"]) == 20
     numbers = json.loads((setup.root / "trial" / "report.json").read_text())
     assert numbers["merges"] == 10
+    # The first run's CI runs are older than the second's start.
+    assert numbers["ci"]["runs"] == 20
 
 
 def test_the_report_is_written_again_from_a_trial_s_folder(setup: Setup) -> None:

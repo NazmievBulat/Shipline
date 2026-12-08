@@ -75,7 +75,20 @@ CI_RESULT = "CI result"
 MARKER = "load-trial.json"
 SESSION_PREFIX = "trial"
 CALLER = "load-trial"
+# What a review's CI and the merge line's own run may take beyond the stand-ins' minutes before a
+# ticket still there at the end counts as held there.
+STAGE_GRACE = 1800.0
+# A last half hour shorter than this is counted with the one before.
+SHORT_TAIL = 300.0
 FINISHED = {"ticket": "worker finished", "review": "review finished"}
+# How long a tick that ran out of time has to end before it is killed.
+KILL_SECONDS = 30.0
+# What the caller's environment may name that would point the trial's tick at another
+# repository, configuration or session.
+FOREIGN = frozenset({
+    "SHIPLINE_CONFIG", "SHIPLINE_CONFIG_JSON", "SHIPLINE_INSTALL_FOLDER", "GH_REPO",
+    "WORKFLOW_SESSION", "WORKFLOW_GITHUB_SLOT_FD",
+})
 
 
 class Refused(Exception):
@@ -339,11 +352,17 @@ def measure(
     pulls: list[dict[str, Any]],
     requests: list[dict[str, Any]],
     runs: list[dict[str, Any]],
+    worker_seconds: float = 0,
+    reviewer_seconds: float = 0,
+    tick_seconds: float = 0,
 ) -> dict[str, Any]:
     """The report's numbers, from what the trial and its stand-ins noted and what GitHub holds.
 
-    `pulls` are `{number, merged_at}`, `runs` `{created_at}` and `requests` the GitHub budget's
-    rows; every time is in seconds since 1970."""
+    `pulls` are `{number, merged_at}`, `runs` `{created_at, conclusion}` and `requests` the
+    GitHub budget's rows; every time is in seconds since 1970. A stage of the pipeline counts a
+    ticket as held there at the end only once the ticket has been in it longer than the stage
+    takes by the trial's settings: the stand-in's own minutes and two ticks, and, for a review
+    and the merge line, STAGE_GRACE for CI too."""
     hours = max(end - start, 1.0) / HOUR
 
     # GitHub's times are whole seconds: what happened in the run's first second may read as
@@ -365,8 +384,12 @@ def measure(
     merges = len(merged_at)
 
     ticks = of("tick")
-    # Each half hour from the start; the last one ends with the run.
-    bounds = [start + HALF_HOUR * at for at in range(math.ceil((end - start) / HALF_HOUR) or 1)]
+    # Each half hour from the start; the last one ends with the run, and a last one of a few
+    # minutes (the run ends with the tick that passed its time) is counted with the one before.
+    count = math.ceil((end - start) / HALF_HOUR) or 1
+    if count > 1 and end - start - (count - 1) * HALF_HOUR < SHORT_TAIL:
+        count -= 1
+    bounds = [start + HALF_HOUR * at for at in range(count)]
 
     def half(at: float) -> int:
         return min(max(int((at - start) // HALF_HOUR), 0), len(bounds) - 1)
@@ -378,7 +401,7 @@ def measure(
             samples.setdefault(half(tick["at"]), []).append(tick)
     halves = []
     for at, began in enumerate(bounds):
-        until = min(began + HALF_HOUR, end)
+        until = end if at == len(bounds) - 1 else began + HALF_HOUR
         sampled = samples.get(at, [])
         halves.append(
             {
@@ -418,8 +441,21 @@ def measure(
         if inside(row.get("at")):
             callers[str(row.get("program"))] += int(row.get("requests", 0))
             throttled += row.get("throttled") is True
-    ci_runs = sum(inside(run.get("created_at")) for run in runs)
-    handed = {row["number"] for row in of("handed-off")}
+    # A run whose every job was skipped (a draft's push) did no work.
+    ran = [run for run in runs if inside(run.get("created_at"))]
+    ci_runs = sum(run.get("conclusion") != "skipped" for run in ran)
+
+    def last(kind: str) -> dict[int, float]:
+        moments: dict[int, float] = {}
+        for row in of(kind):
+            moments[row["number"]] = max(moments.get(row["number"], 0), row["at"])
+        return moments
+
+    def held(entered: dict[int, float], left: set[int], takes: float) -> int:
+        return sum(number not in left and end - at > takes for number, at in entered.items())
+
+    turns = 2 * tick_seconds
+    handed = last("handed-off")
     return {
         "start": start,
         "end": end,
@@ -440,10 +476,13 @@ def measure(
         "starts_per_hour": {kind: count / hours for kind, count in starts.items()},
         "waits": _count([wait_reason(line) for tick in ticks for line in tick.get("waits", [])]),
         "pipeline": {
-            "started": len({row["number"] for row in of("worker-started")}),
-            "ready": len(ready),
-            "handed_off": len(handed),
-            "handed_not_merged": len(handed - set(merged_at)),
+            "workers_held": held(last("worker-started"), set(ready), worker_seconds + turns),
+            "reviewers_held": held(
+                {number: max(moments) for number, moments in ready.items()},
+                set(handed),
+                reviewer_seconds + turns + STAGE_GRACE,
+            ),
+            "merge_line_held": held(handed, set(merged_at), turns + STAGE_GRACE),
         },
         "ticks": {
             "count": len(ticks),
@@ -459,7 +498,11 @@ def measure(
             ],
             "throttled": throttled,
         },
-        "ci": {"runs": ci_runs, "per_merge": ci_runs / merges if merges else None},
+        "ci": {
+            "runs": ci_runs,
+            "per_merge": ci_runs / merges if merges else None,
+            "skipped": len(ran) - ci_runs,
+        },
     }
 
 
@@ -469,8 +512,8 @@ def _minutes(seconds: float | None) -> str:
 
 def verdict(numbers: dict[str, Any], target: float) -> tuple[bool, str]:
     """Whether the merges kept to the target, and the comparison line. A failed one names each
-    part that held the merges back: a stage of the pipeline under the target that passed on
-    fewer than it was given, a tick that failed, and GitHub's throttling."""
+    part that held the merges back: starts under the target, a stage of the pipeline that still
+    held tickets at the end longer than it takes, a tick that failed, and GitHub's throttling."""
     rate = numbers["merges_per_hour"]
     said = f"{rate:.1f} merges an hour against a target of {target:g}"
     if rate >= target:
@@ -484,15 +527,13 @@ def verdict(numbers: dict[str, Any], target: float) -> tuple[bool, str]:
             f"starts ({started:.1f} tickets started an hour"
             + (f"; most often: {most})" if most else ")")
         )
-    if pipeline["ready"] < pipeline["started"]:
-        held.append(f"workers ({pipeline['started'] - pipeline['ready']} started and not ready at the end)")
-    if pipeline["handed_off"] < pipeline["ready"]:
+    if pipeline["workers_held"]:
+        held.append(f"workers ({pipeline['workers_held']} started and not ready at the end)")
+    if pipeline["reviewers_held"]:
+        held.append(f"reviewers ({pipeline['reviewers_held']} ready and not handed off at the end)")
+    if pipeline["merge_line_held"]:
         held.append(
-            f"reviewers ({pipeline['ready'] - pipeline['handed_off']} ready and not handed off at the end)"
-        )
-    if pipeline["handed_not_merged"]:
-        held.append(
-            f"merge line ({pipeline['handed_not_merged']} handed off and not merged at the end; "
+            f"merge line ({pipeline['merge_line_held']} handed off and not merged at the end; "
             f"median ready to merged {_minutes(numbers['ready_to_merged']['median'])})"
         )
     ticks = numbers["ticks"]
@@ -501,7 +542,7 @@ def verdict(numbers: dict[str, Any], target: float) -> tuple[bool, str]:
     if numbers["github"]["throttled"]:
         held.append(f"GitHub ({numbers['github']['throttled']} calls throttled)")
     if not held:
-        held.append("no part fell behind the one before it: a longer run or more tickets may show it")
+        held.append("no part held tickets longer than it takes: a longer run or more tickets may show it")
     return False, f"fail: {said}; held back by: " + ", ".join(held)
 
 
@@ -627,6 +668,11 @@ def render(
             f"{numbers['ci']['per_merge']:.1f} runs per merge."
             if numbers["ci"]["per_merge"] is not None
             else "no merge to share them."
+        )
+        + (
+            f" Not counted: {numbers['ci']['skipped']} skipped, as for a draft."
+            if numbers["ci"].get("skipped")
+            else ""
         ),
     ]
     if target is not None:
@@ -647,6 +693,10 @@ def gh(*arguments: str) -> str:
         except Limited:
             wait(CALLER)
             continue
+        except subprocess.TimeoutExpired as error:
+            raise Refused(
+                f"gh {' '.join(arguments[:3])} timed out after {error.timeout:g} s"
+            ) from None
         if done.returncode:
             raise Refused(f"gh {' '.join(arguments[:3])} failed: {done.stderr.strip()[-300:]}")
         return done.stdout
@@ -694,8 +744,9 @@ def prepare(checkout: Path, repository: str, ci_seconds: int) -> None:
         git(checkout.parent, "clone", "--quiet", f"https://github.com/{repository}.git",
             str(checkout), timeout=600)
     git(checkout, "fetch", "--quiet", "origin")
-    has_main = bool(git(checkout, "ls-remote", "--heads", "origin", "main"))
-    if has_main:
+    # Any branch at all makes a repository someone's: only an empty one is seeded.
+    has_branches = bool(git(checkout, "ls-remote", "--heads", "origin"))
+    if has_branches:
         try:
             git(checkout, "cat-file", "-e", f"origin/main:{MARKER}")
         except Refused:
@@ -705,7 +756,7 @@ def prepare(checkout: Path, repository: str, ci_seconds: int) -> None:
             ) from None
     if git(checkout, "status", "--porcelain"):
         raise Refused(f"the checkout {checkout} has changes of its own; the trial leaves them")
-    if has_main:
+    if has_branches:
         git(checkout, "checkout", "--quiet", "-B", "main", "origin/main")
         return
     git(checkout, "checkout", "--quiet", "--orphan", "main")
@@ -738,6 +789,7 @@ def open_tickets(
 ) -> dict[str, dict[str, Any]]:
     """Main gets the run's shared files, each ticket a branch of one empty commit and a draft
     pull request without the label: its start is the tick's."""
+    owner = repository.split("/", 1)[0]
     shared = shared_seed(tickets)
     if shared:
         for path, text in shared.items():
@@ -765,6 +817,7 @@ def open_tickets(
     for ticket in tickets:
         if opened:
             time.sleep(open_seconds)
+        number = ""
         for attempt in range(RETRIES):
             try:
                 number = gh(
@@ -780,7 +833,17 @@ def open_tickets(
             except Refused:
                 if attempt == RETRIES - 1:
                     raise
-                time.sleep(RETRY_SECONDS)
+            # A creation that answered with an error may have been made all the same: its
+            # branch finds it, and a second would be refused.
+            query = urlencode({"state": "all", "head": f"{owner}:{branches[ticket.index]}"})
+            try:
+                number = gh("api", f"repos/{repository}/pulls?{query}",
+                            "--jq", ".[0].number // empty").strip()
+            except Refused:
+                number = ""
+            if number:
+                break
+            time.sleep(RETRY_SECONDS)
         opened[number] = {
             "index": ticket.index,
             "path": ticket.path,
@@ -822,6 +885,47 @@ def _state_folder(checkout: Path) -> Path:
     return checkout / str(config.get("state_folder") or ".local/workflow")
 
 
+def _end(process: subprocess.Popen[bytes]) -> None:
+    """A tick that ran out of time, and what it started in its session, asked to end, then
+    made to."""
+    for sent in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sent)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=KILL_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    process.wait()
+
+
+def _start_status(folder: Path, checkout: Path, began: float) -> list[str]:
+    """The reasons in start-status.json when this tick wrote it: one the tick did not write is
+    an earlier tick's, counted already."""
+    path = _state_folder(checkout) / "start-status.json"
+    seen = folder / "ticks" / "start-status.seen"
+    try:
+        written = path.stat().st_mtime_ns
+    except OSError:
+        return []
+    try:
+        last = int(seen.read_text())
+    except OSError, ValueError:
+        last = None
+    seen.write_text(str(written))
+    if written == last or (last is None and written < int(began * 1e9)):
+        return []
+    try:
+        status = json.loads(path.read_text())
+    except OSError, ValueError:
+        return []
+    if not isinstance(status, dict):
+        return []
+    return [value.strip() for value in status.values() if isinstance(value, str) and value.strip()]
+
+
 def tick(
     folder: Path, checkout: Path, bin_folder: Path, number: int, events: Events, pin: str | None
 ) -> None:
@@ -829,8 +933,9 @@ def tick(
     its failure and the merge line noted."""
     program = os.environ.get("SHIPLINE_LOAD_TRIAL_TICK")
     command = [program] if program else [str(LAUNCHER), "--repo", str(checkout), "tick"]
+    # The caller's own configuration, repository and session are no part of the trial's tick.
     env = {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if key not in FOREIGN},
         "PATH": f"{bin_folder}{os.pathsep}{os.environ.get('PATH', '')}",
         "SHIPLINE_REPO": str(checkout),
         "WORKFLOW_WORKER_PROGRAM": "claude",
@@ -855,11 +960,7 @@ def tick(
         try:
             code: int | None = process.wait(timeout=TICK_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            process.wait()
+            _end(process)
             code = None
             reason = f"timed out after {TICK_TIMEOUT_SECONDS:g} s"
     seconds = time.time() - began
@@ -875,11 +976,10 @@ def tick(
         "started": [
             int(found[1]) for line in lines if (found := re.match(r"started (\d+) \(priority", line))
         ],
-        "waits": [
-            line.strip()
-            for line in lines
-            if re.match(r"\d+ waits: ", line.strip()) or "the next tick tries this start again" in line
-        ],
+        # A session that could not start says so on stderr; why each ticket waits,
+        # ticket_starts.py writes to start-status.json, printing only the machine's own reason.
+        "waits": [line.strip() for line in errors if "the next tick tries this start again" in line]
+        + _start_status(folder, checkout, began),
     }
     if reason:
         fields["reason"] = reason
@@ -917,15 +1017,24 @@ def collect(repository: str, numbers: set[int], start: float) -> dict[str, Any]:
                 pulls.append({"number": int(number), "merged_at": _instant(None if merged == "-" else merged)})
         if len(listed) < 100 or len(pulls) == len(numbers):
             break
+    # Newest first, read back to the first run older than the trial: a `created` filter makes
+    # GitHub count every run it matches, which it caps at a thousand.
     runs = []
-    query = urlencode({"created": f">={_iso(start - 60)}", "per_page": 100})
+    oldest = start - 60
     for page in range(1, 100):
         listed = gh(
-            "api", f"repos/{repository}/actions/runs?{query}&page={page}",
-            "--jq", ".workflow_runs[].created_at",
-        ).split()
-        runs += [{"created_at": _instant(created)} for created in listed]
-        if len(listed) < 100:
+            "api", f"repos/{repository}/actions/runs?per_page=100&page={page}",
+            "--jq", '.workflow_runs[] | "\\(.created_at) \\(.conclusion // "-")"',
+        ).splitlines()
+        older = False
+        for line in listed:
+            created, _, conclusion = line.partition(" ")
+            at = _instant(created)
+            if at is None or at < oldest:
+                older = True
+                continue
+            runs.append({"created_at": at, "conclusion": None if conclusion in ("", "-") else conclusion})
+        if older or len(listed) < 100:
             break
     from github_budget import folder as budget_folder
 
@@ -945,7 +1054,17 @@ def collect(repository: str, numbers: set[int], start: float) -> dict[str, Any]:
 
 def report(folder: Path, target: float | None) -> int:
     settings = read_settings(folder)
-    collected = json.loads((folder / "collected.json").read_text())
+    if "start" not in settings:
+        raise Refused(f"the trial in {folder} opened its tickets but never ran a tick")
+    if "end" not in settings:
+        # Stopped before it could say so: what it did runs to its last note.
+        settings["end"] = max([row["at"] for row in Events(folder).read()] + [settings["start"]])
+    path = folder / "collected.json"
+    if not path.exists():
+        # The run's own read failed at its end; GitHub is asked again.
+        numbers = {int(number) for number in settings["tickets"]}
+        _write_json(path, collect(settings["repository"], numbers, settings["start"]))
+    collected = json.loads(path.read_text())
     numbers = measure(
         Events(folder).read(),
         start=settings["start"],
@@ -953,6 +1072,9 @@ def report(folder: Path, target: float | None) -> int:
         pulls=collected["pulls"],
         requests=collected["requests"],
         runs=collected["runs"],
+        worker_seconds=settings.get("worker_seconds", 0),
+        reviewer_seconds=settings.get("reviewer_seconds", 0),
+        tick_seconds=settings.get("tick_seconds", 0),
     )
     _write_json(folder / "report.json", numbers)
     text = render(numbers, settings["repository"], target, settings)
@@ -971,6 +1093,18 @@ def run(arguments: argparse.Namespace) -> int:
     repository = arguments.create or arguments.repository
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise Refused(f"{repository} is not a repository as owner/name")
+    if arguments.tickets < 1:
+        raise Refused("a trial opens one ticket or more")
+    if not 0 <= arguments.shared <= 1:
+        raise Refused("the shared share is from 0 to 1")
+    if not arguments.hours > 0:
+        raise Refused("a trial runs for more than no time")
+    for name in ("tick_seconds", "worker_minutes", "reviewer_minutes", "open_seconds",
+                 "poll_seconds", "ci_seconds"):
+        if not getattr(arguments, name) >= 0:
+            raise Refused(f"--{name.replace('_', '-')} is never below 0")
+    if arguments.target_merges_per_hour is not None and not arguments.target_merges_per_hour > 0:
+        raise Refused("a target is more than 0 merges an hour")
     checkout = Path(arguments.checkout).absolute()
     run_name = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     folder = Path(arguments.folder or checkout / ".local" / "shipline" / f"load-trial-{run_name}").absolute()
@@ -1035,12 +1169,18 @@ def run(arguments: argparse.Namespace) -> int:
             time.sleep(max(due - time.time(), 0))
     except KeyboardInterrupt:
         ended = "stopped by hand"
-    end = time.time()
-    collected = collect(repository, numbers, start)
-    if ended == "every ticket merged" and any(pull["merged_at"] is None for pull in collected["pulls"]):
-        ended = "no ticket left open"
-    settings.update(end=end, ended=ended)
+    settings.update(end=time.time(), ended=ended)
     write_settings(folder, settings)
+    try:
+        collected = collect(repository, numbers, start)
+    except Refused as error:
+        raise Refused(
+            f"{error}. The trial itself is done; write its report once GitHub answers: "
+            f"shipline load-trial report {shlex.quote(str(folder))}"
+        ) from None
+    if ended == "every ticket merged" and any(pull["merged_at"] is None for pull in collected["pulls"]):
+        settings["ended"] = "no ticket left open"
+        write_settings(folder, settings)
     _write_json(folder / "collected.json", collected)
     return report(folder, arguments.target_merges_per_hour)
 
@@ -1054,6 +1194,16 @@ def _gh(*arguments: str) -> str:
     if done.returncode:
         raise Refused(f"gh {' '.join(arguments[:3])} failed: {done.stderr.strip()[-200:]}")
     return done.stdout
+
+
+def _hook(event: dict[str, str]) -> None:
+    """The hook Claude Code runs for the event: `shipline notify` marks the session idle when its
+    turn stops, and working again when a prompt comes in, which is what the tick reads."""
+    try:
+        subprocess.run(["shipline", "notify"], input=json.dumps(event), capture_output=True,
+                       text=True, timeout=60, check=False)
+    except OSError, subprocess.SubprocessError:
+        pass
 
 
 def _draw(link: str, words: str) -> None:
@@ -1179,9 +1329,13 @@ def model(folder: Path, words: list[str]) -> int:
             words_said = f"Blocked: {error}"
             events.add("model-failed", number=int(found[2]), reason=str(error))
     _draw(link, words_said)
-    # Idle until the tick stops the session; whatever is typed in is taken and left unanswered.
-    for _ in sys.stdin:
-        pass
+    _hook({"hook_event_name": "Stop", "last_assistant_message": words_said})
+    # Idle until the tick stops the session. What is typed in starts a turn, as for Claude, which
+    # ends with the same words.
+    for typed in sys.stdin:
+        _hook({"hook_event_name": "UserPromptSubmit", "prompt": typed.rstrip("\n")})
+        _draw(link, words_said)
+        _hook({"hook_event_name": "Stop", "last_assistant_message": words_said})
     return 0
 
 

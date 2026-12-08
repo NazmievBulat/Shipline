@@ -20,12 +20,16 @@ again.
   except Claude Code, which the trial does not call.
 - A `gh` login that may create a repository and pull requests in it.
 - A throwaway repository: none yet (`--create` makes a private one), an empty one, or one a
-  trial seeded before. A repository whose `main` has commits but no `load-trial.json` is
-  refused before anything is written to it, so a trial never opens its tickets on a real one.
+  trial seeded before. A repository with any branch at all whose `main` holds no
+  `load-trial.json` is refused before anything is written to it, so a trial never opens its
+  tickets on a real one.
 - Nothing else working on the machine. The machine's memory, the time of its last start and the
   GitHub budget are shared by every installation on it: another repository's starts hold the
   trial's back, and its calls are counted beside the trial's.
 - No timer of Shipline's for the trial's repository: the trial runs its own ticks.
+- The phone keys, if the machine has them, ring as for any repository: a stand-in that could
+  not finish rings the owner's phone, as a blocked session does, and so does a fault the tick
+  reports. Remove the keys for the trial to keep it quiet.
 
 ## Running it
 
@@ -69,18 +73,25 @@ finished trial again, against another target.
    Shipline it started with pinned (`SHIPLINE_PIN`) and its stand-in first on the PATH as
    `claude`. The tick starts the tickets at its own pace, starts the sessions, and merges
    through the gate, as for any repository. Only its daily metrics run and daily analyst are
-   left out: they are no part of the tickets' load.
+   left out: they are no part of the tickets' load. The caller's own `SHIPLINE_CONFIG`,
+   `GH_REPO` and session are not passed on to the tick. The quick CI fetches Shipline's own
+   `main` for its planner, not the pinned version: a trial of a change to the CI planner runs
+   once that change is on `main`.
 4. A stand-in worker waits, changes its ticket's file, pushes and marks the pull request ready,
    then says `worker finished`. A stand-in reviewer waits, then waits for `CI result` on the
    head, publishes a passed round and hands the merge to the tick
-   (`shipline merge-when-current --handoff`), then says `review finished`. The tick's own
-   questions of `claude -p` are answered without a model, and the usage figures it reads are
-   the trial's own, at nothing used. What each stand-in did goes to `events.jsonl`; a stand-in
-   that could not finish says why on its screen and in `events.jsonl`, and the tick names it as
-   it names any idle session.
+   (`shipline merge-when-current --handoff`), then says `review finished`. Each then ends its
+   turn through the same `shipline notify` hooks Claude Code runs, so the tick finds it idle as
+   it finds a real session, and what the tick types into it starts a turn that ends with the
+   same words. The tick's own questions of `claude -p` are answered without a model, and the
+   usage figures it reads are the trial's own, at nothing used. What each stand-in did goes to
+   `events.jsonl`; a stand-in that could not finish says why on its screen and in
+   `events.jsonl`, and the tick names it as it names any idle session.
 5. It stops when the time is up or no ticket is left open, reads what GitHub holds about the
    run, and writes `report.md` and `report.json` into its folder. Each tick's own output is
-   kept in `ticks/`.
+   kept in `ticks/`. When GitHub cannot be read at the end, the run says so and exits 2 with
+   its notes kept: `shipline load-trial report <folder>` reads GitHub again and writes the
+   report.
 
 The sessions still running at the end are stopped with `shipline --repo <checkout> session
 stop <name>` (`session list` names them). The repository is deleted by hand once the report
@@ -100,7 +111,8 @@ GitHub API calls, under the machine's budget:
 
 Opening the tickets takes `--tickets` times `--open-seconds`: 10 minutes for 200. GitHub limits
 the content an account creates (about 80 a minute and 500 an hour), so a shorter spacing, or
-many tickets, can be throttled; the trial waits and tries again.
+many tickets, can be throttled; the trial waits and tries again, after looking for a pull
+request of that branch first, since a creation that answered with an error may have been made.
 
 CI minutes: each ticket runs the quick CI when it is marked ready, the gate runs it again on its
 merge line, and `main` runs its planner and result after each merge. GitHub bills each job by
@@ -115,8 +127,9 @@ to 2,000. A private repository spends the account's Actions minutes; a public on
   the tickets still waiting at the end. A long time here with few tickets started points at the
   merge line, not the starts.
 - **Starts**: tickets started (labelled by the tick), workers and reviewers started, each an
-  hour, and why starts waited, counted from the lines the ticks printed (numbers that change
-  from tick to tick are shown as `N`).
+  hour, and why starts waited: each ticket's reason as the tick wrote it to `start-status.json`
+  on the ticks that wrote it, and the sessions that could not start, as the ticks printed them
+  (numbers that change from tick to tick are shown as `N`).
 - **Ticks**: how many ran and failed, why they failed (the last line each wrote to standard
   error), and how long they took. A tick that ran for 15 minutes was ended and counts as failed.
 - **Merge window**: how many members of the merge line the gate tested at once, lowest and
@@ -124,11 +137,16 @@ to 2,000. A private repository spends the account's Actions minutes; a public on
   kept failing.
 - **GitHub API calls an hour**, by caller, as the machine's GitHub budget counted them, and how
   many calls were throttled.
-- **CI**: runs for the run's merges, and runs per merge. More than about three runs per merge
-  means the gate rebuilt its merge line often.
+- **CI**: runs for the run's merges, and runs per merge. Runs that were skipped, as a draft's
+  are, are named apart and not counted. A ticket that merged first time takes about two runs:
+  its own when it was marked ready, and `main`'s after its merge, with the gate's runs of its
+  merge line besides. Well above that means the gate rebuilt its merge line often.
 - **Target**: `pass` when the merges an hour met it; `fail` names what held them back: starts
-  under the target (with their most frequent reason), workers, reviewers or the merge line that
-  passed on fewer tickets than they were given, failed ticks, and GitHub's throttling.
+  under the target (with their most frequent reason); workers, reviewers or the merge line
+  that still held tickets at the end for longer than their part takes (the stand-ins' minutes
+  and two ticks, and for a reviewer or the merge line half an hour more for CI); failed ticks;
+  and GitHub's throttling.
 
 `run` and `report` exit 0 on a pass or without a target, 1 on a fail, and 2 when the trial was
-refused (a repository that is not a trial's, a checkout with changes of its own).
+refused (a repository that is not a trial's, a checkout with changes of its own, options it
+cannot run with) or GitHub could not be read at its end.
