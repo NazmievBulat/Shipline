@@ -407,8 +407,23 @@ def test_nothing_moves_unless_the_program_is_auto(workflow: Workflow, notes: Pat
     assert done[0] == 0, done[2]
     assert (notes / "cloud-7").exists()
     assert not workflow.calls("gh api -X PATCH")
-    # The ceiling is measured all the same.
-    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 1
+    # Only `auto` measures the cloud's room.
+    assert not (notes / "cloud-ceiling.json").exists()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_other_programs_leave_the_records_as_they_are(
+    workflow: Workflow, notes: Path, program: str
+) -> None:
+    head = workflow.add_pull_request(7)
+    path = _keep(notes, 7, _worker(_NOW, launch_head=head))
+    kept = path.read_text()
+
+    done = _watch(workflow, _snapshot(workflow, {7: _pull(head=_PUSHED)}), _NOW + 30 * _MINUTE, program)
+
+    assert done[0] == 0, done[2]
+    assert path.read_text() == kept
+    assert not (notes / "cloud-ceiling.json").exists()
 
 
 def test_a_failed_description_edit_keeps_the_record_for_the_next_tick(

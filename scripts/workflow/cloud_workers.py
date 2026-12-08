@@ -1229,6 +1229,21 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
     pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
     failed = 0
+    if program != "auto":
+        # Only `auto` measures the cloud's room. A cloud reviewer it started still ends, and a
+        # ceiling it kept is no longer shown.
+        for path in _records(notes):
+            try:
+                _review_done(notes, path, json.loads(path.read_text()), pulls.get(path.name.removeprefix("cloud-")))
+            except Limited:
+                return failed
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                print(f"{path.name}: cannot look at its end: {error}", file=sys.stderr)
+                failed = 1
+        state = _ceiling_state(notes)
+        if isinstance(state, dict) and state and state.get("program") != program:
+            _write(notes / CEILING, {**state, "program": program})
+        return failed
     looked: list[tuple[Path, dict[str, object], dict[str, object] | None]] = []
     for path in _records(notes):
         number = path.name.removeprefix("cloud-")
@@ -1270,7 +1285,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     for path, record, pull in looked:
         try:
             _write(path, record)
-            if _review_done(notes, path, record, pull) or program != "auto":
+            if _review_done(notes, path, record, pull):
                 continue
             # Reports the poll could not read yet may be the life or the change looked for.
             if pull is None or path.with_suffix(".unread").exists():
