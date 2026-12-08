@@ -106,7 +106,9 @@ def answer(args, cwd, env, out, err):
                 train.write_text(json.dumps(line))
             (state / "github.json").write_text(json.dumps(data))
     elif (args[:2] == ["pr", "list"]
-          and "--state" in args and "--jq" not in args and "--base" not in args):
+          and "--state" in args and "--jq" not in args and "--base" not in args) or (
+          args[:2] == ["api", "graphql"] and args[3:4]
+          and args[3].startswith("query=fragment pr on PullRequest{")):
         # Both bulk and individual reads describe the same GitHub state. Keep ordinary
         # tickets from the harness listing alongside the gate fixture's richer members.
         members = {}
@@ -128,7 +130,31 @@ def answer(args, cwd, env, out, err):
         for member in members.values():
             for check in member["statusCheckRollup"]:
                 check.setdefault("__typename", "StatusContext" if "state" in check else "CheckRun")
-        print(json.dumps([p for p in members.values() if p["state"] == "OPEN"]))
+        listed = [p for p in members.values() if p["state"] == "OPEN"]
+        if args[0] == "pr":
+            print(json.dumps(listed))
+        else:
+            # A page of the tick's snapshot (`tick_snapshot.py`): the same pull requests as
+            # GitHub's GraphQL gives them, `limit` of them after the cursor.
+            fields = dict(word.split("=", 1) for flag, word in zip(args[2::2], args[3::2])
+                          if flag in ("-f", "-F"))
+            after, limit = int(fields.get("endCursor", 0)), int(fields["limit"])
+            def check(given):
+                if given["__typename"] == "CheckRun":
+                    return {"__typename": "CheckRun", "checkSuite": {"workflowRun": {
+                        "workflow": {"name": given.get("workflowName")}}}, **{
+                        key: given.get(key) for key in (
+                            "name", "status", "conclusion", "startedAt", "completedAt",
+                            "detailsUrl")}}
+                return {"__typename": given["__typename"], "createdAt": given.get("startedAt"),
+                        **{key: given.get(key) for key in ("context", "state", "targetUrl")}}
+            nodes = [{**pull, "labels": {"nodes": pull["labels"]},
+                      "statusCheckRollup": {"nodes": [{"commit": {"statusCheckRollup": {
+                          "contexts": {"nodes": [check(c) for c in pull["statusCheckRollup"]]}}}}]}}
+                     for pull in listed[after:after + limit]]
+            print(json.dumps({"data": {"repository": {"pullRequests": {"nodes": nodes,
+                "pageInfo": {"hasNextPage": len(listed) > after + limit,
+                             "endCursor": str(after + limit)}}}}}))
     elif data.get("driver_mode") and args[:2] == ["pr", "list"] and "--base" in args:
         base = args[args.index("--base") + 1]
         print(json.dumps([{"number": int(n)} for n, p in data["pulls"].items()

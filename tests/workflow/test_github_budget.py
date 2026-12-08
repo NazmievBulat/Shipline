@@ -1171,10 +1171,19 @@ if arguments == ['pr', 'list', '--state', 'open', '--limit', '1000', '--json', F
     sys.exit(0)
 assert arguments[:2] == ['api', 'graphql'], arguments
 fields = {}
+headers = []
 for flag, value in zip(arguments[2::2], arguments[3::2]):
+    if flag == '-H':
+        headers.append(value)
+        continue
     assert flag in ('-f', '-F'), arguments
     key, _, value = value.partition('=')
     fields[key] = (flag, value)
+# The headers gh's own GraphQL client sends.
+assert headers == [
+    'Accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview',
+    'GraphQL-Features: merge_queue',
+], headers
 query = fields.pop('query')[1]
 assert '\\n' not in query
 for wanted in ('states: [OPEN]', 'orderBy: {field: CREATED_AT, direction: DESC}', 'first: $limit',
@@ -1210,6 +1219,10 @@ if step == 'throttle':
     print('* Request took 1ms', file=sys.stderr)
     print('gh: You have exceeded a secondary rate limit.', file=sys.stderr)
     sys.exit(1)
+if step == 'malformed':
+    print(json.dumps({'data': {'repository': {'pullRequests': {
+        'nodes': ['not a pull request'], 'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}))
+    sys.exit(0)
 if step.startswith('slow:'):
     time.sleep(float(step.removeprefix('slow:')))
 nodes = pulls[start:start + size]
@@ -1378,34 +1391,112 @@ def test_a_page_that_fails_once_is_tried_again(paged: Path) -> None:
 def test_a_slow_page_beyond_the_timeout_is_retried(
     paged: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    single = _pulls(paged, 120, **{"50": ["slow:5"]})
+    single = _pulls(paged, 120, **{"50": ["slow:20"]})
     snapshot = _snapshot_module(monkeypatch)
-    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 1)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
 
     snapshot.create(paged / "pulls-snapshot.json")
 
     assert json.loads((paged / "pulls-snapshot.json").read_text()) == single
-    assert _asks(paged) == [0, 50, 50, 100]
+    assert _asks(paged).count(50) == 2
 
 
 def test_a_page_that_times_out_twice_says_so_once_with_the_reason(
     paged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _pulls(paged, 120, **{"50": ["slow:5", "slow:5"]})
+    _pulls(paged, 120, **{"50": ["slow:20", "slow:20"]})
     snapshot = _snapshot_module(monkeypatch)
-    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 1)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
     step = paged / "step-error"
     monkeypatch.setenv("WORKFLOW_STEP_ERROR", str(step))
 
     assert snapshot.main(["create", str(paged / "pulls-snapshot.json")]) == 1
 
-    line = "cannot list the pull requests: timeout: page 2 took over 1 s twice"
+    line = "cannot list the pull requests: timeout: page 2 took over 3 s twice"
     assert capsys.readouterr().err == line + "\n"
     # The tick's error for this step, which the wake names when the tick keeps failing.
     assert step.read_text() == line + "\n"
     assert step.stat().st_mode & 0o077 == 0
     assert not (paged / "pulls-snapshot.json").exists()
-    assert _asks(paged) == [0, 50, 50]
+    assert _asks(paged).count(50) == 2
+    assert 100 not in _asks(paged)
+
+
+def test_the_whole_list_has_a_deadline_of_its_own(
+    paged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Each page inside its own timeout, but not the three of them inside the list's.
+    _pulls(paged, 120, **{start: ["slow:1.5"] for start in ("0", "50", "100")})
+    snapshot = _snapshot_module(monkeypatch)
+    monkeypatch.setattr(snapshot, "PAGE_SECONDS", 3)
+    monkeypatch.setattr(snapshot, "LIST_SECONDS", 2.5)
+
+    assert snapshot.main(["create", str(paged / "pulls-snapshot.json")]) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith("cannot list the pull requests: timeout: "), err
+    assert not (paged / "pulls-snapshot.json").exists()
+
+
+def test_an_answer_that_holds_no_pull_requests_is_a_github_error(paged: Path) -> None:
+    _pulls(paged, 20, **{"0": ["malformed", "malformed"]})
+
+    done = _create(paged)
+
+    assert done.returncode == 1
+    assert done.stderr == (
+        "cannot list the pull requests: GitHub error: page 1 failed twice: "
+        "no pull requests in the answer\n"
+    )
+
+
+def test_checks_are_exported_as_gh_s_own_test_expects(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The input and output of gh 2.89's `api/export_pr_test.go`, case "status checks".
+    snapshot = _snapshot_module(monkeypatch)
+    node = {
+        "number": 1, "isDraft": False, "baseRefName": "main", "headRefOid": "a" * 40,
+        "headRefName": "example", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        "state": "OPEN", "body": "", "labels": {"nodes": [], "totalCount": 0},
+        "statusCheckRollup": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+            {
+                "__typename": "CheckRun",
+                "name": "mycheck",
+                "checkSuite": {"workflowRun": {"workflow": {"name": "myworkflow"}}},
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2020-08-31T15:44:24+02:00",
+                "completedAt": "2020-08-31T15:45:24+02:00",
+                "detailsUrl": "http://example.com/details",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "mycontext",
+                "state": "SUCCESS",
+                "createdAt": "2020-08-31T15:44:24+02:00",
+                "targetUrl": "http://example.com/details",
+            },
+        ]}}}}]},
+    }
+
+    assert snapshot.exported(node)["statusCheckRollup"] == [
+        {
+            "__typename": "CheckRun",
+            "name": "mycheck",
+            "workflowName": "myworkflow",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2020-08-31T15:44:24+02:00",
+            "completedAt": "2020-08-31T15:45:24+02:00",
+            "detailsUrl": "http://example.com/details",
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "mycontext",
+            "state": "SUCCESS",
+            "startedAt": "2020-08-31T15:44:24+02:00",
+            "targetUrl": "http://example.com/details",
+        },
+    ]
 
 
 def test_a_github_error_twice_gives_up_with_github_s_message(paged: Path) -> None:

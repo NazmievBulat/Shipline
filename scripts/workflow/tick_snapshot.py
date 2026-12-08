@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,16 @@ FIELDS = "number,isDraft,baseRefName,headRefOid,headRefName,statusCheckRollup,me
 # Pull requests a page; gh asks for 100. 210 of them took 13 to 15 s.
 PAGE = 50
 PAGE_SECONDS = 30
+# The whole list, retries included: a second listing runs under the decisions' lock, which
+# `decide` waits for no longer than 300 s.
+LIST_SECONDS = 120
 # As many as `gh pr list --limit 1000` gave.
 LIMIT = 1000
+# What gh's own GraphQL client sends: `mergeStateStatus` is of the merge-info preview.
+HEADERS = (
+    "Accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview",
+    "GraphQL-Features: merge_queue",
+)
 # What gh asks for these fields (`api/query_builder.go`), on one line.
 _ASKED = {
     "labels": "labels(first:100){nodes{id,name,description,color},totalCount}",
@@ -107,19 +116,27 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-def _page(number: int, size: int, after: str | None) -> dict[str, Any]:
+def _page(
+    number: int, size: int, after: str | None, deadline: float
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The pull requests of one page, exported, and the cursor of the next page, if any."""
     arguments = ["api", "graphql", "-f", f"query={QUERY}", "-F", "owner={owner}"]
     arguments += ["-F", "repo={repo}", "-F", f"limit={size}"]
     if after is not None:
         # Raw: a cursor is never a number, a file or a placeholder.
         arguments += ["-f", f"endCursor={after}"]
+    for header in HEADERS:
+        arguments += ["-H", header]
     failure = ""
     # A rate limit is not tried again: the budget holds the pause, and Limited says so.
     for _ in range(2):
+        seconds = min(PAGE_SECONDS, deadline - time.monotonic())
+        if seconds <= 0:
+            raise Unlisted(f"timeout: the list took over {LIST_SECONDS:g} s, at page {number}")
         try:
-            done = call("tick", *arguments, timeout=PAGE_SECONDS)
+            done = call("tick", *arguments, timeout=seconds)
         except subprocess.TimeoutExpired:
-            failure = f"timeout: page {number} took over {PAGE_SECONDS:g} s twice"
+            failure = f"timeout: page {number} took over {seconds:g} s twice"
             continue
         if done.returncode:
             message = _first_line(done.stderr) or f"gh exited with status {done.returncode}"
@@ -128,37 +145,40 @@ def _page(number: int, size: int, after: str | None) -> dict[str, Any]:
         try:
             page = json.loads(done.stdout)["data"]["repository"]["pullRequests"]
             more = page["pageInfo"]["hasNextPage"]
-            if not isinstance(page["nodes"], list) or (
-                more and not isinstance(page["pageInfo"]["endCursor"], str)
-            ):
+            cursor = page["pageInfo"]["endCursor"]
+            if more and not isinstance(cursor, str):
                 raise TypeError
-        except (ValueError, TypeError, KeyError):
+            # gh leaves out a node GitHub gives as null; one of another kind is no pull request.
+            pulls = [exported(node) for node in page["nodes"] if node is not None]
+            if not all(isinstance(pull["number"], int) for pull in pulls):
+                raise TypeError
+        except (ValueError, TypeError, KeyError, AttributeError):
             failure = f"GitHub error: page {number} failed twice: no pull requests in the answer"
             continue
-        return page
+        return pulls, cursor if more else None
     raise Unlisted(failure)
 
 
 def listed() -> list[dict[str, Any]]:
     """The open pull requests, newest first, as `gh pr list --limit 1000` gives them."""
+    deadline = time.monotonic() + LIST_SECONDS
     pulls: list[dict[str, Any]] = []
     seen: set[int] = set()
     after = None
-    number = 0
-    while len(pulls) < LIMIT:
-        number += 1
-        page = _page(number, min(PAGE, LIMIT - len(pulls)), after)
-        for node in page["nodes"]:
+    # One more page than the limit needs, for the pull requests a page repeats; no more, should
+    # GitHub keep saying there is a next page.
+    for number in range(1, LIMIT // PAGE + 2):
+        page, after = _page(number, min(PAGE, LIMIT - len(pulls)), after, deadline)
+        for pull in page:
             # gh leaves out a pull request a page repeats.
-            if not node or node["number"] in seen:
+            if pull["number"] in seen:
                 continue
-            seen.add(node["number"])
-            pulls.append(exported(node))
+            seen.add(pull["number"])
+            pulls.append(pull)
             if len(pulls) == LIMIT:
-                break
-        if not page["pageInfo"]["hasNextPage"]:
+                return pulls
+        if after is None:
             break
-        after = page["pageInfo"]["endCursor"]
     return pulls
 
 

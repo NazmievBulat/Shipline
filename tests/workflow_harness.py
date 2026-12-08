@@ -167,11 +167,17 @@ if [[ "$1 $2 $3" == "api graphql -f" && $4 == "query=fragment pr on PullRequest{
   [ "$5 $6 $7 $8 $9" = "-F owner={owner} -F repo={repo} -F" ] || exit 1
   [[ ${10} =~ ^limit=([0-9]+)$ ]] || exit 1
   limit=${BASH_REMATCH[1]}
+  shift 10
   after=0
-  if (($# > 10)); then
-    [[ $# == 12 && ${11} == -f && ${12} =~ ^endCursor=([0-9]+)$ ]] || exit 1
+  if [[ ${1:-} == -f ]]; then
+    [[ $2 =~ ^endCursor=([0-9]+)$ ]] || exit 1
     after=${BASH_REMATCH[1]}
+    shift 2
   fi
+  # The headers gh's own GraphQL client sends.
+  [[ $# == 4 && "$1 $3 $4" == "-H -H GraphQL-Features: merge_queue" &&
+    $2 == "Accept: application/vnd.github.merge-info-preview+json, application/vnd.github.nebula-preview" ]] ||
+    exit 1
   if [ -e "@STATE@/fail-gh-list" ]; then
     echo "gh: Something went wrong while executing your query." >&2
     exit 1
