@@ -65,11 +65,17 @@ finished trial again, against another target.
    trial's repository; a quick CI (`.github/workflows/ci.yml`) with the planner, test and
    result checks the merge gate reads, its test job a `sleep`; a `shipline.json` with the
    session prefix `trial`; and an `AGENTS.md`.
-2. It opens the tickets: the run's shared files go to `main`, each ticket gets a branch of one
+2. It closes the tickets an earlier run left open (pull requests from `ticket/trial-…`
+   branches, unmerged; their branches stay): the tick would start them first and they would
+   take this run's sessions and merge line. So only one trial runs on a repository at a time.
+   It then opens its own: the run's shared files go to `main`, each ticket gets a branch of one
    empty commit and a draft pull request without the label `workflow`, its file under a
    `Files` heading. A shared ticket changes one line of its own in a shared file, between
    lines no ticket changes, so two of them never conflict, yet the tick holds the second back
-   while the first is open, as it holds any two tickets that change one file.
+   while the first is open, as it holds any two tickets that change one file. Each ticket is
+   noted in `trial.json` as it opens: a stop (Ctrl-C) while they open still writes a report of
+   those opened, and a refusal (GitHub's limit on creating content, past three tries) exits 2
+   with them named, for `shipline load-trial report <folder>`.
 3. It runs `shipline tick` on the checkout every `--tick-seconds`, with the version of
    Shipline it started with pinned (`SHIPLINE_PIN`) and its stand-in first on the PATH as
    `claude`. The tick starts the tickets at its own pace, starts the sessions, and merges
@@ -85,7 +91,10 @@ finished trial again, against another target.
    turn through the same `shipline notify` hooks Claude Code runs, so the tick finds it idle as
    it finds a real session, and what the tick types into it starts a turn that ends with the
    same words. The tick's own questions of `claude -p` are answered without a model, and the
-   usage figures it reads are the trial's own, at nothing used. What each stand-in did goes to
+   usage figures it reads are the trial's own, at nothing used, marked fixed so that `usage`
+   takes them however long a tick runs; the tick gets no Claude sign-in
+   (`WORKFLOW_CREDENTIALS` names nothing), so it never reaches the owner's account. What each
+   stand-in did goes to
    `events.jsonl`; a stand-in that could not finish says why on its screen and in
    `events.jsonl`, and the tick names it as it names any idle session.
 5. It stops when the time is up or no ticket is left open, reads what GitHub holds about the
@@ -100,7 +109,8 @@ is read.
 
 ## What it costs
 
-No model usage: nothing the trial starts calls a model.
+No model usage: nothing the trial starts calls a model, and nothing reads the owner's
+Anthropic account.
 
 GitHub API calls, under the machine's budget:
 
@@ -146,8 +156,11 @@ to 2,000. A private repository spends the account's Actions minutes; a public on
   under the target (with their most frequent reason); workers, reviewers or the merge line
   that still held tickets at the end for longer than their part takes (the stand-ins' minutes
   and two ticks, and for a reviewer or the merge line half an hour more for CI); failed ticks;
-  and GitHub's throttling.
+  and GitHub's throttling. A run cut short (stopped by hand, killed, or stopped while its
+  tickets opened) never passes: only one that kept to its time or merged every ticket can.
+  Starts count only this run's tickets.
 
 `run` and `report` exit 0 on a pass or without a target, 1 on a fail, and 2 when the trial was
 refused (a repository that is not a trial's, a checkout with changes of its own, options it
-cannot run with) or GitHub could not be read at its end.
+cannot run with), GitHub refused its tickets while they opened, or GitHub could not be read at
+its end.

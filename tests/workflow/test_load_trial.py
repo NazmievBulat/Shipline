@@ -160,7 +160,8 @@ with (ROOT / "github.lock").open("a") as lock:
                 if owner == REPOSITORY.split("/")[0] and pull["head"]["ref"] == branch])
     if where == ["pulls"]:
         wanted = query.get("state", "open")
-        if wanted == "open" and (ROOT / "fail-open-list").exists():
+        # Once the run's tickets are open: the run reads them before, for an earlier run's.
+        if wanted == "open" and (ROOT / "fail-open-list").exists() and state["pulls"]:
             answer(None, 1, "HTTP 502: Bad Gateway")
         pulls = [pull for pull in state["pulls"].values()
                  if wanted == "all" or pull["state"] == wanted]
@@ -168,6 +169,10 @@ with (ROOT / "github.lock").open("a") as lock:
         size = int(query.get("per_page", 30))
         page = int(query.get("page", 1))
         answer(pulls[(page - 1) * size: page * size])
+    if where[:1] == ["pulls"] and len(where) == 2 and method == "PATCH":
+        state["pulls"][where[1]]["state"] = fields["state"]
+        save()
+        answer(state["pulls"][where[1]])
     if where[:1] == ["pulls"] and len(where) == 2:
         pull = dict(state["pulls"][where[1]])
         pull["head"] = {**pull["head"], "sha": head(pull["head"]["ref"])}
@@ -532,9 +537,12 @@ def test_ready_to_merged_has_its_median_and_worst_and_names_what_still_waits() -
 
 def test_starts_an_hour_and_why_starts_waited() -> None:
     rows = events(
+        (-60, "ticket-opened", {"number": 1, "shared": True}),
+        (-60, "ticket-opened", {"number": 2, "shared": True}),
         (0, "tick", {"exit": 0, "seconds": 2, "started": [1], "waits": ["2 waits: shares shared/x with 1"]}),
         (180, "tick", {"exit": 0, "seconds": 2, "started": [], "waits": ["2 waits: shares shared/x with 1"]}),
-        (360, "tick", {"exit": 0, "seconds": 2, "started": [2],
+        # 7 is an earlier run's ticket: none of this run's starts.
+        (360, "tick", {"exit": 0, "seconds": 2, "started": [2, 7],
                        "waits": ["the 5-hour usage window could not be read; the next tick tries this start again"]}),
         (200, "worker-started", {"number": 1}),
         (500, "worker-started", {"number": 2}),
@@ -661,6 +669,32 @@ def test_a_stage_with_work_still_inside_its_own_time_is_not_named() -> None:
     held = line.split("held back by: ", 1)[1]
     assert held.startswith("starts (3.0 tickets started an hour)")
     assert "workers" not in held and "reviewers" not in held and "merge line" not in held
+
+
+def test_a_trial_stopped_while_its_tickets_opened_reports_them_and_passes_nothing(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "trial"
+    folder.mkdir()
+    opening = START - 30
+    rows = events(*[(-30 + n, "ticket-opened", {"number": n, "shared": False}) for n in (1, 2, 3)])
+    (folder / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    load_trial.write_settings(folder, {
+        "repository": REPOSITORY, "opening": opening, "end": START, "hours": 2,
+        "ended": "stopped by hand while its tickets opened", "tick_seconds": 180,
+        "tickets": {str(n): {"index": n} for n in (1, 2, 3)},
+    })
+    load_trial._write_json(folder / "collected.json", {
+        "pulls": [{"number": n, "merged_at": None} for n in (1, 2, 3)], "runs": [], "requests": []})
+
+    code = load_trial.report(folder, 0.1)
+
+    assert code == 1
+    numbers = json.loads((folder / "report.json").read_text())
+    assert numbers["tickets"] == 3 and numbers["merges"] == 0
+    text = (folder / "report.md").read_text()
+    assert "ended: stopped by hand while its tickets opened" in text
+    assert "only a run that kept to its time or merged every ticket can pass" in text
 
 
 def test_the_written_report_has_every_part(tmp_path: Path) -> None:
@@ -1013,6 +1047,33 @@ def test_the_trial_s_tick_reads_no_configuration_or_repository_of_the_caller_s(s
     assert done.returncode == 0, done.stdout + done.stderr
     env = json.loads((setup.root / "tick-env.json").read_text())
     assert env["SHIPLINE_CONFIG"] is None and env["GH_REPO"] is None
+
+
+def test_a_run_closes_the_tickets_an_earlier_run_left_open_before_it_opens_its_own(
+    setup: Setup,
+) -> None:
+    (setup.root / "hold-starts").touch()
+    first = tiny_run(setup, "--hours", "0.0005")
+    assert first.returncode == 0, first.stdout + first.stderr
+    (setup.root / "hold-starts").unlink()
+    (setup.root / "trial").rename(setup.root / "first-trial")
+    github = setup.github()
+    # A pull request that is not a trial's ticket is left as it is.
+    github["pulls"]["99"] = {**github["pulls"]["1"], "number": 99, "head": {"ref": "feature"}}
+    (setup.root / "github.json").write_text(json.dumps(github))
+
+    second = tiny_run(setup, "--hours", "0.05")
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    pulls = setup.github()["pulls"]
+    assert all(pulls[str(n)]["state"] == "closed" and pulls[str(n)]["merged_at"] is None
+               for n in range(1, 11))
+    assert pulls["99"]["state"] == "open"
+    trial = setup.root / "trial"
+    closed = [row["number"] for row in load_trial.Events(trial).read()
+              if row["event"] == "earlier-ticket-closed"]
+    assert sorted(closed) == list(range(1, 11))
+    assert json.loads((trial / "report.json").read_text())["merges"] == 10
 
 
 def test_a_failing_tick_is_counted_and_the_run_goes_on(setup: Setup) -> None:
