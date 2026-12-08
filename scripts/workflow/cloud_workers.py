@@ -136,6 +136,18 @@ def _status(body: str) -> str:
     return "working"
 
 
+def _ended_by(body: str) -> str | None:
+    """The role whose end the report's last line names: a worker's `worker finished`, a
+    reviewer's `review finished` or `review sent back`; None for any other report."""
+    lines = _without_attribution(body).rstrip().splitlines()
+    last = lines[-1].strip().strip("*_") if lines else ""
+    if re.fullmatch(r"[*_]*worker finished[.!]?[*_]*", last, re.IGNORECASE):
+        return "worker"
+    if re.fullmatch(r"[*_]*review (?:finished|sent back)[.!]?[*_]*", last, re.IGNORECASE):
+        return "review"
+    return None
+
+
 def _address(path: Path, record: dict[str, object], url: str) -> None:
     record.update(url=url, status="working")
     # Keep provenance after completion removes the active reservation. A reviewer built nothing.
@@ -499,6 +511,14 @@ def _poll(notes: Path, scripts: Path) -> int:
                 if not _writes(comment, writers):
                     continue
                 body = comment["body"]
+                ended_by = _ended_by(body)
+                if ended_by is not None and ended_by != _role(record):
+                    # A worker and a reviewer share the marker and the pull request: the other
+                    # session's late end is neither this session's life nor its status.
+                    record["last_comment_id"] = comment["id"]
+                    _write(path, record)
+                    print(f"{path.name}: comment {comment['id']} ends another session's work")
+                    continue
                 status = _status(body)
                 at = _time(comment)
                 record.update(
@@ -850,7 +870,15 @@ def in_flight(record: dict[str, object], pull: dict[str, object] | None) -> bool
 
 def note_life(record: dict[str, object], pull: dict[str, object] | None, now: int) -> None:
     """Notes when the session first showed life, by its first report or its first push, and
-    when its pull request last changed head or draft state."""
+    when its pull request last changed head or draft state. A time kept ahead of the clock, one
+    set back since, is kept as now: it would hold the launch or the stall until the clock
+    caught up."""
+    for key in TIMES:
+        if type(record.get(key)) is int and int(str(record[key])) > now:
+            if key == "started_at":
+                # The minute the session's prompt names as its launch, for the moved line.
+                record.setdefault("launched_at", record[key])
+            record[key] = now
     head = pull.get("headRefOid") if pull else None
     if isinstance(head, str) and head:
         # A record from before launch heads were kept takes the first head it is seen with.
@@ -874,6 +902,19 @@ def note_life(record: dict[str, object], pull: dict[str, object] | None, now: in
         times.append(now)
     if times:
         record["life_at"] = min(times)
+
+
+# The times a record keeps.
+TIMES = (
+    "started_at",
+    "first_report_at",
+    "last_comment_at",
+    "answered_at",
+    "life_at",
+    "changed_at",
+    "round_at",
+    "queue_noted",
+)
 
 
 def waiting(record: dict[str, object], now: int) -> bool:
@@ -928,22 +969,28 @@ def update_ceiling(
     most = 2 * setting
     ceiling = _whole(kept.get("ceiling"))
     ceiling = setting if ceiling is None or ceiling < 1 else min(ceiling, most)
+    # Times kept ahead of the clock, one set back since, count as now: a change in the future
+    # would hold every rise, a launch in the future would count as of this hour for hours.
     changed = _whole(kept.get("changed_at"))
+    changed = None if changed is None else min(changed, now)
     launches: dict[str, dict[str, int | None]] = {}
     for launch in kept.get("launches") if isinstance(kept.get("launches"), list) else []:
-        if isinstance(launch, dict) and _whole(launch.get("started_at")) is not None:
+        started = _whole(launch.get("started_at")) if isinstance(launch, dict) else None
+        if started is not None:
+            life = _whole(launch.get("life_at"))
             key = f"{launch.get('name')} {launch['started_at']}"
             launches[key] = {
-                "started_at": launch["started_at"],
-                "life_at": _whole(launch.get("life_at")),
+                "started_at": min(started, now),
+                "life_at": None if life is None else min(life, now),
             }
     for name, record, _ in flights:
         started = _whole(record.get("started_at"))
         if not _launched(record) or started is None:
             continue
+        life = _whole(record.get("life_at"))
         launches[f"{name} {started}"] = {
-            "started_at": started,
-            "life_at": _whole(record.get("life_at")),
+            "started_at": min(started, now),
+            "life_at": None if life is None else min(life, now),
         }
     launches = {
         key: launch
@@ -1136,7 +1183,10 @@ def _move(
     started earlier, the record is kept as moved, and the wake is told once."""
     number = path.name.removeprefix("cloud-")
     started = int(str(record["started_at"]))
-    _set_body(notes, number, with_moved_line(_body(number), now))
+    # Never a minute before the launch the session was told, though the clock was set back since.
+    launched = record.get("launched_at")
+    at = max(now, launched) if type(launched) is int else now
+    _set_body(notes, number, with_moved_line(_body(number), at))
     line = f"moved {path.name} to the machine: {reason}"
     _stuck_note(notes, f"moved-{path.name}-{started}", line)
     record.update(moved_at=now, moved_because=reason, state=_state_of(pull))
@@ -1180,10 +1230,16 @@ def _handoff(number: str) -> str:
 
 
 def _review_done(
-    notes: Path, path: Path, record: dict[str, object], pull: dict[str, object] | None
+    notes: Path,
+    path: Path,
+    record: dict[str, object],
+    pull: dict[str, object] | None,
+    hand_off: bool = False,
 ) -> bool:
     """Ends a cloud reviewer's record once its round is through: a merge handed off, a stacked
-    pull request's head noted, or a send-back that gives the pull request to its worker."""
+    pull request's head noted, or a send-back that gives the pull request to its worker. A
+    merge to hand off is left for `handoffs` (True, the record kept) unless `hand_off`: the
+    handoff may take minutes and runs outside the lock of `decide`."""
     if _role(record) != "review":
         return False
     number = path.name.removeprefix("cloud-")
@@ -1196,13 +1252,16 @@ def _review_done(
             print(f"{path.name}: review sent back; the worker takes the pull request")
             return True
         return False
-    if status != "finished":
+    # Only a reviewer that published its round has a round to hand off.
+    if status != "finished" or not record.get("round_at"):
         return False
     if pull.get("baseRefName") != "main":
         # A reviewed stack member waits for its base, as a local reviewer's does.
         (notes / f"review-{number}.head").write_text(f"{pull.get('headRefOid')}\n")
         path.unlink()
         print(f"{path.name}: review finished; waits for its base")
+        return True
+    if not hand_off:
         return True
     try:
         refused = _handoff(number)
@@ -1313,7 +1372,25 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             failed = 1
     state["in_flight"] = _flights_now(notes, pulls)
     state["program"] = program
+    notes.mkdir(parents=True, exist_ok=True)
     _write(notes / CEILING, state)
+    return failed
+
+
+def _handoffs(notes: Path, snapshot: Path) -> int:
+    """The tick's handoffs of cloud reviewers whose passed round is through, after the lock of
+    `decide` is released: each may take minutes."""
+    pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
+    failed = 0
+    for path in _records(notes):
+        try:
+            record = json.loads(path.read_text())
+            _review_done(notes, path, record, pulls.get(path.name.removeprefix("cloud-")), True)
+        except Limited:
+            break
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"{path.name}: cannot hand off its review: {error}", file=sys.stderr)
+            failed = 1
     return failed
 
 
@@ -1355,14 +1432,15 @@ def main() -> int:
             "allowed",
             "wake",
             "watch",
+            "handoffs",
             "room",
             "route",
             "moved",
         ),
     )
     parser.add_argument("main", type=Path)
-    # For `wake`, `watch`, `room` and `route`, the tick's snapshot of the open pull requests
-    # (`tick_snapshot.py`) first.
+    # For `wake`, `watch`, `handoffs`, `room` and `route`, the tick's snapshot of the open pull
+    # requests (`tick_snapshot.py`) first.
     parser.add_argument("number", nargs="?")
     parser.add_argument("url", nargs="?")
     # `watch`: the worker program. `route`: the kind of start, whether Codex's screen routing
@@ -1378,10 +1456,12 @@ def main() -> int:
         return 0 if _allowed(Path(__file__).parent) else 1
     if args.command == "poll":
         return _poll(notes, Path(__file__).parent)
-    if args.command in ("watch", "room", "route"):
+    if args.command in ("watch", "handoffs", "room", "route"):
         if not args.number:
             parser.error("the tick's snapshot of the pull requests is required")
         snapshot = Path(args.number)
+        if args.command == "handoffs":
+            return _handoffs(notes, snapshot)
         if args.command == "watch":
             if not args.url:
                 parser.error("the worker program is required")
@@ -1466,7 +1546,14 @@ def main() -> int:
                 parser.error("cloud worker is already reserved")
             # A retried launch is a new launch: its life and its room are counted from now.
             record.update(status="starting", started_at=now, role=args.role)
-            for key in ("life_at", "queue_noted", "first_report_at", "seen_head", "seen_draft"):
+            for key in (
+                "life_at",
+                "queue_noted",
+                "first_report_at",
+                "seen_head",
+                "seen_draft",
+                "launched_at",
+            ):
                 record.pop(key, None)
             if re.fullmatch(r"[0-9a-f]{40}", args.head):
                 record["launch_head"] = args.head

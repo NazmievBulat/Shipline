@@ -4,6 +4,7 @@ ceiling and the moves, with stand-in records, pull request states and a movable 
 import importlib
 import json
 import shutil
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -342,6 +343,23 @@ def _watch(
     return done.returncode, done.stdout, done.stderr
 
 
+def _watch_and_hand_off(
+    workflow: Workflow, snapshot: Path, at: int, **env: str
+) -> tuple[int, str, str]:
+    """The tick's two passes: `watch` under the lock of decide, then `handoffs` after it."""
+    watched = _watch(workflow, snapshot, at)
+    if watched[0]:
+        return watched
+    done = workflow.run_python(
+        "cloud_workers.py",
+        "handoffs",
+        str(workflow.repo),
+        str(snapshot),
+        env={"WORKFLOW_NOW": str(at), "TZ": "UTC", **env},
+    )
+    return done.returncode, done.stdout, done.stderr
+
+
 def _keep(notes: Path, number: int, record: dict[str, object]) -> Path:
     path = notes / f"cloud-{number}"
     path.write_text(json.dumps(record) + "\n")
@@ -587,8 +605,13 @@ def test_a_finished_reviewer_of_a_pull_request_on_main_has_its_merge_handed_off(
     (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
     _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
     _handoff_stand_in(workflow)
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
 
-    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 600)
+    # The watch leaves the handoff to its own pass, outside the lock of decide.
+    assert _watch(workflow, snapshot, _NOW + 600)[0] == 0
+    assert workflow.calls("merge-when-current") == []
+    assert (notes / "cloud-7").exists()
+    done = _watch_and_hand_off(workflow, snapshot, _NOW + 600)
 
     assert done[0] == 0, done[2]
     # From the clean worktree of the pull request, at its published head.
@@ -604,10 +627,13 @@ def test_a_refused_handoff_is_named_once_and_leaves_the_round_to_a_fresh_reviewe
     workflow: Workflow, notes: Path
 ) -> None:
     head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
     _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
     _handoff_stand_in(workflow, refuse=True)
 
-    done = _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 600)
+    done = _watch_and_hand_off(
+        workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 600
+    )
 
     assert done[0] == 0, done[2]
     assert not (notes / "cloud-7").exists()
@@ -620,6 +646,7 @@ def test_a_handoff_that_takes_too_long_is_stopped_whole_and_tried_again(
     workflow: Workflow, notes: Path
 ) -> None:
     head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
     _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW, status="finished"))
     gate = workflow.script.parent / "merge-when-current"
     # The harness's own `sleep` returns at once.
@@ -629,16 +656,9 @@ def test_a_handoff_that_takes_too_long_is_stopped_whole_and_tried_again(
     )
     snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
 
-    done = workflow.run_python(
-        "cloud_workers.py",
-        "watch",
-        str(workflow.repo),
-        str(snapshot),
-        "auto",
-        env={"WORKFLOW_NOW": str(_NOW + 600), "TZ": "UTC", "WORKFLOW_HANDOFF_SECONDS": "1"},
-    )
+    done = _watch_and_hand_off(workflow, snapshot, _NOW + 600, WORKFLOW_HANDOFF_SECONDS="1")
 
-    assert done.returncode == 0, done.stderr
+    assert done[0] == 0, done[2]
     # Kept for the next tick's handoff: no fresh reviewer beside a late one.
     assert (notes / "cloud-7").exists()
     assert _stuck(notes) == [
@@ -1083,3 +1103,31 @@ def test_the_wake_shows_the_ceiling_with_the_number_in_flight(workflow: Workflow
     [message] = workflow.sent()
     assert "Cloud: 1 in flight, ceiling 20." in message
     assert "cloud-places" not in message
+
+
+# The line of the cloud's places that `session list` ends with is no session.
+
+_LISTED = "ticket-7  busy\ncloud-8  working  https://example.invalid  3 min\ncloud-places  1 in flight, ceiling 20\n"
+
+
+def test_the_metrics_do_not_count_the_cloud_places_as_a_session() -> None:
+    metrics = importlib.import_module("workflow_metrics")
+    assert metrics._states(_LISTED) == {"ticket-7": "busy", "cloud-8": "working"}
+
+
+def test_decide_does_not_count_the_cloud_places_as_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decisions = importlib.import_module("decisions")
+    listed = subprocess.CompletedProcess([], 0, stdout=_LISTED, stderr="")
+    monkeypatch.setattr(decisions.subprocess, "run", lambda *args, **kwargs: listed)
+    assert decisions.sessions() == {"ticket-7", "cloud-8"}
+
+
+def test_the_merge_driver_does_not_count_the_cloud_places_as_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = importlib.import_module("merge_driver")
+    listed = subprocess.CompletedProcess([], 0, stdout=_LISTED, stderr="")
+    monkeypatch.setattr(driver.gate, "command", lambda *args, **kwargs: listed)
+    assert driver._sessions() == {"7", "8"}

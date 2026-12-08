@@ -558,8 +558,10 @@ def test_the_lock_of_decide_is_not_held_while_a_cloud_reviewers_handoff_runs(
     )
     common = workflow.git("rev-parse", "--path-format=absolute", "--git-common-dir")
     gate = workflow.script.parent / "merge-when-current"
+    # The tick also asks the merge line for its state (`--train-status`); only a handoff counts.
     gate.write_text(
         "#!/bin/bash\n"
+        '[[ $1 == --handoff ]] || exit 0\n'
         f'if flock --nonblock "{common}/shipline-decide.lock" true; then w=free; else w=held; fi\n'
         f'echo "handoff with decide lock $w" >> "{workflow.state}/calls.log"\n'
     )
@@ -727,13 +729,8 @@ def test_a_clock_set_back_does_not_freeze_the_ceiling() -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param(
-            "watch",
-            marks=pytest.mark.xfail(
-                reason="observation, not counted: the bare command fails writing its ceiling, "
-                "but the tick makes the folder before it (the tick test below holds)"
-            ),
-        ),
+        # The bare command makes the folder for its ceiling too.
+        "watch",
         "room",
         "route",
         "moved",

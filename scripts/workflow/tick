@@ -1957,6 +1957,9 @@ if ((shadow == 0)); then
     echo "decide holds its lock; the cloud's room is looked at again next tick" >&2
   fi
   exec 5>&-
+  # A cloud reviewer's passed round goes to the merge line from a local worktree, which may take
+  # minutes: outside the lock of `decide`, as the panel is.
+  python3 -B "$here/cloud_workers.py" handoffs "$main" "$snapshot" 9>&- || tick_failed
 fi
 
 # A question to the owner marked `Owner only: no` gets its recommended reply once it has waited,
