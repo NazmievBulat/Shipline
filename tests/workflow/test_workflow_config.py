@@ -7,6 +7,7 @@ import importlib.util
 import fcntl
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,8 @@ _DEFAULTS = {
     "review": {"high_effort_paths": []},
     "answer_for_owner_after_minutes": 15,
     "cloud_wake_after_minutes": 30,
+    "cloud_sessions": 20,
+    "codex_workers": 8,
     # No hot paths, and the conflict reviewer of today.
     "hot_paths": [],
     "conflict_review": None,
@@ -499,6 +502,16 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     assert all(label.startswith("example-app-") for label in example["runner"]["labels"])
     assert example["machines"]
     assert example["hunts"]["areas"]
+
+
+@pytest.mark.parametrize("count", [0, 1, 1000])
+def test_the_cloud_and_codex_counts_are_whole_numbers(tmp_path: Path, count: int) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"cloud_sessions": count, "codex_workers": count})
+
+    config = workflow_config.load(repo)
+
+    assert (config.cloud_sessions, config.codex_workers) == (count, count)
 
 
 @pytest.mark.parametrize("minutes", [0, 45])
@@ -1111,6 +1124,15 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"cloud_wake_after_minutes": -1}', "cloud_wake_after_minutes"),
         ('{"cloud_wake_after_minutes": 1.5}', "cloud_wake_after_minutes"),
         ('{"cloud_wake_after_minutes": true}', "cloud_wake_after_minutes"),
+        ('{"cloud_sessions": "20"}', "cloud_sessions"),
+        ('{"cloud_sessions": -1}', "cloud_sessions"),
+        ('{"cloud_sessions": 1.5}', "cloud_sessions"),
+        ('{"cloud_sessions": true}', "cloud_sessions"),
+        ('{"cloud_sessions": 1001}', "cloud_sessions"),
+        ('{"codex_workers": "8"}', "codex_workers"),
+        ('{"codex_workers": -1}', "codex_workers"),
+        ('{"codex_workers": false}', "codex_workers"),
+        ('{"codex_workers": 1001}', "codex_workers"),
     ],
 )
 def test_a_file_that_cannot_be_read_is_refused_by_name(
@@ -1561,11 +1583,13 @@ def _texts_sent_to_models(workflow: Workflow, high: str = "priority:+high") -> d
 
 # The SHA-256 of each text as the scripts wrote it before they read `shipline.json`; the worker's
 # and the cloud worker's since they ask for the `Owner only:` line of a question to the owner, and
-# the cloud worker's since it is told never to end a turn to wait for an answer.
+# the cloud worker's since it is told never to end a turn to wait for an answer, and since it is
+# told to check every three minutes with one GitHub call per check and to stop when its ticket
+# moved to the machine after its launch, whose minute it is given.
 _TEXTS_BEFORE = {
     "worker": "325cbf877af37ce9da33010ca5fadb43199e42a93e78235e72d234068a61438c",
     # Since it tells a cloud worker to push as one, so its push runs CI's tests.
-    "cloud": "cd523614cb42d86a5f7b72324e18f0cd0aca26721968201015b5610c5db7252f",
+    "cloud": "f38cafb53f152bf8ae0b837f67065c1bcbc784a34488d17488549fee1f20e764",
     "review": "ea932fce613e8e9c075daa884a2adee29b64ee5610f1fcd922f27aa6cd39c49a",
     "wake": "af21558438c99d72e165c8fb8ab4febdd80204e43f532a399697b4131441d080",
 }
@@ -1585,6 +1609,14 @@ def test_with_the_defaults_the_texts_sent_to_models_are_as_before(workflow: Work
     field = f" shipline: {installed}."
     assert field in texts["wake"]
     texts["wake"] = texts["wake"].replace(field, "", 1)
+    # So is the minute of a cloud session's launch, which the description's moved line is
+    # compared with.
+    launched = re.search(
+        r"This session was launched at (\d{4}-\d\d-\d\d \d\d:\d\d) UTC\.", texts["cloud"]
+    )
+    assert launched
+    assert texts["cloud"].count(launched[1]) == 2
+    texts["cloud"] = texts["cloud"].replace(launched[1], "<launched>")
     hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in texts.items()}
     assert hashes == _TEXTS_BEFORE
 
@@ -2438,6 +2470,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
                              area_settings={"phone": {"FEATURE_EXAMPLE": "on"}})
     original["ticket_repository"] = "example-org/example-tool"
     original["session_prefix"] = "exampleapp"
+    original.update(cloud_sessions=20, codex_workers=8)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)

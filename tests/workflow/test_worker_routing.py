@@ -434,7 +434,7 @@ def test_a_recorded_program_keeps_the_screen_exclusions(
     assert _started(workflow) == "claude"
 
 
-_NO_PROGRAM = "worker-program-7 names no worker program (cloud, claude or codex); read as no record"
+_NO_PROGRAM = "worker-program-7 names no worker program (auto, cloud, claude or codex); read as no record"
 
 
 def _named(workflow: Workflow) -> list[str]:

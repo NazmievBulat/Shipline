@@ -1088,8 +1088,12 @@ installed=$(
 [[ $installed =~ ^[0-9a-f]+$ ]] || installed=unknown
 # The tick manages analysts and reports their analysis separately. Their sessions alone
 # give no reason for a check-in; a delivered check-in still lists every session below.
-compared_sessions=$(awk '$1 !~ /^analyst-/' <<<"$sessions")
-seen="sessions: $(sessions_line "$compared_sessions"); pull requests: $pulls; starts: $gate; shipline: $installed; tmp pressure: $tmp_warning"
+# The cloud's ceiling and the sessions in flight, which `session list` ends with, go on a part
+# of their own.
+listed_sessions=$(awk '$1 != "cloud-places"' <<<"$sessions")
+compared_sessions=$(awk '$1 !~ /^analyst-/' <<<"$listed_sessions")
+cloud_places=$(sed -n 's/^cloud-places  //p' <<<"$sessions")
+seen="sessions: $(sessions_line "$compared_sessions"); pull requests: $pulls; starts: $gate${cloud_places:+; cloud: $cloud_places}; shipline: $installed; tmp pressure: $tmp_warning"
 
 reason="every 20 minutes"
 ((${#resent[@]} == 0)) || reason="after a reset"
@@ -1200,7 +1204,7 @@ for line in "${refused_lines[@]}" "${lost_lines[@]}" "${stuck_lines[@]}" "${answ
   [[ $between_lines == *$'\n' ]] || between_lines=$'\n'
   between_lines+="$line"$'\n'
 done
-message="Wake check-in, $(date -d "@$NOW" '+%H:%M')${resent[*]:+, after a reset}. shipline: $installed. Usage: $usage.${resent[*]:+ Sent their instruction again: ${resent[*]}.} Sessions: $(sessions_line "$sessions"). Open pull requests: $pulls.${between_lines}Log: $LOG_SHOWN. Do what needs judgment by AGENTS.md, For the orchestrator session; start nothing above 85% of the 5-hour window unless it resets within the hour; never merge, never force-push, never edit code."
+message="Wake check-in, $(date -d "@$NOW" '+%H:%M')${resent[*]:+, after a reset}. shipline: $installed. Usage: $usage.${resent[*]:+ Sent their instruction again: ${resent[*]}.} Sessions: $(sessions_line "$listed_sessions").${cloud_places:+ Cloud: $cloud_places.} Open pull requests: $pulls.${between_lines}Log: $LOG_SHOWN. Do what needs judgment by AGENTS.md, For the orchestrator session; start nothing above 85% of the 5-hour window unless it resets within the hour; never merge, never force-push, never edit code."
 if ((${#judgment_lines[@]})); then
   message+=" Merge hand-backs for judgment: ${judgment_lines[*]}"
 fi
