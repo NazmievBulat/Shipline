@@ -268,6 +268,7 @@ installation folder, even if the checkout has a file of the same name.
 | `checks.web` | job | The web suite job name without its (k of n) shard suffix. | `"CI: web"` |
 | `cloud_pre_push.suites` | suites | Named cloud pre-push suites with select, run, workers and optional part and probe commands. | `{}` |
 | `cloud_sessions` | count | Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it. | `20` |
+| `cloud_starts_per_tick` | count | Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick. | `6` |
 | `cloud_wake_after_minutes` | minutes | Minutes without a push or report before a cloud worker is woken; 0 disables it. | `30` |
 | `codex_workers` | count | Codex workers the worker program auto runs on the machine at once. | `8` |
 | `commands.advisory_watch` | command | The command that detects an advisory service outage and checks whether the service answers again. | none |
@@ -299,7 +300,9 @@ installation folder, even if the checkout has a file of the same name.
 | `labels.workflow` | name | The label that starts a ticket. | `"workflow"` |
 | `machines` | machines | Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine. | `[]` |
 | `merge.scratch_prefix` | name | The beginning of scratch branch names for tested merge prefixes, ended by - or /. | `"workflow/merge-batch-"` |
+| `merge_fast_lane` | switch | Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off. | `true` |
 | `merge_train.queued_limit_minutes` | minutes | Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check. | `20` |
+| `merge_window` | window | How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch. | `4` |
 | `parity.known` | name | The expected differences file read by tools/parity; @install/ requires an installation folder. | none |
 | `parity.runner_tests` | name | The runner tests folder compared by tools/parity. | `"tests/runner"` |
 | `parity.workflow_tests` | name | The workflow tests folder compared by tools/parity. | `"tests/workflow"` |

@@ -1072,19 +1072,52 @@ def route(
         return codex if eligible else "wait"
     if codex_tight:
         return claude
-    if moved:
-        if eligible:
-            return codex
-        return "claude"
+    # For a ticket moved from the cloud, the builder is that of the round before the moved
+    # session (`builder`): a first round has none and goes as #124 moves it.
     if builder == "codex" and eligible:
         return codex
     if builder == "claude":
         return claude
+    if moved:
+        if eligible:
+            return codex
+        return "claude"
     if eligible and codex_running < codex_limit:
         return "codex"
     if free > 0:
         return "cloud"
     return "wait" if eligible else "claude"
+
+
+BUILT = ("codex-built", "claude-built", "cloud-built")
+
+
+def built_by(notes: Path, number: str) -> str:
+    """The program that built the ticket's last round, by the newest of its markers: claude
+    (local or in the cloud), codex, or "" before any. As the tick's `builder_of`."""
+    program, newest = "", None
+    for marker in BUILT:
+        try:
+            moment = (notes / f"{marker}-{number}").stat().st_mtime_ns
+        except OSError:
+            continue
+        if newest is None or moment > newest:
+            program, newest = marker.removesuffix("-built"), moment
+    return "claude" if program == "cloud" else program
+
+
+def builder(notes: Path, number: str, moved: bool) -> str:
+    """The builder a start of the ticket keeps. For a worker moved from the cloud it is the one
+    its launch found (`built_before`), as the moved session itself leaves `cloud-built-N` once
+    its address is known; "" when that launch was the first round."""
+    if not moved:
+        return built_by(notes, number)
+    found = [
+        record for _, record in _moved_records(notes, number)
+        if not record.get("spent") and _role(record) == "worker"
+    ]
+    before = found[-1].get("built_before") if found else None
+    return before if before in ("claude", "codex") else ""
 
 
 def _moved_records(notes: Path, number: str) -> list[tuple[Path, dict[str, object]]]:
@@ -1530,13 +1563,17 @@ def main() -> int:
                 "route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>"
                 " [<Claude tight 0|1> <Codex tight 0|1> <builder claude|codex|->]"
             )
-        number, kind, eligible, codex, claude_tight, codex_tight, builder = words
+        number, kind, eligible, codex, claude_tight, codex_tight, builder_word = words
         pull = pulls.get(number) or {}
         moved = moved_for(notes, number, pull.get("isDraft") is True)
+        if moved and kind == "worker":
+            given = builder(notes, number, True)
+        else:
+            given = builder_word.strip("-")
         print(
             route(
                 kind, eligible == "1", int(codex), config.codex_workers, free, moved,
-                claude_tight == "1", codex_tight == "1", builder.strip("-"),
+                claude_tight == "1", codex_tight == "1", given,
             )
         )
         return 0
@@ -1616,6 +1653,8 @@ def main() -> int:
                 record["round_before"] = max(
                     (found[0] for found in _rounds(args.number)), default=0
                 )
+            else:
+                record["built_before"] = built_by(notes, args.number)
             _write(path, record)
             return 0
         comments = _comments(args.number)
@@ -1633,6 +1672,10 @@ def main() -> int:
         if args.role == "review":
             # Its own round is one above every round published before it started.
             record["round_before"] = max((found[0] for found in _rounds(args.number)), default=0)
+        else:
+            # The round before this launch's: if the session moves to the machine, its fix round
+            # keeps that builder, as its own address leaves `cloud-built-N` (`builder`).
+            record["built_before"] = built_by(notes, args.number)
         # The caller holds the same per-ticket start lock as local sessions.
         with path.open("x") as stream:
             json.dump(record, stream)

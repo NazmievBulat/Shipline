@@ -111,6 +111,10 @@ _DEFAULTS = {
     "cloud_wake_after_minutes": 30,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "cloud_starts_per_tick": 6,
+    # The fast lane is on, and four prefixes are tested at once.
+    "merge_fast_lane": True,
+    "merge_window": 4,
     "tight_percent": 85,
     "weekly_tight_percent": 92,
     # No hot paths, and the conflict reviewer of today.
@@ -516,6 +520,14 @@ def test_the_cloud_and_codex_counts_are_whole_numbers(tmp_path: Path, count: int
     assert (config.cloud_sessions, config.codex_workers) == (count, count)
 
 
+@pytest.mark.parametrize("count", [0, 1, 1000])
+def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"cloud_starts_per_tick": count})
+
+    assert workflow_config.load(repo).cloud_starts_per_tick == count
+
+
 @pytest.mark.parametrize("percent", [0, 50, 100])
 def test_the_tight_lines_of_the_usage_switch_are_whole_per_cents(
     tmp_path: Path, percent: int
@@ -534,6 +546,22 @@ def test_the_cloud_wake_wait_is_a_whole_number_of_minutes(tmp_path: Path, minute
     _write(repo, {"cloud_wake_after_minutes": minutes})
 
     assert workflow_config.load(repo).cloud_wake_after_minutes == minutes
+
+
+@pytest.mark.parametrize(
+    ("given", "lane", "window"),
+    [({}, True, 4), ({"merge_fast_lane": False, "merge_window": 6}, False, 6)],
+)
+def test_the_fast_lane_and_the_merge_window_are_settings(
+    tmp_path: Path, given: dict[str, Any], lane: bool, window: int
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, given)
+
+    config = workflow_config.load(repo)
+
+    assert config.merge_fast_lane is lane
+    assert config.merge_window == window
 
 
 @pytest.mark.parametrize("paths", [["("], "^db/", [""], [3]])
@@ -1147,6 +1175,17 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"codex_workers": -1}', "codex_workers"),
         ('{"codex_workers": false}', "codex_workers"),
         ('{"codex_workers": 1001}', "codex_workers"),
+        ('{"cloud_starts_per_tick": "6"}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": -1}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": true}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": 1001}', "cloud_starts_per_tick"),
+        ('{"merge_fast_lane": "no"}', "merge_fast_lane"),
+        ('{"merge_fast_lane": 0}', "merge_fast_lane"),
+        ('{"merge_fast_lane": null}', "merge_fast_lane"),
+        ('{"merge_window": 0}', "merge_window"),
+        ('{"merge_window": "4"}', "merge_window"),
+        ('{"merge_window": 1.5}', "merge_window"),
+        ('{"merge_window": true}', "merge_window"),
         ('{"tight_percent": "85"}', "tight_percent"),
         ('{"tight_percent": -1}', "tight_percent"),
         ('{"tight_percent": 85.5}', "tight_percent"),
@@ -2491,9 +2530,10 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
                              area_settings={"phone": {"FEATURE_EXAMPLE": "on"}})
     original["ticket_repository"] = "example-org/example-tool"
     original["session_prefix"] = "exampleapp"
-    original.update(
-        cloud_sessions=20, codex_workers=8, tight_percent=85, weekly_tight_percent=92
-    )
+    original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
+    original["merge_fast_lane"] = True
+    original["merge_window"] = 4
+    original.update(tight_percent=85, weekly_tight_percent=92)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)

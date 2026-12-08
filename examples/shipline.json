@@ -40,6 +40,7 @@
     }
   },
   "cloud_sessions": 20,
+  "cloud_starts_per_tick": 6,
   "cloud_wake_after_minutes": 45,
   "codex_workers": 8,
   "commands": {
@@ -141,9 +142,11 @@
   "merge": {
     "scratch_prefix": "workflow/merge-batch-"
   },
+  "merge_fast_lane": true,
   "merge_train": {
     "queued_limit_minutes": 20
   },
+  "merge_window": 4,
   "parity": {
     "known": "tools/shipline/parity-known.txt",
     "runner_tests": "tools/runner/tests",

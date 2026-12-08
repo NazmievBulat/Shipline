@@ -65,6 +65,9 @@
 # So does the last change of the machine's runner balancer (the tick notes it from
 # `runner-balance.log`), once: `Runner balance, last change: <line>.`
 #
+# So do the merge gate's fast-lane merges since the last check-in delivered, counted once:
+# `Fast-lane merges since the last check-in: 3 (7, 8, 9).`
+#
 # An analysis the tick stopped (its analyst said "analysis finished", or its 40 minutes ran out)
 # is told once, at any hour and busy or not, tried again every 5 minutes until the message is
 # sent: `Workflow analysis day-<date> (report <link>): 1. <proposal>; 2. <proposal>.`, or that it
@@ -526,6 +529,24 @@ if [[ -d $metrics ]]; then
       metrics_lines+=("$line")
     fi
   done < <(find "$metrics" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
+fi
+# The merges the gate made in the fast lane (`merge_gate.py` notes each), counted once in the
+# next check-in that is delivered.
+fast_lane=$main/$SHIPLINE_STATE_FOLDER/fast-lane.pending
+fast_lane_files=()
+fast_lane_numbers=()
+if [[ -d $fast_lane ]]; then
+  while IFS= read -r -d '' event; do
+    if number=$(jq -er '.number | strings | select(test("^[0-9]+$"))' "$event"); then
+      fast_lane_files+=("$event")
+      fast_lane_numbers+=("$number")
+    fi
+  done < <(find "$fast_lane" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
+fi
+fast_lane_line=""
+if ((${#fast_lane_numbers[@]})); then
+  joined=$(printf '%s\n' "${fast_lane_numbers[@]}" | sort -n | paste -sd, - | sed 's/,/, /g')
+  fast_lane_line="Fast-lane merges since the last check-in: ${#fast_lane_numbers[@]} ($joined)."
 fi
 balance=$main/$SHIPLINE_STATE_FOLDER/runner-balance.pending
 balance_files=()
@@ -1183,6 +1204,7 @@ if ((${#resent[@]} == 0 && ${#handback_files[@]} == 0 && ${#cloud_files[@]} == 0
   fi
   if [[ -r $TOLD && $(<"$TOLD") == "$seen" ]] &&
       ((${#start_files[@]} == 0 && ${#metrics_files[@]} == 0 && ${#balance_files[@]} == 0 &&
+        ${#fast_lane_files[@]} == 0 &&
         ${#decision_events[@]} == 0 && ${#stalled_lines[@]} == 0)) && [[ -z $saved_line ]]; then
     log "  nothing changed since the last check-in; $name not told"
     exit "$failed"
@@ -1223,6 +1245,7 @@ fi
 for line in "${metrics_lines[@]}" "${analysis_lines[@]}" "${balance_lines[@]}"; do
   message+=" $line"
 done
+[[ -z $fast_lane_line ]] || message+=" $fast_lane_line"
 [[ -z $saved_line ]] || message+=$'\n'"$saved_line"
 if [[ -n $service_line ]]; then
   message+=" Package audit: $service_line; pushes wait for it, nothing was found wrong."
@@ -1269,7 +1292,7 @@ if send_to "$name" "$message"; then
     done
   done
   for event in "${cloud_files[@]}" "${start_files[@]}" "${metrics_files[@]}" "${analysis_files[@]}" \
-      "${balance_files[@]}"; do
+      "${balance_files[@]}" "${fast_lane_files[@]}"; do
     rm -f -- "$event"
   done
   if [[ -n $decision_cursor ]]; then

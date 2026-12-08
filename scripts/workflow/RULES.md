@@ -148,9 +148,9 @@ metrics count these cases with lost checks. A shadow tick changes none of this s
 The gate keeps the passed review while a matching, recent recovery cancellation or its
 published empty commit waits for GitHub's metadata; an unrelated or failed later attempt
 still reaches the ordinary failure handling.
-How many it tests, the window, starts at 4, grows by one after each
-merge and halves after a failed prefix, never below 1 and never above 4 (`WINDOW_CEILING` in
-`scripts/workflow/merge_gate.py`). A member merges as soon as its own prefix passed and every
+How many it tests, the window, starts at `merge_window` in `shipline.json` (4 by default), grows
+by one after each merge and halves after a failed prefix, never below 1 and never above
+`merge_window`. A member merges as soon as its own prefix passed and every
 member ahead of it merged; its squash must match its prefix's tree, and main inherits that
 prefix's green result. A first member whose own CI tested its merge with the current main
 merges by its own checks; any listed `checks.prefix_only` groups must first pass on its
@@ -219,6 +219,27 @@ on the pushed head, or lost on a run that did not pass, is refused and reported.
 wakes the first member's reviewer or audit for a lost check, once for each turn of the line,
 state of main and head, or drives its handoff, and the wake tells the orchestrator
 `lost check: <check> of run <id> on pull request N` at any hour, once per head.
+
+The fast lane: a pull request with a passed review on its head, every check green on that head
+and GitHub reporting it mergeable, whose CI tested its merge with an older main, merges as it
+is, without a refresh or a prefix and wherever it waits in the line, when none of main's
+commits since that main changed one of its files, no hot path is among its files or theirs,
+its merge needs nothing beyond its own CI (no whole suite of a `checks.prefix_only` group, no
+image checks), GitHub does not report it behind or blocked, and main's latest CI is green. Main pending only on the gate's own fast-lane
+squashes since its last green commit, none of them red, counts as green. The squash carries no
+`Workflow-Proof` line, so main's CI runs whole on it, as for any push the gate did not prove,
+and a red main stops every merge as before. Each tick, before the first member's turn, the
+tick drives each handed-off member behind it the same way, in the order of the line, so
+independent pull requests can merge in one tick; the others keep their places untouched. A
+fast-lane merge moves main under the first member, so before it a first member whose prefix
+passed merges first, and once the fast lane has overtaken the first member and it has had its
+turn since, the lane waits until it merges or leaves the front: a member on the usual path is
+overtaken in one tick at most. A
+member whose CI tested the current main keeps its place too, and merges at its turn with its
+proof. The gate's message names the fast lane, and the wake's
+check-in counts these merges. `"merge_fast_lane": false` in `shipline.json` turns it off. Any
+other pull request, one sharing a file with main's newer commits or touching a hot path
+included, takes the usual path.
 
 A stale run is refreshed by merging current main into the clean pull request worktree,
 clearing the ignored, untracked generated output listed in `refresh.clear_generated` in that
@@ -373,7 +394,9 @@ tickets stay with local Claude. A `cloud-built-N` marker keeps sent-back cloud t
 the cloud for fix rounds, with those same exclusions. Reviewers stay local, except under the
 worker program `auto` below.
 The tick starts no cloud worker above 85% of the 5-hour window unless it resets within an
-hour; unread usage waits too. Cloud starts do not wait for local memory or load.
+hour; unread usage waits too. Cloud starts do not wait for local memory or load, and the
+tick's own ticket starts that go to the cloud are paced by the cloud's room (see the
+orchestrator's rule on starting a draft ticket).
 
 Failed launches keep their reservation and are named once in the wake. A later tick retries
 only a launch confirmed not to have invoked Claude. For a missing View address after Claude
@@ -1181,9 +1204,19 @@ The orchestrator session does what needs judgment:
   (`hot_paths`) also waits while another ticket matching the same one runs, a pull request
   waiting in the merge train counting as running then, with or without a session; the wake
   says so as `<N> waits: hot path <path> with <M>`. It gets the label `workflow`,
-  and the worker starts as for any labelled draft. At most one a tick, and only when memory
-  and the load have been under the ceilings of `session start` for 10 minutes, nothing started
-  in the last 5, and the 5-hour usage window allows starts (as in the check-in rule below).
+  and the worker starts as for any labelled draft. A start on the machine goes at most one a
+  tick, and only when memory and the load have been under the ceilings of `session start` for
+  10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
+  the check-in rule below). A start that goes to the cloud (under `cloud`, or under `auto`
+  while the cloud has room, by the same routing as the worker start) waits for none of the
+  machine's ceilings and not for the 5 minutes: only for room in the cloud, as `auto` measures
+  it, and for the usage window. One tick makes several, up to the room left and at most
+  `cloud_starts_per_tick` of `shipline.json` (6 by default), in the same order; each started
+  ticket holds the later ones by its files and hot paths as a running one does, and a ticket
+  the machine holds does not hold a later one that goes to the cloud. A cloud start is no last
+  start for the machine. Until its worker starts it holds its place in the cloud; if that start
+  would go to the machine after all (the cloud filled, or its screen check changed), it waits
+  for the machine's pacing like any start on the machine, so at most one such a tick.
 - The files of a ticket are in `.local/workflow/files-N` of the main checkout, one path a
   line; `shipline ticket-files N` prints them. They are the diff's when the ticket
   has a real diff, the list under a `Files` heading of its description when it has one, and
@@ -1197,7 +1230,10 @@ The orchestrator session does what needs judgment:
   when asked, from `gh pr list --draft --json number,title,labels`, and starts one at once
   when he says so, with `shipline decide start N --owner "<his words>"`.
   The wake's check-in tells it what started and why the next one waits
-  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change,
+  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change:
+  how many the cloud started (`started 3 in the cloud: 608 (priority high), ...`) and why the
+  next cloud start waits (`611 waits: the cloud (6 cloud starts a tick at most)`, `(no room in
+  the cloud)` or `(the 5-hour usage window)`),
   and from the decision records each held ticket with its reason and age, and the answers
   given and starts refused since the last check-in.
 - A session listed as `limit` is stopped on the usage limit. It is reported as that, never as
