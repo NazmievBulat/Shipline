@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -11,9 +12,10 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import workflow_config
@@ -115,8 +117,10 @@ def _without_attribution(body: str) -> str:
 def _status(body: str) -> str:
     body = _without_attribution(body)
     last = body.rstrip().splitlines()[-1].strip().strip("*_")
-    if re.fullmatch(r"[*_]*worker finished[.!]?[*_]*", last, re.IGNORECASE):
+    if re.fullmatch(r"[*_]*(?:worker|review) finished[.!]?[*_]*", last, re.IGNORECASE):
         return "finished"
+    if re.fullmatch(r"[*_]*review sent back[.!]?[*_]*", last, re.IGNORECASE):
+        return "sent-back"
     if re.search(
         r"""\?[\s"”)]*$|\b(write|type|reply|say|answer|choose|recommend(?:ed|ation)?)\b\s*:?\s+"""
         r"""[*_]*("|'|“|`|[0-9]|(?-i:[A-Z])\b)""",
@@ -132,10 +136,23 @@ def _status(body: str) -> str:
     return "working"
 
 
+def _ended_by(body: str) -> str | None:
+    """The role whose end the report's last line names: a worker's `worker finished`, a
+    reviewer's `review finished` or `review sent back`; None for any other report."""
+    lines = _without_attribution(body).rstrip().splitlines()
+    last = lines[-1].strip().strip("*_") if lines else ""
+    if re.fullmatch(r"[*_]*worker finished[.!]?[*_]*", last, re.IGNORECASE):
+        return "worker"
+    if re.fullmatch(r"[*_]*review (?:finished|sent back)[.!]?[*_]*", last, re.IGNORECASE):
+        return "review"
+    return None
+
+
 def _address(path: Path, record: dict[str, object], url: str) -> None:
     record.update(url=url, status="working")
-    # Keep provenance after completion removes the active reservation.
-    (path.parent / path.name.replace("cloud-", "cloud-built-")).touch()
+    # Keep provenance after completion removes the active reservation. A reviewer built nothing.
+    if _role(record) == "worker":
+        (path.parent / path.name.replace("cloud-", "cloud-built-")).touch()
     _write(path, record)
 
 
@@ -149,7 +166,8 @@ def _recover(path: Path) -> None:
             return  # A manual start is still recording its result.
         record = json.loads(path.read_text())
         if record.get("url"):
-            (path.parent / f"cloud-built-{number}").touch(exist_ok=True)
+            if _role(record) == "worker":
+                (path.parent / f"cloud-built-{number}").touch(exist_ok=True)
             return
         output = path.with_suffix(".launch")
         text = output.read_text() if output.exists() else ""
@@ -484,8 +502,10 @@ def _poll(notes: Path, scripts: Path) -> int:
             # Read this tick: a wake may go by its reports.
             path.with_suffix(".unread").unlink(missing_ok=True)
             notified = False
+            # Read so far: the session's own last report, or a later one of another session.
+            read = max(record["last_comment_id"], int(record.get("read_comment_id") or 0))
             for comment in comments:
-                if comment["id"] <= record["last_comment_id"]:
+                if comment["id"] <= read:
                     continue
                 if not comment["body"].startswith(MARKER):
                     continue
@@ -493,6 +513,15 @@ def _poll(notes: Path, scripts: Path) -> int:
                 if not _writes(comment, writers):
                     continue
                 body = comment["body"]
+                ended_by = _ended_by(body)
+                if ended_by is not None and ended_by != _role(record):
+                    # A worker and a reviewer share the marker and the pull request: the other
+                    # session's late end is neither this session's life nor its status, nor the
+                    # question this session may still wait an answer for.
+                    record["read_comment_id"] = comment["id"]
+                    _write(path, record)
+                    print(f"{path.name}: comment {comment['id']} ends another session's work")
+                    continue
                 status = _status(body)
                 at = _time(comment)
                 record.update(
@@ -504,6 +533,8 @@ def _poll(notes: Path, scripts: Path) -> int:
                 )
                 record.pop("answer_id", None)
                 record.pop("answered_at", None)
+                # The first report shows the session's life (`note_life`).
+                record.setdefault("first_report_at", at)
                 if status == "blocked":
                     pending = notes / "cloud-events.pending"
                     pending.mkdir(exist_ok=True)
@@ -545,8 +576,9 @@ def _poll(notes: Path, scripts: Path) -> int:
                 )
             if record["status"] == "asking" and not record.get("answer_id"):
                 _answer_for_owner(notes, path, record, comments, writers, now)
-            # Completion can arrive before GitHub has marked the pull request ready.
-            if record["status"] == "finished":
+            # Completion can arrive before GitHub has marked the pull request ready. A reviewer's
+            # end is the tick's pass over the room (`watch`), which hands its merge off.
+            if record["status"] == "finished" and _role(record) == "worker":
                 result = call(
                     "cloud-workers", "pr", "view", number, "--json", "isDraft", "--jq", ".isDraft"
                 )
@@ -796,6 +828,600 @@ def _wake(notes: Path, snapshot: Path) -> int:
     return failed
 
 
+# Room in the cloud (RULES.md, "Cloud room"). The cloud lists no sessions: room is measured from
+# this installation's own records and their pull requests.
+# A launch with no report and no push this long after it started waits in the cloud's queue.
+LIFE_SECONDS = 20 * 60
+# Every launch of the last hour showing life within this raises the ceiling.
+QUICK_SECONDS = 15 * 60
+HOUR = 3600
+RAISE_STEP = 2
+# A session that showed life and whose pull request has not changed this long is stalled.
+STALLED_SECONDS = {"review": 60 * 60, "worker": 90 * 60}
+CEILING = "cloud-ceiling.json"
+# Launches older than this are no longer needed to judge a rise.
+LAUNCHES_KEPT_SECONDS = 2 * HOUR
+# The description's first line once a ticket left the cloud, and how it begins.
+MOVED = "Moved to the machine at "
+MOVED_LINE = (
+    MOVED + "{at} UTC: a session started for this ticket before then stops now, without pushing "
+    "or commenting."
+)
+ROUND = re.compile(r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->")
+# How long the tick's handoff for a cloud reviewer may take: it prepares the worktree first.
+HANDOFF_SECONDS = 15 * 60
+
+
+def _role(record: dict[str, object]) -> str:
+    return "review" if record.get("role") == "review" else "worker"
+
+
+def _launched(record: dict[str, object]) -> bool:
+    """Whether the record may stand for a session: not a launch refused before Claude ran."""
+    return bool(record.get("url")) or record.get("status") != "retryable"
+
+
+def in_flight(record: dict[str, object], pull: dict[str, object] | None) -> bool:
+    """Whether the session has not yet shown its result on its pull request: a worker until the
+    pull request is ready, a reviewer until it publishes a round."""
+    if not _launched(record) or not pull or pull.get("state") != "OPEN":
+        return False
+    if _role(record) == "review":
+        return not record.get("round_at")
+    return pull.get("isDraft") is True
+
+
+def note_life(record: dict[str, object], pull: dict[str, object] | None, now: int) -> None:
+    """Notes when the session first showed life, by its first report or its first push, and
+    when its pull request last changed head or draft state. A time kept ahead of the clock, one
+    set back since, is kept as now: it would hold the launch or the stall until the clock
+    caught up."""
+    for key in TIMES:
+        if type(record.get(key)) is int and int(str(record[key])) > now:
+            if key == "started_at":
+                # The minute the session's prompt names as its launch, for the moved line.
+                record.setdefault("launched_at", record[key])
+            record[key] = now
+    head = pull.get("headRefOid") if pull else None
+    if isinstance(head, str) and head:
+        # A record from before launch heads were kept takes the first head it is seen with.
+        record.setdefault("launch_head", head)
+        draft = pull.get("isDraft") if pull else None
+        if "seen_head" in record and (record["seen_head"], record.get("seen_draft")) != (
+            head,
+            draft,
+        ):
+            record["changed_at"] = now
+        record.update(seen_head=head, seen_draft=draft)
+    if record.get("life_at"):
+        return
+    times = []
+    if isinstance(record.get("first_report_at"), int):
+        times.append(int(str(record["first_report_at"])))
+    elif isinstance(record.get("last_comment_at"), int):
+        # A record from before first reports were kept: its last report is life too.
+        times.append(int(str(record["last_comment_at"])))
+    if isinstance(head, str) and head != record.get("launch_head"):
+        times.append(now)
+    if times:
+        record["life_at"] = min(times)
+
+
+# The times a record keeps.
+TIMES = (
+    "started_at",
+    "first_report_at",
+    "last_comment_at",
+    "answered_at",
+    "life_at",
+    "changed_at",
+    "round_at",
+    "queue_noted",
+)
+
+
+def waiting(record: dict[str, object], now: int) -> bool:
+    """Whether the launch shows no life 20 minutes after it started: it waits in the cloud's
+    queue."""
+    started = _whole(record.get("started_at"))
+    return (
+        _launched(record)
+        and started is not None
+        and not record.get("life_at")
+        and now - started >= LIFE_SECONDS
+    )
+
+
+def _changed_at(record: dict[str, object]) -> int:
+    return max(
+        int(str(record.get(key) or 0))
+        for key in (
+            "started_at",
+            "life_at",
+            "last_comment_at",
+            "answered_at",
+            "changed_at",
+            "round_at",
+        )
+    )
+
+
+def stalled(record: dict[str, object], now: int) -> bool:
+    """Whether a session that showed life has left its pull request unchanged too long. One
+    that waits for an answer to its question, or reported a blocker, is not stalled."""
+    if not record.get("life_at") or record.get("status") == "blocked":
+        return False
+    if record.get("status") == "asking" and not record.get("answer_id"):
+        return False
+    return now - _changed_at(record) >= STALLED_SECONDS[_role(record)]
+
+
+def _whole(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def update_ceiling(
+    state: object, flights: list[tuple[str, dict[str, object], bool]], setting: int, now: int
+) -> dict[str, object]:
+    """The ceiling after this look at each record, its name and whether it is in flight. A launch
+    that shows no life 20 minutes after it started sets the ceiling to the others in flight, never
+    below 1, once. While the cloud is full by the ceiling and every launch of the last hour
+    showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting."""
+    kept = state if isinstance(state, dict) else {}
+    setting = max(1, setting)
+    most = 2 * setting
+    ceiling = _whole(kept.get("ceiling"))
+    ceiling = setting if ceiling is None or ceiling < 1 else min(ceiling, most)
+    # Times kept ahead of the clock, one set back since, count as now: a change in the future
+    # would hold every rise, a launch in the future would count as of this hour for hours.
+    changed = _whole(kept.get("changed_at"))
+    changed = None if changed is None else min(changed, now)
+    launches: dict[str, dict[str, int | None]] = {}
+    for launch in kept.get("launches") if isinstance(kept.get("launches"), list) else []:
+        started = _whole(launch.get("started_at")) if isinstance(launch, dict) else None
+        if started is not None:
+            life = _whole(launch.get("life_at"))
+            key = f"{launch.get('name')} {min(started, now)}"
+            launches[key] = {
+                "started_at": min(started, now),
+                "life_at": None if life is None else min(life, now),
+            }
+    for name, record, _ in flights:
+        started = _whole(record.get("started_at"))
+        if not _launched(record) or started is None:
+            continue
+        life = _whole(record.get("life_at"))
+        launches[f"{name} {started}"] = {
+            "started_at": min(started, now),
+            "life_at": None if life is None else min(life, now),
+        }
+    launches = {
+        key: launch
+        for key, launch in launches.items()
+        if now - int(launch["started_at"] or 0) <= LAUNCHES_KEPT_SECONDS
+    }
+    flying = [record for _, record, flight in flights if flight]
+    queued = [record for record in flying if waiting(record, now)]
+    if any(not record.get("queue_noted") for record in queued):
+        ceiling = min(ceiling, max(1, len(flying) - len(queued)))
+        changed = now
+        for record in queued:
+            record.setdefault("queue_noted", now)
+    else:
+        recent = [
+            launch for launch in launches.values() if now - int(launch["started_at"] or 0) < HOUR
+        ]
+        quick = bool(recent) and all(
+            launch["life_at"] is not None
+            and launch["life_at"] - int(launch["started_at"] or 0) <= QUICK_SECONDS
+            for launch in recent
+        )
+        if (
+            quick
+            and len(flying) >= ceiling
+            and ceiling < most
+            and (changed is None or now - changed >= HOUR)
+        ):
+            ceiling = min(ceiling + RAISE_STEP, most)
+            changed = now
+    return {
+        "ceiling": ceiling,
+        "changed_at": changed,
+        "in_flight": len(flying),
+        "at": now,
+        "launches": [
+            {"name": key.rsplit(" ", 1)[0], **launch} for key, launch in sorted(launches.items())
+        ],
+    }
+
+
+def room(state: object, flying: int, setting: int) -> int:
+    """The free places in the cloud: the ceiling less the sessions in flight."""
+    setting = max(1, setting)
+    ceiling = _whole(state.get("ceiling")) if isinstance(state, dict) else None
+    if ceiling is None or ceiling < 1:
+        ceiling = setting
+    return max(0, min(ceiling, 2 * setting) - flying)
+
+
+def route(
+    kind: str, eligible: bool, codex_running: int, codex_limit: int, free: int, moved: bool
+) -> str:
+    """Where the worker program `auto` starts a session: `cloud`, `codex`, `claude` (local), or
+    `wait`. `eligible` is the Codex screen routing's answer: no screen work."""
+    if kind == "review":
+        return "cloud" if free > 0 and not moved else "claude"
+    if moved:
+        if eligible:
+            return "codex" if codex_running < codex_limit else "wait"
+        return "claude"
+    if eligible and codex_running < codex_limit:
+        return "codex"
+    if free > 0:
+        return "cloud"
+    return "wait" if eligible else "claude"
+
+
+def _moved_records(notes: Path, number: str) -> list[tuple[Path, dict[str, object]]]:
+    found = []
+    for path in sorted(notes.glob(f"cloud-moved-{number}-*")):
+        if re.fullmatch(rf"cloud-moved-{number}-[0-9]+", path.name):
+            try:
+                found.append((path, json.loads(path.read_text())))
+            except OSError, ValueError:
+                continue
+    return found
+
+
+def moved_for(notes: Path, number: str, draft: bool) -> bool:
+    """Whether the ticket's session left the cloud in this state of its pull request: a worker's
+    while it is a draft, a reviewer's while it is ready. The machine takes it then."""
+    return any(
+        not record.get("spent") and (_role(record) == "worker") is draft
+        for _, record in _moved_records(notes, number)
+    )
+
+
+def _state_of(pull: dict[str, object] | None) -> list[object]:
+    return [pull.get("headRefOid"), pull.get("isDraft")] if pull else []
+
+
+def _flights_now(notes: Path, pulls: dict[str, dict[str, object]]) -> int:
+    count = 0
+    for path in _records(notes):
+        try:
+            record = json.loads(path.read_text())
+        except OSError, ValueError:
+            # An unreadable record may be a session: counted, so no start fills its place.
+            count += 1
+            continue
+        count += in_flight(record, pulls.get(path.name.removeprefix("cloud-")))
+    return count
+
+
+def _ceiling_state(notes: Path) -> object:
+    try:
+        return json.loads((notes / CEILING).read_text())
+    except OSError, ValueError:
+        return {}
+
+
+def _rounds(number: str) -> list[tuple[int, str]]:
+    """The published independent rounds of the pull request: each one's number and result."""
+    done = call(
+        "cloud-workers",
+        "api",
+        "--paginate",
+        f"{workflow_config.current().api}/pulls/{number}/reviews",
+        timeout=30,
+    )
+    done.check_returncode()
+    # One array a page, one after another.
+    text, at, rounds = done.stdout, 0, []
+    decoder = json.JSONDecoder()
+    while (at := len(text) - len(text[at:].lstrip())) < len(text):
+        page, at = decoder.raw_decode(text, at)
+        if not isinstance(page, list):
+            raise ValueError("GitHub returned invalid reviews")
+        for review in page:
+            body = review.get("body") if isinstance(review, dict) else None
+            if isinstance(body, str) and (found := ROUND.match(body)):
+                rounds.append((int(found[1]), found[2] or "sent-back"))
+    return rounds
+
+
+def _body(number: str) -> str:
+    import tick_snapshot
+
+    done = call("cloud-workers", "pr", "view", number, "--json", tick_snapshot.FIELDS, timeout=30)
+    done.check_returncode()
+    found = json.loads(done.stdout)
+    if not isinstance(found, dict):
+        raise ValueError("GitHub returned an invalid pull request")
+    return str(found.get("body") or "")
+
+
+def _set_body(notes: Path, number: str, body: str) -> None:
+    descriptor, name = tempfile.mkstemp(prefix=f".body-{number}.", dir=notes)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            file.write(body)
+        done = call(
+            "cloud-workers",
+            "api",
+            "-X",
+            "PATCH",
+            f"{workflow_config.current().api}/pulls/{number}",
+            "-F",
+            f"body=@{name}",
+            timeout=30,
+        )
+        if done.returncode:
+            raise OSError(f"the description could not be changed: {done.stderr.strip()}")
+    finally:
+        os.unlink(name)
+
+
+def with_moved_line(body: str, now: int) -> str:
+    """The description with the line that stops a session started earlier as its first."""
+    line = MOVED_LINE.format(at=datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d %H:%M"))
+    lines = body.split("\n")
+    if lines and lines[0].startswith(MOVED):
+        return "\n".join([line, *lines[1:]])
+    return f"{line}\n\n{body}" if body else line
+
+
+def _stuck_note(notes: Path, name: str, line: str) -> None:
+    pending = notes / "stuck.pending"
+    pending.mkdir(exist_ok=True)
+    _write(pending / f"{name}.json", {"line": line})
+    _log(line)
+
+
+def _move(
+    notes: Path, path: Path, record: dict[str, object], pull: dict[str, object], reason: str,
+    now: int,
+) -> None:
+    """Moves the ticket's session to the machine: the description's first line stops a session
+    started earlier, the record is kept as moved, and the wake is told once."""
+    number = path.name.removeprefix("cloud-")
+    started = int(str(record["started_at"]))
+    # Never a minute before the launch the session was told, though the clock was set back since.
+    launched = record.get("launched_at")
+    at = max(now, launched) if type(launched) is int else now
+    _set_body(notes, number, with_moved_line(_body(number), at))
+    line = f"moved {path.name} to the machine: {reason}"
+    _stuck_note(notes, f"moved-{path.name}-{started}", line)
+    record.update(moved_at=now, moved_because=reason, state=_state_of(pull))
+    _write(notes / f"cloud-moved-{number}-{started}", record)
+    path.unlink()
+    for suffix in ("asking", "unread"):
+        (notes / f"{path.name}.{suffix}").unlink(missing_ok=True)
+    print(line)
+
+
+class HandoffLate(Exception):
+    """The handoff took longer than the tick may wait: it was stopped, all of it."""
+
+
+def _handoff(number: str) -> str:
+    """Hands a cloud reviewer's merge to the tick's merge line, from the clean worktree of the
+    pull request. The reason it was refused, or "". One that takes too long is stopped with
+    every process it started, so none of it goes on after the tick gave it up."""
+    seconds = int(os.environ.get("WORKFLOW_HANDOFF_SECONDS") or HANDOFF_SECONDS)
+    with subprocess.Popen(
+        ["bash", str(HERE / "session"), "cloud-handoff", number],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            out, err = process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            for signal_number in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal_number)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.communicate(timeout=5)
+                    break
+            raise HandoffLate(f"took over {seconds} s") from None
+    if process.returncode == 0:
+        return ""
+    said = [line.strip() for line in (err + out).splitlines() if line.strip()]
+    return said[-1] if said else f"exit {process.returncode}"
+
+
+def _review_done(
+    notes: Path,
+    path: Path,
+    record: dict[str, object],
+    pull: dict[str, object] | None,
+    hand_off: bool = False,
+) -> bool:
+    """Ends a cloud reviewer's record once its round is through: a merge handed off, a stacked
+    pull request's head noted, or a send-back that gives the pull request to its worker. A
+    merge to hand off is left for `handoffs` (True, the record kept) unless `hand_off`: the
+    handoff may take minutes and runs outside the lock of `decide`."""
+    if _role(record) != "review":
+        return False
+    number = path.name.removeprefix("cloud-")
+    status = record.get("status")
+    if not pull or pull.get("state") != "OPEN":
+        return False
+    if pull.get("isDraft") is True:
+        if status in ("sent-back", "finished") or record.get("round_at"):
+            path.unlink()
+            print(f"{path.name}: review sent back; the worker takes the pull request")
+            return True
+        return False
+    # Only a reviewer that published its round has a round to hand off.
+    if status != "finished" or not record.get("round_at"):
+        return False
+    if pull.get("baseRefName") != "main":
+        # A reviewed stack member waits for its base, as a local reviewer's does.
+        (notes / f"review-{number}.head").write_text(f"{pull.get('headRefOid')}\n")
+        path.unlink()
+        print(f"{path.name}: review finished; waits for its base")
+        return True
+    if not hand_off:
+        return True
+    try:
+        refused = _handoff(number)
+    except HandoffLate as late:
+        # Named once; the record stays, so no fresh reviewer starts beside its round.
+        if not record.get("handoff_late"):
+            line = f"{path.name} review finished, but its handoff {late}; the next tick tries it again"
+            _stuck_note(notes, f"handoff-late-{path.name}-{record['started_at']}", line)
+            record["handoff_late"] = int(os.environ.get("WORKFLOW_NOW", time.time()))
+            _write(path, record)
+        return True
+    if refused:
+        line = f"{path.name} review finished, but its handoff was refused: {refused}"
+        _stuck_note(notes, f"handoff-{path.name}-{record['started_at']}", line)
+    else:
+        _log(f"{path.name} review finished; its merge is handed off")
+        print(f"{path.name}: review finished; its merge is handed off")
+    path.unlink()
+    return True
+
+
+def _note_round(
+    record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
+) -> bool:
+    """Notes a reviewer's round published since its start, once; whether it was noted."""
+    if _role(record) != "review" or not in_flight(record, pull):
+        return False
+    before = int(str(record.get("round_before") or 0))
+    newer = [found for found in _rounds(number) if found[0] > before]
+    if newer:
+        record.update(round_at=now, round_result=max(newer)[1])
+    return bool(newer)
+
+
+def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
+    """The tick's pass over the cloud records after it read the pull requests: life, rounds and
+    the ceiling, a cloud reviewer's end, and, under `auto`, the moves to the machine."""
+    config = workflow_config.current()
+    now = int(os.environ.get("WORKFLOW_NOW", time.time()))
+    pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
+    failed = 0
+    if program != "auto":
+        # Only `auto` measures the cloud's room. A cloud reviewer it started still has its round
+        # noted and ends, and a ceiling it kept is no longer shown.
+        for path in _records(notes):
+            try:
+                record = json.loads(path.read_text())
+                pull = pulls.get(path.name.removeprefix("cloud-"))
+                if _note_round(record, path.name.removeprefix("cloud-"), pull, now):
+                    _write(path, record)
+                _review_done(notes, path, record, pull)
+            except Limited:
+                return failed
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                print(f"{path.name}: cannot look at its end: {error}", file=sys.stderr)
+                failed = 1
+        state = _ceiling_state(notes)
+        if isinstance(state, dict) and state and state.get("program") != program:
+            _write(notes / CEILING, {**state, "program": program})
+        return failed
+    looked: list[tuple[Path, dict[str, object], dict[str, object] | None]] = []
+    for path in _records(notes):
+        number = path.name.removeprefix("cloud-")
+        try:
+            record = json.loads(path.read_text())
+            pull = pulls.get(number)
+            note_life(record, pull, now)
+            _note_round(record, number, pull, now)
+            _write(path, record)
+            looked.append((path, record, pull))
+        except Limited:
+            return failed
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"{path.name}: cannot look at its room: {error}", file=sys.stderr)
+            failed = 1
+    flights = [(path.name, record, in_flight(record, pull)) for path, record, pull in looked]
+    for path in sorted(notes.glob("cloud-moved-*")):
+        number = path.name.removeprefix("cloud-moved-").split("-")[0]
+        try:
+            record = json.loads(path.read_text())
+            flights.append((f"cloud-{number}", record, False))
+            pull = pulls.get(number)
+            done = (
+                not pull
+                or pull.get("state") != "OPEN"
+                or (_role(record) == "worker") is not (pull.get("isDraft") is True)
+            )
+            if done and not record.get("spent"):
+                record["spent"] = True
+                _write(path, record)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"{path.name}: unreadable: {error}", file=sys.stderr)
+            failed = 1
+    state = update_ceiling(_ceiling_state(notes), flights, config.cloud_sessions, now)
+    for path, record, pull in looked:
+        try:
+            _write(path, record)
+            if _review_done(notes, path, record, pull):
+                continue
+            # Reports the poll could not read yet may be the life or the change looked for.
+            if pull is None or path.with_suffix(".unread").exists():
+                continue
+            flying = in_flight(record, pull)
+            # A reviewer that published its round but never reported its end holds its pull
+            # request as long as one still in flight would.
+            ended = _role(record) == "review" and bool(record.get("round_at"))
+            if not flying and not (ended and _launched(record) and pull.get("state") == "OPEN"):
+                continue
+            number = path.name.removeprefix("cloud-")
+            if flying and waiting(record, now):
+                _move(notes, path, record, pull, "no life 20 min after its launch", now)
+            elif stalled(record, now) and not any(
+                moved.get("state") == _state_of(pull) for _, moved in _moved_records(notes, number)
+            ):
+                minutes = STALLED_SECONDS[_role(record)] // 60
+                _move(notes, path, record, pull, f"stalled, no change for {minutes} min", now)
+        except Limited:
+            break
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"{path.name}: cannot move it: {error}", file=sys.stderr)
+            failed = 1
+    state["in_flight"] = _flights_now(notes, pulls)
+    state["program"] = program
+    notes.mkdir(parents=True, exist_ok=True)
+    _write(notes / CEILING, state)
+    return failed
+
+
+def _handoffs(notes: Path, snapshot: Path) -> int:
+    """The tick's handoffs of cloud reviewers whose passed round is through, after the lock of
+    `decide` is released: each may take minutes."""
+    pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
+    failed = 0
+    for path in _records(notes):
+        try:
+            record = json.loads(path.read_text())
+            _review_done(notes, path, record, pulls.get(path.name.removeprefix("cloud-")), True)
+        except Limited:
+            break
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"{path.name}: cannot hand off its review: {error}", file=sys.stderr)
+            failed = 1
+    return failed
+
+
+def places(notes: Path) -> str:
+    """The ceiling and the sessions in flight at the tick's last look, or "" before any and
+    while the worker program is not `auto`, which alone uses them."""
+    state = _ceiling_state(notes)
+    if not isinstance(state, dict) or state.get("program") != "auto":
+        return ""
+    ceiling, flying = _whole(state.get("ceiling")), _whole(state.get("in_flight"))
+    if ceiling is None or flying is None:
+        return ""
+    return f"{flying} in flight, ceiling {ceiling}"
+
+
 def _notify(scripts: Path, name: str, comment_id: int, message: str, url: str) -> None:
     subprocess.run(
         ["bash", str(scripts / "notify"), "cloud"],
@@ -818,21 +1444,63 @@ def main() -> int:
             "poll",
             "refused",
             "retryable",
+            "release",
             "allowed",
             "wake",
+            "watch",
+            "handoffs",
+            "room",
+            "route",
+            "moved",
         ),
     )
     parser.add_argument("main", type=Path)
-    # For `wake`, the tick's snapshot of the open pull requests (`tick_snapshot.py`).
+    # For `wake`, `watch`, `handoffs`, `room` and `route`, the tick's snapshot of the open pull
+    # requests (`tick_snapshot.py`) first.
     parser.add_argument("number", nargs="?")
     parser.add_argument("url", nargs="?")
+    # `watch`: the worker program. `route`: the kind of start, whether Codex's screen routing
+    # allows it and how many Codex workers run.
+    parser.add_argument("more", nargs="*")
+    parser.add_argument("--role", choices=("worker", "review"), default="worker")
+    parser.add_argument("--head", default="")
     args = parser.parse_args()
-    notes = args.main / workflow_config.current().state_folder
+    config = workflow_config.current()
+    notes = args.main / config.state_folder
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
     if args.command == "allowed":
         return 0 if _allowed(Path(__file__).parent) else 1
     if args.command == "poll":
         return _poll(notes, Path(__file__).parent)
+    if args.command in ("watch", "handoffs", "room", "route"):
+        if not args.number:
+            parser.error("the tick's snapshot of the pull requests is required")
+        snapshot = Path(args.number)
+        if args.command == "handoffs":
+            return _handoffs(notes, snapshot)
+        if args.command == "watch":
+            if not args.url:
+                parser.error("the worker program is required")
+            return _watch_room(notes, snapshot, args.url)
+        pulls = json.loads(snapshot.read_text())
+        free = room(_ceiling_state(notes), _flights_now(notes, pulls), config.cloud_sessions)
+        if args.command == "room":
+            print(free)
+            return 0
+        words = [args.url or "", *args.more]
+        if (
+            len(words) != 4
+            or not re.fullmatch(r"[0-9]+", words[0])
+            or words[1] not in ("worker", "review")
+            or words[2] not in ("0", "1")
+            or not words[3].isdigit()
+        ):
+            parser.error("route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>")
+        number, kind, eligible, codex = words
+        pull = pulls.get(number) or {}
+        moved = moved_for(notes, number, pull.get("isDraft") is True)
+        print(route(kind, eligible == "1", int(codex), config.codex_workers, free, moved))
+        return 0
     if args.command == "wake":
         if not args.number:
             parser.error("the tick's snapshot of the pull requests is required")
@@ -851,13 +1519,37 @@ def main() -> int:
                 )
             except OSError, ValueError, KeyError, TypeError:
                 print(f"{path.name}  unreadable  cloud record needs attention")
+        if shown := places(notes):
+            print(f"cloud-places  {shown}")
         return 0
+    if args.command == "moved":
+        if not args.number or not re.fullmatch(r"[0-9]+", args.number) or args.url not in (
+            "true",
+            "false",
+        ):
+            parser.error("moved: <N> <draft true|false>")
+        return 0 if moved_for(notes, args.number, args.url == "true") else 1
     if not args.number or not re.fullmatch(r"[0-9]+", args.number):
         parser.error("a pull request number is required")
     path = notes / f"cloud-{args.number}"
     if args.command == "retryable":
         record = json.loads(path.read_text())
         return 0 if record.get("status") == "retryable" and not record.get("url") else 1
+    if args.command == "release":
+        # A launch refused before Claude ran stands for no session: under `auto` its ticket may
+        # start on the machine instead.
+        with (notes / f"start-{args.number}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"cloud-{args.number} is being started; it stays", file=sys.stderr)
+                return 1
+            record = json.loads(path.read_text())
+            if record.get("status") != "retryable" or record.get("url"):
+                print(f"cloud-{args.number} may stand for a session; it stays", file=sys.stderr)
+                return 1
+            path.unlink()
+        return 0
     if args.command == "refused":
         record = json.loads(path.read_text())
         record["status"] = "retryable"
@@ -868,7 +1560,23 @@ def main() -> int:
             record = json.loads(path.read_text())
             if record.get("url") or record.get("status") != "retryable":
                 parser.error("cloud worker is already reserved")
-            record["status"] = "starting"
+            # A retried launch is a new launch: its life and its room are counted from now.
+            record.update(status="starting", started_at=now, role=args.role)
+            for key in (
+                "life_at",
+                "queue_noted",
+                "first_report_at",
+                "seen_head",
+                "seen_draft",
+                "launched_at",
+            ):
+                record.pop(key, None)
+            if re.fullmatch(r"[0-9a-f]{40}", args.head):
+                record["launch_head"] = args.head
+            if args.role == "review":
+                record["round_before"] = max(
+                    (found[0] for found in _rounds(args.number)), default=0
+                )
             _write(path, record)
             return 0
         comments = _comments(args.number)
@@ -878,7 +1586,14 @@ def main() -> int:
             "status": "starting",
             "last_comment_id": max((comment["id"] for comment in comments), default=0),
             "last_comment_at": None,
+            "role": args.role,
         }
+        if re.fullmatch(r"[0-9a-f]{40}", args.head):
+            # Its first push, a new head, is a sign of its life.
+            record["launch_head"] = args.head
+        if args.role == "review":
+            # Its own round is one above every round published before it started.
+            record["round_before"] = max((found[0] for found in _rounds(args.number)), default=0)
         # The caller holds the same per-ticket start lock as local sessions.
         with path.open("x") as stream:
             json.dump(record, stream)

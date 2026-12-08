@@ -7,7 +7,7 @@
     decide allowance N --round R --owner WORDS
     decide hand-back N --session NAME --judgment TEXT --message TEXT
     decide restart N --session NAME --judgment TEXT --message TEXT
-    decide program N claude|codex|cloud [--evidence TEXT]
+    decide program N claude|codex|cloud|auto [--evidence TEXT]
     decide --metrics SINCE UNTIL      counts by kind, hold episodes and answers per ticket, as
                                       JSON; SINCE and UNTIL in seconds or as ISO times
 
@@ -34,8 +34,8 @@ drift apart. The record's line is printed, for the orchestrator to quote in a me
 - `allowance`: the owner's words, for exactly the next independent round. The act writes
   `review-N.allow-round`.
 - `hand-back`, `restart`: the judgment, the target session and the message; nothing else is done.
-- `program`: the `Worker: Codex (a bug fix with no new UI)` or `Worker: cloud` line in the
-  description, and `worker-program-N`, which the tick reads for the next worker of N. The tick
+- `program`: the `Worker: Codex (a bug fix with no new UI)`, `Worker: cloud` or `Worker: auto`
+  line in the description, and `worker-program-N`, which the tick reads for the next worker of N. The tick
   keeps its screen checks.
 
 A decision interrupted after its pending line is finished by the next call of `decide`, of any
@@ -90,6 +90,7 @@ PROGRAM_RULES = {
     "claude": "For the orchestrator session",
     "codex": "Codex workers",
     "cloud": "Cloud workers",
+    "auto": "Cloud workers",
 }
 # The subject areas of an answer, and whether only the owner answers in it.
 AREAS = {
@@ -103,6 +104,7 @@ PROGRAMS = {
     "claude": None,
     "codex": "Worker: Codex (a bug fix with no new UI)",
     "cloud": "Worker: cloud",
+    "auto": "Worker: auto",
 }
 ANSWERS = "Answers given for the owner"
 ANSWERS_HEADING = re.compile(r"^#{1,6}[ \t]+Answers given for the owner[ \t]*:?[ \t]*$")
@@ -364,7 +366,9 @@ def sessions() -> set[str]:
     )
     if done.returncode != 0:
         raise Failed(f"session list failed: {done.stderr.strip()}")
-    return {line.split()[0] for line in done.stdout.splitlines() if line.split()}
+    # `session list` ends with the cloud's places under `auto`, which is no session.
+    names = {line.split()[0] for line in done.stdout.splitlines() if line.split()}
+    return names - {"cloud-places"}
 
 
 def rounds(number: int) -> tuple[int, int]:
