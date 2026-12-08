@@ -1495,7 +1495,7 @@ def _merge_prefixes(
             _refill(train, actual)
     if acting not in merged:
         # Unreachable while the caller is the first member; never claim its merge.
-        return _batch_wait("merge train: prefixes merged " + ", ".join(merged))
+        return stop("merge train: prefixes merged " + ", ".join(merged))
     _refill(train, git("rev-parse", "origin/main"))
     return _batch_report(train, merged, acting, "every tested member merged")
 

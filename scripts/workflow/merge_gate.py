@@ -1050,6 +1050,46 @@ def fast_lane(
     return FastLane(older, commits), ""
 
 
+def _line_first(
+    train: "Train", number: str, base: str, health: Health, folder: Path
+) -> tuple[int | None, str, Health, str]:
+    """Before the fast lane moves main under the line's prefixes, which a move throws away: a
+    first member whose prefix passed merges first, and prefixes started on a main a fast-lane
+    merge made are tested to the end first. So a member on the usual path is overtaken at most
+    once. Returns the call's exit once the caller's own prefix merged too, else main, its
+    health and why the fast lane waits ("": it may go on)."""
+    record, front = train.prefixes, train.front()
+    if record is None or record["base"] != base or front in (None, number):
+        return None, base, health, ""
+    member = next((m for m in record["members"] if m["number"] == front), None)
+    if member is None:
+        return None, base, health, ""
+    if member["scratch"] is not None and health.state in MERGING:
+        found = _prefix_state(member, train)
+        if found.state == "green":
+            merged: list[str] = []
+
+            def stop(message: str, *, then: str = "wait") -> int | None:
+                if number in merged:
+                    return _batch_report(train, merged, number, message)
+                print(message, flush=True)
+                return None
+
+            done = _merge_prefixes(train, folder, number, merged, stop)
+            if number in merged:
+                return done, base, health, ""
+            if not merged:
+                return None, base, health, f"the passed prefix of pull request {front} merges first"
+            base, health = refresh_health(folder)
+            print(health.line, flush=True)
+            return _line_first(train, number, base, health, folder)
+    if any(entry.get("commit") == base for entry in _fast_lane_record(folder)):
+        return None, base, health, (
+            f"the prefix of pull request {front}, started after a fast-lane merge, is tested first"
+        )
+    return None, base, health, ""
+
+
 def _fast_lane_merge(
     train: "Train", number: str, pull: dict[str, Any], base: str, lane: FastLane, folder: Path
 ) -> int:
@@ -1148,7 +1188,17 @@ def fast_lane_turn(number: str, folder: Path) -> int:
             lane, why = fast_lane(pull, base, health, number, folder)
             if lane is None:
                 raise Waiting(why)
-        except (Refused, KeyError, TypeError, ValueError, OSError) as error:
+            done, moved, health, why = _line_first(train, number, base, health, folder)
+            if done is not None:
+                return done
+            if why:
+                raise Waiting(why)
+            if moved != base:
+                base = moved
+                lane, why = fast_lane(pull, base, health, number, folder)
+                if lane is None:
+                    raise Waiting(why)
+        except (Refused, KeyError, TypeError, ValueError, IndexError, OSError) as error:
             # Nothing of this member is judged yet: its turn at the front judges it.
             print(f"fast lane: pull request {number} keeps its place: {error}", flush=True)
             return 3
@@ -1385,6 +1435,21 @@ def merge(number: str, folder: Path, *, delegated: bool = False) -> int:
         # files merges as it is, wherever it waits in the line; a saved refresh finishes first.
         if not (delegated and pending is not None):
             lane, _ = fast_lane(pull, base, health, number, folder)
+            if lane is not None:
+                try:
+                    done, moved, moved_health, why = _line_first(
+                        train, number, base, health, folder
+                    )
+                except (Refused, KeyError, TypeError, ValueError, IndexError, OSError) as error:
+                    done, moved, moved_health, why = None, base, health, str(error)
+                if done is not None:
+                    return done
+                if why:
+                    print(f"fast lane: {why}", flush=True)
+                    lane = None
+                elif moved != base:
+                    base, health = moved, moved_health
+                    lane, _ = fast_lane(pull, base, health, number, folder)
             if lane is not None:
                 return _fast_lane_merge(train, number, pull, base, lane, folder)
         # A conflicting caller still needs the existing refresh path to merge main in,

@@ -9,7 +9,15 @@ from pathlib import Path
 import pytest
 from workflow_harness import Workflow
 
-from workflow.merge_gate_fixtures import GitHub, _REPO, github
+from workflow.merge_gate_fixtures import (
+    GitHub,
+    _REPO,
+    _batch_call,
+    _batch_setup,
+    _finish_prefix,
+    _numbers,
+    github,
+)
 
 __all__ = ["github"]
 
@@ -355,6 +363,131 @@ def test_a_member_behind_the_first_whose_worktree_is_gone_keeps_its_place(github
     done = workflow.run_script("tick")
 
     assert (workflow.repo / ".local/workflow/merge-wanted-8").exists(), done.stdout + done.stderr
+
+
+# The usual path is not starved.
+
+
+def _gate_call(github: GitHub, number: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """A session's own gate call from its worktree, with GitHub's state read back after it."""
+    github.save()
+    done = github.workflow.run_script("merge-when-current", number, cwd=cwd)
+    saved = json.loads((github.workflow.state / "github.json").read_text())
+    github.api, github.pulls = saved["api"], saved["pulls"]
+    return done
+
+
+def _line_and_ten(github: GitHub) -> Path:
+    """7 and 8 wait in the line, tested in prefixes on main; 10, disjoint, reviewed and green
+    with the main before, arrives with its session running."""
+    workflow = github.workflow
+    for number in ("7", "8"):
+        # The members of the line carry no passed review: they take the usual path.
+        github.api[f"{_REPO}/pulls/{number}/reviews"] = []
+    _batch_setup(github, count=2)
+    assert _batch_call(github).returncode == 3
+    original = workflow.git("rev-parse", f"{github.base}^")
+    tenth = workflow.root / "tenth"
+    workflow.git("worktree", "add", "--quiet", "-b", "ticket/ten", str(tenth), original)
+    head = _change(workflow, tenth, "ten.txt", "ten\n", "feat: ten")
+    workflow.git("push", "--quiet", "origin", "HEAD:ticket/ten", cwd=tenth)
+    github.pulls["10"] = {**deepcopy(github.pulls["8"]), "headRefOid": head,
+                          "headRefName": "ticket/ten"}
+    github.ci(github.base, head, tested_base=original, run_id=10_000)
+    _passed(github, "10", head)
+    workflow.running("review-10")
+    return tenth
+
+
+@pytest.mark.parametrize("lane", [False, True], ids=["lane-off", "lane-on"])
+def test_a_first_member_whose_prefix_passed_merges_before_the_fast_lane(
+    github: GitHub, lane: bool
+) -> None:
+    """7's prefix passed: 10's call merges 7 first, then 10 in the fast lane, so 7 is not sent
+    back to retest. With the lane off, 10 waits and 7 merges at its next call."""
+    if not lane:
+        _config(github, merge_fast_lane=False)
+    tenth = _line_and_ten(github)
+    _finish_prefix(github, "7")
+
+    tenth_call = _gate_call(github, "10", tenth)
+    github.workflow.git("checkout", "--quiet", "ticket/seven")
+    first = _batch_call(github)
+
+    told = tenth_call.stdout + tenth_call.stderr + first.stdout + first.stderr
+    assert ("fast lane" in tenth_call.stdout) is lane, told
+    assert github.pulls["7"]["state"] == "MERGED", told
+    assert (github.pulls["10"]["state"] == "MERGED") is lane, told
+
+
+def test_prefixes_started_on_a_fast_lane_squash_finish_before_the_lane_runs_again(
+    github: GitHub,
+) -> None:
+    """Prefixes built on a main the fast lane made are not dropped for another fast-lane merge:
+    a member that takes the usual path is overtaken at most once."""
+    workflow = github.workflow
+    tenth = _line_and_ten(github)
+    # Main, under the prefixes, is a fast-lane squash.
+    (workflow.repo / ".local/workflow/fast-lane-merges.json").write_text(json.dumps(
+        {"merges": [{"number": "6", "commit": github.base,
+                     "base": workflow.git("rev-parse", f"{github.base}^")}]}
+    ))
+
+    held = _gate_call(github, "10", tenth)
+
+    told = held.stdout + held.stderr
+    assert held.returncode == 3, told
+    assert "started after a fast-lane merge, is tested first" in held.stdout, told
+    assert github.pulls["10"]["state"] == "OPEN", told
+    assert _numbers(github) == ["7", "8"], told
+
+    # Once 7's prefix passed, 7 merges first; 8's prefix, now on 7's squash, may be overtaken.
+    _finish_prefix(github, "7")
+    through = _gate_call(github, "10", tenth)
+
+    told = through.stdout + through.stderr
+    assert github.pulls["7"]["state"] == "MERGED", told
+    assert github.pulls["10"]["state"] == "MERGED", told
+    assert "merged in the fast lane" in through.stdout, told
+
+
+def test_a_tick_merges_a_first_member_whose_prefix_passed_before_the_fast_lane(
+    github: GitHub,
+) -> None:
+    """The tick's fast-lane pass runs before the first member's turn: a first member whose
+    prefix passed merges in it first, and is not sent back to retest."""
+    workflow = github.workflow
+    for number in ("7", "8"):
+        github.api[f"{_REPO}/pulls/{number}/reviews"] = []
+    _batch_setup(github, count=2)
+    assert _batch_call(github).returncode == 3
+    _finish_prefix(github, "7")
+    original = workflow.git("rev-parse", f"{github.base}^")
+    worktree = workflow.worktree(10)
+    workflow.git("worktree", "add", "--quiet", "-b", "ticket/ten", str(worktree), original)
+    head = _change(workflow, worktree, "ten.txt", "ten\n", "feat: ten")
+    workflow.git("push", "--quiet", "origin", "HEAD:ticket/ten", cwd=worktree)
+    github.pulls["10"] = {**deepcopy(github.pulls["8"]), "headRefOid": head,
+                          "headRefName": "ticket/ten", "labels": [{"name": "workflow"}]}
+    github.ci(github.base, head, tested_base=original, run_id=10_000)
+    _passed(github, "10", head)
+    workflow.running("review-10")
+    workflow.list_pull_request(10, draft=False)
+    (workflow.state / "pr" / "10").write_text(f"OPEN ticket/ten {head}\n")
+    github.save()
+    handed = workflow.run_script("merge-when-current", "--handoff", "10", cwd=worktree)
+    assert handed.returncode == 0, handed.stdout + handed.stderr
+    workflow.run("stop", "review-10")
+    workflow.git("checkout", "--quiet", "ticket/seven")
+    github.driver_mode = True
+    github.save()
+
+    done = workflow.run_script("tick")
+
+    told = done.stdout + done.stderr
+    data = json.loads((workflow.state / "github.json").read_text())
+    assert data["pulls"]["7"]["state"] == "MERGED", told
+    assert data["pulls"]["10"]["state"] == "MERGED", told
 
 
 # The wake.
