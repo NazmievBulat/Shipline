@@ -80,9 +80,14 @@ EOF
 # A push that could not be sent is written down for the owner to find.
 push_or_log() {
   local title=$1 message=$2 link=$3
+  local log=$MISSED_LOG
   send "$title" "$message" "$link" && return 0
-  mkdir -p "$(dirname "$MISSED_LOG")"
-  echo "$(date '+%Y-%m-%d %H:%M:%S')  $title  ${message//$'\n'/ }  $link" >>"$MISSED_LOG"
+  # An installation whose sessions carry a prefix keeps its log in a folder of that name. The
+  # tick passes the prefix on; a session's hook has it from the configuration.
+  [[ ! ${SHIPLINE_SESSION_PREFIX:-} =~ ^[a-z0-9]{1,12}$ ]] ||
+    log=${MISSED_LOG%/*}/$SHIPLINE_SESSION_PREFIX/${MISSED_LOG##*/}
+  mkdir -p "$(dirname "$log")"
+  echo "$(date '+%Y-%m-%d %H:%M:%S')  $title  ${message//$'\n'/ }  $link" >>"$log"
   return 1
 }
 
@@ -749,8 +754,9 @@ if [[ ${1:-} == codex && ${WORKFLOW_CODEX_BRIDGE:-} == 1 ]]; then
     mv "$temporary" "$notes/$name.codex-turn.json"
   rm -f "$temporary"
   if [[ -e $notes/$name.bridge-stopped ]] && bash "$here/bridge-empty" "$name"; then
-    tmux -L "$name" send-keys -t "=$name:" -l '__WORKFLOW_CODEX_TURN__' 2>/dev/null &&
-      tmux -L "$name" send-keys -t "=$name:" Enter 2>/dev/null || true
+    socket=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}$name
+    tmux -L "$socket" send-keys -t "=$socket:" -l '__WORKFLOW_CODEX_TURN__' 2>/dev/null &&
+      tmux -L "$socket" send-keys -t "=$socket:" Enter 2>/dev/null || true
   fi
   exit 0
 fi

@@ -272,6 +272,11 @@ if [[ -z $SHIPLINE_REPOSITORY ]]; then
 fi
 # priority.jq reads the label names from it.
 export SHIPLINE_CONFIG_JSON
+# What begins the names this installation's sessions run under on the machine (`session`).
+SESSION_TAG=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}
+# The wake log and the metrics log: an installation whose sessions carry a prefix keeps them in a
+# folder of that name, so each repository's lines stay its own (`wake`).
+WORKFLOW_LOGS=$HOME/.local/state/workflow${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}
 # The repository's main checkout (`SHIPLINE_REPO`, else the one of the current folder), never
 # the checkout these scripts are in.
 main=$SHIPLINE_REPO
@@ -408,7 +413,7 @@ keep() {
 }
 # The tick's line of the wake log; a shadow tick's goes to its own log.
 wake_log() {
-  local log=$HOME/.local/state/workflow/wake.log
+  local log=$WORKFLOW_LOGS/wake.log
   if ((shadow)); then
     shadow_note "$*"
     return
@@ -461,7 +466,7 @@ shadow_started=" "
 shadow_alive() {
   [[ $shadow_stopped != *" $1 "* ]] || return 1
   [[ $shadow_started != *" $1 "* ]] || return 0
-  tmux -L "$1" has-session -t "=$1" 2>/dev/null 9>&-
+  tmux -L "$SESSION_TAG$1" has-session -t "=$SESSION_TAG$1" 2>/dev/null 9>&-
 }
 
 # A start of a shadow tick, logged when `session start` would make it: none while a session of
@@ -593,9 +598,9 @@ session() {
 # needs no note; a missing state folder must not be made again by these passes.
 session_current() {
   [[ -d $main/$SHIPLINE_STATE_FOLDER ]] || return 1
-  tmux -L "$1" has-session -t "=$1" 2>/dev/null 9>&- || {
+  tmux -L "$SESSION_TAG$1" has-session -t "=$SESSION_TAG$1" 2>/dev/null 9>&- || {
     [[ $1 =~ ^(ticket|review)- ]] &&
-      tmux -L "codex-${1##*-}" has-session -t "=codex-${1##*-}" 2>/dev/null 9>&-
+      tmux -L "${SESSION_TAG}codex-${1##*-}" has-session -t "=${SESSION_TAG}codex-${1##*-}" 2>/dev/null 9>&-
   }
 }
 
@@ -650,7 +655,7 @@ said_finished() {
     # Older workers may have no recorded turn. Only bridges get this tolerance.
     pattern="^[[:space:]]*(●|[*-])?[[:space:]]*(Codex says:[[:space:]]*)?(\"|“|')?[*_]*WORDS[.!]?[*_]*(\"|”|')?[[:space:]]*$"
   fi
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   said=$(strip_screen_borders <<<"$screen" | LC_ALL=C grep -niE "${pattern/WORDS/$words}") || return 1
   said=${said##*$'\n'}
   after=$(LC_ALL=C sed -n "$((${said%%:*} + 1)),\$p" <<<"$screen" |
@@ -663,7 +668,7 @@ said_finished() {
 # to type back ('write "merge it"', "write 1 or 2"); a wait that only names the owner is not.
 asks_owner() {
   local screen message top
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 0
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 0
   top=$(LC_ALL=C awk '/^─/ { above = last; last = NR } END { print above + 0 }' <<<"$screen")
   if ((top == 0)) && [[ ${2:-} == after-reset ]]; then
     # Resend also supports legacy limit prompts with zero or one rule. The last
@@ -739,7 +744,7 @@ usage_allows_start() {
 # another start's lock, a fetch that failed). A start that failed otherwise is not tried again
 # that day; a session it left is noted for the wake as an analysis without its report.
 start_daily_analyst() {
-  local day name=day days=1 why last=0 failed_mark at due=0
+  local day name=day days=1 why last=0 other="" failed_mark at due=0
   [[ $ANALYST_DAILY_AT =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 0
   if ! ((10#$(date -u -d "@$NOW" +%H%M) >= 10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})); then
     # A shadow tick notes the start that comes due before the next one (`shadow_due`).
@@ -761,6 +766,10 @@ start_daily_analyst() {
   [[ ! -r $main/$SHIPLINE_STATE_FOLDER/last-start ]] ||
     read -r last _ <"$main/$SHIPLINE_STATE_FOLDER/last-start" || true
   [[ $last =~ ^[0-9]+$ ]] || last=0
+  # A start of another installation on this machine holds this one as well (`session`).
+  [[ ! -r $HOME/.local/state/workflow/last-start ]] ||
+    read -r other _ <"$HOME/.local/state/workflow/last-start" || true
+  [[ ! ${other:-} =~ ^[0-9]+$ ]] || ((other <= last)) || last=$other
   if ((due)); then
     # As the tick at the start time will find it: held by a start in the 5 minutes before, by
     # the usage window, or started.
@@ -1058,7 +1067,7 @@ question_duties() {
 # elapsed time printed elsewhere ("Running… (3m 2s)").
 screen_sum() {
   local screen top sum
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   top=$(LC_ALL=C awk '/^─/ { above = last; last = NR }
     END { print above ? above : (last ? last : NR + 1) }' <<<"$screen")
   sum=$(LC_ALL=C sed -n "1,$((top - 1))p" <<<"$screen" |
@@ -1192,10 +1201,10 @@ budget_ready || paused
 if ((shadow == 0)) && [[ $METRICS_DAILY_AT =~ ^([0-9]{2}):([0-9]{2})$ ]] &&
     ((10#$(date -u -d "@$NOW" +%H%M) >= 10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})) &&
     [[ ! -e $main/.local/analyses/metrics-$(date -u -d "@$NOW" +%F).md ]]; then
-  if mkdir -p "$HOME/.local/state/workflow"; then
+  if mkdir -p "$WORKFLOW_LOGS"; then
     env -u WORKFLOW_TRAIN_TICK -u WORKFLOW_SESSION_SNAPSHOT -u WORKFLOW_DEFER_START -u WORKFLOW_STEP_ERROR \
       WORKFLOW_NOW="$NOW" setsid bash "$here/workflow-metrics" --daily </dev/null \
-      >>"$HOME/.local/state/workflow/metrics.log" 2>&1 6>&- 7>&- 9>&- &
+      >>"$WORKFLOW_LOGS/metrics.log" 2>&1 6>&- 7>&- 9>&- &
   else
     tick_failed
   fi
@@ -1307,7 +1316,7 @@ while read -r name state _; do
   # A Codex worker whose bridge ended is listed idle, and nobody would read its end or relay
   # its question. Its bridge is started again; it shows Codex's last turn.
   if [[ $name =~ ^(ticket|review)- && -e $main/.claude/worktrees/ticket-${name#*-}/$SHIPLINE_STATE_FOLDER/$name.codex ]] &&
-      ! tmux -L "$name" has-session -t "=$name" 2>/dev/null 9>&- &&
+      ! tmux -L "$SESSION_TAG$name" has-session -t "=$SESSION_TAG$name" 2>/dev/null 9>&- &&
       { { [[ $name == ticket-* ]] && grep -qE "^${name#ticket-} true " <<<"$pulls"; } || ! said_finished "$name"; }; then
     session bridge "$name" || tick_failed
     continue
@@ -1590,7 +1599,7 @@ quiet() {
 # already rang the phone: the session is waiting for him, not stuck.
 asks_permission() {
   local screen
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   LC_ALL=C grep -qE '^[[:space:]│]*Do you want to [^?]*\?' <<<"$screen"
 }
 
@@ -1599,7 +1608,7 @@ asks_permission() {
 # words of the session.
 last_line() {
   local screen top bottom framed rules
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   read -r top bottom framed rules < <(input_box_bounds <<<"$screen") || return 1
   if ((top == 0)); then
     top=$(LC_ALL=C awk -v rule="$SCREEN_INPUT_RULE" '$0 ~ rule { above = last; last = NR }

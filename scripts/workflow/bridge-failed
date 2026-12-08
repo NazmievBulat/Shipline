@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # A parser failure can end Claude's turn without its Stop hook marking the bridge idle.
-# Only the last output above the input box counts; an older error is not a failed relay.
+# Only the last output above the input box counts; an older error is not a failed relay. The
+# session is named as the script that sources this names it, without its prefix (SESSION_TAG).
 bridge_parse_failed() {
   local screen last top
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null) || return 1
+  screen=$(tmux -L "${SESSION_TAG:-}$1" capture-pane -p -t "=${SESSION_TAG:-}$1:" 2>/dev/null) || return 1
   top=$(LC_ALL=C awk '/^─/ { above = last; last = NR } END { print above + 0 }' <<<"$screen")
   if ((top > 0)); then
     screen=$(LC_ALL=C sed -n "1,$((top - 1))p" <<<"$screen")

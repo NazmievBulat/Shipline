@@ -50,7 +50,6 @@ from workflow_metrics import (
     NUMBERED,
     PROC,
     ROUND,
-    STATE,
     CheckIn,
     _minutes,
     _stages,
@@ -62,7 +61,8 @@ from workflow_metrics import (
     read_wake_log,
 )
 
-FOLDER = STATE / "flow-page"
+# One page on the machine, whichever installation writes it: not in an installation's own folder.
+FOLDER = Path.home() / ".local" / "state" / "workflow" / "flow-page"
 SITE = FOLDER / "site"
 # Merged pull requests' timelines and finished run attempts' jobs, each read once, in
 # `cache/<owner>/<name>/`: every repository on the machine shares the state folder.
@@ -95,8 +95,6 @@ TITLE_LENGTH = 100
 STAGES = ("waiting for a start", "being built", "in review", "merge line")
 # Tickets waiting for a start wait for the owner's word: never the bottleneck.
 WORKING = STAGES[1:]
-# The tick, as `install-timer` installs it.
-TICK_UNIT = "workflow-tick.service"
 # One sample of a machine: its load, its processors and its memory.
 SAMPLE = "cat /proc/loadavg; nproc; grep -E '^Mem(Total|Available):' /proc/meminfo"
 # The same on this machine, of the `/proc` the metrics read.
@@ -396,15 +394,15 @@ def blocked_reason(train: Any, number: str) -> str | None:
     return None
 
 
-def read_journal(since: int, until: int) -> list[tuple[float, str]]:
-    """What the tick wrote to its journal in the window, one message a line."""
+def read_journal(units: tuple[str, ...], since: int, until: int) -> list[tuple[float, str]]:
+    """What the tick, run by `units` (`Config.tick_units`), wrote to its journal in the window,
+    one message a line."""
     try:
         done = subprocess.run(
             [
                 "journalctl",
                 "--user",
-                "--unit",
-                TICK_UNIT,
+                *(word for unit in units for word in ("--unit", unit)),
                 "--since",
                 f"@{since}",
                 "--until",
@@ -916,7 +914,7 @@ def measure(config: workflow_config.Config, moment: int) -> dict[str, Any]:
         merged, partly = merged
         if partly:
             _source(read, "merged pull requests", partly)
-    journal = attempt("journal", read_journal, since, until)
+    journal = attempt("journal", read_journal, config.tick_units, since, until)
     check_ins, ticks, found = read_wake_log()
     _source(read, "wake log", None if found else "not found")
     listed = attempt("runs", workflow_runs, repository, since, until)

@@ -158,8 +158,11 @@ ANALYST_MODEL=opus
 # RULES.md, relative to its worktree. The path is checked before it is added: no quotation
 # mark, dollar, backtick or backslash.
 ANALYST_RULES="by the section Analyse the workflow of"
-# The logs the tick and the wake keep (`wake`).
-WORKFLOW_LOGS=$HOME/.local/state/workflow
+# What every installation on the machine shares: the last start of a session of any of them.
+MACHINE_LOGS=$HOME/.local/state/workflow
+# The logs the tick and the wake keep (`wake`): an installation whose sessions carry a prefix
+# keeps them in a folder of that name in it, so each repository's lines stay its own.
+WORKFLOW_LOGS=$MACHINE_LOGS
 
 # What Claude prints when the usage limit stopped it: "You've hit your session limit · resets
 # 4:10pm (America/New_York)". The limit has several names and the apostrophe two forms. The
@@ -176,6 +179,11 @@ SWAPS_FILE=${WORKFLOW_SWAPS_FILE:-/proc/swaps}
 LOADAVG_FILE=${WORKFLOW_LOADAVG_FILE:-/proc/loadavg}
 WAIT_SECONDS=${WORKFLOW_WAIT_SECONDS:-60}
 CLAUDE_TMP_ROOT=${WORKFLOW_CLAUDE_TMP_ROOT:-/tmp/claude-$(id -u)}
+# What begins the name each session of this installation runs under on the machine (its `tmux`
+# socket and session, its Remote Control name, its scope): the installation's session prefix
+# and a dash, or nothing for an installation from before prefixes (`workflow_config.py`). The
+# commands here take and print a session's own name (`ticket-4`), whatever its prefix.
+SESSION_TAG=""
 
 usage() {
   cat >&2 <<'EOF'
@@ -268,6 +276,8 @@ find_main_checkout() {
   [[ -z $named_config ]] || session_config+=("SHIPLINE_CONFIG=$SHIPLINE_CONFIG")
   [[ -z $config_home ]] || session_config+=("XDG_CONFIG_HOME=$config_home")
   main=$SHIPLINE_REPO
+  SESSION_TAG=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}
+  WORKFLOW_LOGS=$MACHINE_LOGS${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}
   cd "$main"
 }
 
@@ -287,7 +297,7 @@ report_of() {
 
 # A socket file left by a dead server answers no, like a missing one.
 is_running() {
-  tmux -L "$1" has-session -t "=$1" 2>/dev/null
+  tmux -L "$SESSION_TAG$1" has-session -t "=$SESSION_TAG$1" 2>/dev/null
 }
 
 require_running() {
@@ -345,7 +355,7 @@ stop_hunted_application() {
 # as ended, though `kill-server` then fails; one that still runs fails with a line on stderr.
 end_server() {
   local tries
-  tmux -L "$1" kill-server 2>/dev/null || true
+  tmux -L "$SESSION_TAG$1" kill-server 2>/dev/null || true
   for tries in 1 2 3 4 5 6 7 8 9 10; do
     is_running "$1" || return 0
     ((tries == 10)) || sleep 0.1
@@ -382,13 +392,13 @@ stop_session() {
 # so too `tmux`'s own scope of a pane `launch` started, which holds only the waiting process.
 group_of() {
   local name=$1 pid path child scoped waits
-  pid=$(tmux -L "$name" list-panes -t "=$name" -F '#{pane_pid}' 2>/dev/null | head -n 1) || true
+  pid=$(tmux -L "$SESSION_TAG$name" list-panes -t "=$SESSION_TAG$name" -F '#{pane_pid}' 2>/dev/null | head -n 1) || true
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   path=$(cgroup_of "$pid")
-  [[ ! $path =~ /workflow-$name-[0-9]+\.scope$ ]] || { echo "$CGROUP_ROOT$path"; return 0; }
+  [[ ! $path =~ /workflow-$SESSION_TAG$name-[0-9]+\.scope$ ]] || { echo "$CGROUP_ROOT$path"; return 0; }
   for child in $(cat "$PROC_ROOT/$pid/task/$pid/children" 2>/dev/null); do
     scoped=$(cgroup_of "$child")
-    [[ ! $scoped =~ /workflow-$name-[0-9]+\.scope$ ]] || { echo "$CGROUP_ROOT$scoped"; return 0; }
+    [[ ! $scoped =~ /workflow-$SESSION_TAG$name-[0-9]+\.scope$ ]] || { echo "$CGROUP_ROOT$scoped"; return 0; }
   done
   waits=$(tr '\0' '\n' 2>/dev/null <"$PROC_ROOT/$pid/cmdline" | sed -n 3p) || true
   [[ $path == */tmux-spawn-*.scope && $waits != "$PANE_WAITS" ]] || return 1
@@ -627,7 +637,7 @@ prepare_worktree() {
 wait_for_link() {
   local name=$1 screen="" waited=0
   while true; do
-    screen=$(tmux -L "$name" capture-pane -p -J -S -200 -t "=$name:" 2>/dev/null) || true
+    screen=$(tmux -L "$SESSION_TAG$name" capture-pane -p -J -S -200 -t "=$SESSION_TAG$name:" 2>/dev/null) || true
     link=$(grep -o 'https://claude\.ai/code/session_[A-Za-z0-9_-]*' <<<"$screen" | head -n 1) || true
     [[ -z $link ]] || return 0
     is_running "$name" && ((waited < LINK_WAIT_SECONDS)) || break
@@ -680,7 +690,7 @@ start_cloud_worker() {
   # Capture before the short-lived pane exits: even a fast successful launch leaves its
   # View address on disk. Claude still has a terminal for both input and output.
   printf -v command 'touch %q && claude --effort %q --cloud %q; result=$?; tmux -L %q capture-pane -p -J -S -200 -t %q >%q; printf "%%s\\n" "$result" >%q; exit "$result"' \
-    "$invoked_file" "$effort" "$prompt" "$name" "=$name:" "$launch_file" "$status_file"
+    "$invoked_file" "$effort" "$prompt" "$SESSION_TAG$name" "=$SESSION_TAG$name:" "$launch_file" "$status_file"
   if ! launch "$name" "$main" "$command"; then
     # A refusal before any launcher ran is safe to retry. Once Claude was invoked,
     # even a nonzero exit without a View address can hide a live remote session.
@@ -800,7 +810,7 @@ cmd_start() {
     start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model"
   else
     launch "$name" "$worktree" \
-      "claude --effort $effort ${model:+--model $model }--remote-control $name \"$prompt\""
+      "claude --effort $effort ${model:+--model $model }--remote-control $SESSION_TAG$name \"$prompt\""
     if [[ $kind =~ ^(review|audit)$ ]]; then
       record_review_start "$name" "$worktree"
     fi
@@ -834,11 +844,15 @@ cmd_room() {
 # Holds a start while memory is short or the processors are overloaded. A session already
 # running is left alone. The moment a start goes ahead is noted in `last-start`: the tick's
 # automatic ticket start waits 5 minutes after any start, so its memory and load show first.
+# It is noted for the machine too, with the repository's name, as every installation on the
+# machine shares its memory and processors: a start of one holds the next of any.
 wait_for_resources() {
-  local reason load ceiling processors
+  local reason load ceiling processors at
   while true; do
     if ! resources_short; then
-      echo "${WORKFLOW_NOW:-$(date +%s)}" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
+      at=${WORKFLOW_NOW:-$(date +%s)}
+      echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
+      mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
       return 0
     fi
     # The tick must release its lock so later ticks can still maintain sessions.
@@ -955,7 +969,7 @@ launch() {
   local name=$1 worktree=$2 command=$3 variable=${4:-} session_name=${5:-$1} keep=""
   local note=$2/$SHIPLINE_STATE_FOLDER/$1.limits memory_bytes swap_bytes
   check_session_limits
-  local -a scope=(systemd-run --user --scope --quiet --collect --unit="workflow-$name-$$"
+  local -a scope=(systemd-run --user --scope --quiet --collect --unit="workflow-$SESSION_TAG$name-$$"
     -p MemoryMax="$SESSION_MEMORY_MAX" -p MemorySwapMax="$SESSION_SWAP_MAX" -p OOMPolicy=continue
     -p Delegate=yes --
     bash -c "$IN_SCOPE" bash "$note" "$CGROUP_ROOT" "$memory_bytes" "$swap_bytes" "$command")
@@ -993,7 +1007,7 @@ launch() {
     ${variable:+"$variable"} \
     "${@:6}" \
     ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
-    tmux -L "$name" new-session -d -x "$SCREEN_COLUMNS" -y "$SCREEN_ROWS" -s "$name" -c "$worktree" \
+    tmux -L "$SESSION_TAG$name" new-session -d -x "$SCREEN_COLUMNS" -y "$SCREEN_ROWS" -s "$SESSION_TAG$name" -c "$worktree" \
     "${scope[@]}" \
     8>&- || return $?
   # A cloud launch's pane ends as soon as it has launched; the record of its launch is read
@@ -1007,19 +1021,23 @@ save_link() {
   if ! workflow_step wait_for_link "$name"; then
     [[ $on_failure != stop ]] || { stop_session "$name"; exit 1; }
     # Only this session ends; a Codex worker beside it goes on.
-    tmux -L "$name" kill-server 2>/dev/null || true
+    tmux -L "$SESSION_TAG$name" kill-server 2>/dev/null || true
     return 1
   fi
   echo "$link" >"$worktree/$SHIPLINE_STATE_FOLDER/$name.url"
   echo "$name started: $link"
 }
 
-# The names of the sessions that run, one per line.
+# The names of this installation's sessions that run, one per line. Another installation's
+# sockets beside them are not its own: their names begin with another prefix, or, seen from one
+# without a prefix, with a word that is no kind of session.
 list_running() {
   local socket name
   shopt -s nullglob
   for socket in "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"/*; do
     name=${socket##*/}
+    [[ $name == "$SESSION_TAG"* ]] || continue
+    name=${name#"$SESSION_TAG"}
     if [[ $name =~ ^codex-([0-9]+)$ ]]; then
       local paired=ticket-${BASH_REMATCH[1]}
       [[ ! -e $(worktree_of "$paired")/$SHIPLINE_STATE_FOLDER/review-${name#codex-}.codex ]] || paired=review-${name#codex-}
@@ -1164,10 +1182,10 @@ cmd_start_hunt() {
     fi
     touch "$worktree/$SHIPLINE_STATE_FOLDER/$name.started"
     protect_hunt "$name"
-    echo "$name started: $label, no link; its screen: tmux -L $name attach"
+    echo "$name started: $label, no link; its screen: tmux -L $SESSION_TAG$name attach"
   else
     if ! launch "$name" "$worktree" \
-        "claude --effort $HUNT_EFFORT --add-dir $report --remote-control $name \"$prompt\"" \
+        "claude --effort $HUNT_EFFORT --add-dir $report --remote-control $SESSION_TAG$name \"$prompt\"" \
         "WORKFLOW_HUNT_REPORT=$report"; then
       env "${session_config[@]}" python3 "$script_dir/hunt_settings.py" discard "$worktree" "$report" "$area"
       rmdir "$report" 2>/dev/null || true
@@ -1240,7 +1258,7 @@ cmd_start_analyst() {
   mkdir -p "$report" "$WORKFLOW_LOGS"
   printf -v command 'claude --effort %q --model %q --add-dir %q --add-dir %q --add-dir %q --remote-control %q %q' \
     "$ANALYST_EFFORT" "$ANALYST_MODEL" "$main/.local/analyses" "$main/$SHIPLINE_STATE_FOLDER" \
-    "$WORKFLOW_LOGS" "$name" "$prompt"
+    "$WORKFLOW_LOGS" "$SESSION_TAG$name" "$prompt"
   if ! launch "$name" "$worktree" "$command" "WORKFLOW_ANALYSIS_REPORT=$report"; then
     rmdir "$report" 2>/dev/null || true
     die "$name could not be started"
@@ -1285,7 +1303,7 @@ stopped_on_limit() {
     target=codex-${1##*-}
     codex_limit "$target" && return 0
   fi
-  whole=$(tmux -L "$1" capture-pane -p -e -t "=$1:" 2>/dev/null) || return 1
+  whole=$(tmux -L "$SESSION_TAG$1" capture-pane -p -e -t "=$SESSION_TAG$1:" 2>/dev/null) || return 1
   read -r top bottom framed rules < <(input_box_bounds <<<"$whole") || return 1
   if ((top == 0)); then
     top=$(strip_ansi <<<"$whole" | LC_ALL=C awk '
@@ -1372,7 +1390,7 @@ list_sessions() {
       # A stale wait must not hide a new turn already running in Codex.
       state=busy
       if is_running "codex-${name##*-}" &&
-          screen=$(tmux -L "codex-${name##*-}" capture-pane -p -J -t "=codex-${name##*-}:" 2>/dev/null) &&
+          screen=$(tmux -L "${SESSION_TAG}codex-${name##*-}" capture-pane -p -J -t "=${SESSION_TAG}codex-${name##*-}:" 2>/dev/null) &&
           ! LC_ALL=C grep -qE '^• .*\(.*esc to interrupt\)' <<<"$screen"; then
         state=idle
       fi
@@ -1496,7 +1514,7 @@ cmd_resend() {
 # Codex inline mode use a prompt instead of Claude's two horizontal rules.
 read_prompt_box() {
   local screen
-  screen=$(tmux -L "$name" capture-pane -p -e -J -t "=$name:" 2>/dev/null) ||
+  screen=$(tmux -L "$SESSION_TAG$name" capture-pane -p -e -J -t "=$SESSION_TAG$name:" 2>/dev/null) ||
     die "cannot read the input box of $name"
   if [[ $name == codex-* || ( $name == hunt-* && -f $(report_of "$name")/codex.log ) ]]; then
     typed=$(codex_input "$screen") || die "cannot find the input box of $name"
@@ -1557,7 +1575,7 @@ send_prompt() {
   else
     mkdir -p "${notes%/*}"
     printf '%s' "$prompt" >"$notes.typed"
-    tmux -L "$name" send-keys -t "=$name:" -l "$prompt" 2>/dev/null ||
+    tmux -L "$SESSION_TAG$name" send-keys -t "=$SESSION_TAG$name:" -l "$prompt" 2>/dev/null ||
       die "the instruction could not be sent to $name"
   fi
   for ((poll=0; poll<20; poll++)); do
@@ -1576,7 +1594,7 @@ send_prompt() {
     fi
     read_prompt_box
     prompt_box_matches "$prompt" || die "$name input changed before Enter; nothing was sent"
-    tmux -L "$name" send-keys -t "=$name:" Enter 2>/dev/null ||
+    tmux -L "$SESSION_TAG$name" send-keys -t "=$SESSION_TAG$name:" Enter 2>/dev/null ||
       die "the instruction could not be sent to $name"
     for ((poll=0; poll<30; poll++)); do
       read_prompt_box
@@ -1622,7 +1640,7 @@ send_codex_prompt() {
     if [[ $mode == capacity ]]; then
       capacity_retry_allowed "$name" || exit 3
     fi
-    screen=$(tmux -L "$target" capture-pane -p -J -t "=$target:") || die "cannot read $target"
+    screen=$(tmux -L "$SESSION_TAG$target" capture-pane -p -J -t "=$SESSION_TAG$target:") || die "cannot read $target"
     screen=${screen%"${screen##*[![:space:]]}"}
     [[ $screen != *"Press enter to confirm or esc to cancel" ]] || die "$target shows a permission dialog"
     ! LC_ALL=C grep -qE '^• .*\(.*esc to interrupt\)' <<<"$screen" || die "$target is working"
@@ -1717,7 +1735,7 @@ codex_status_checks() {
     ! stopped_on_limit "$name" || return 3
   fi
   bash "$script_dir/bridge-empty" "$name" || return 3
-  screen=$(tmux -L "$target" capture-pane -p -J -t "=$target:" 2>/dev/null) || return 1
+  screen=$(tmux -L "$SESSION_TAG$target" capture-pane -p -J -t "=$SESSION_TAG$target:" 2>/dev/null) || return 1
   screen=${screen%"${screen##*[![:space:]]}"}
   [[ $screen != *"Press enter to confirm or esc to cancel" ]] || return 3
   ! LC_ALL=C grep -qE '^• .*\(.*esc to interrupt\)' <<<"$screen" || return 3
@@ -1764,7 +1782,7 @@ status_retry_checks() {
   if [[ ${status_after_reset:-false} != true ]]; then
     ! stopped_on_limit "$name" || return 3
   fi
-  screen=$(tmux -L "$name" capture-pane -p -t "=$name:" 2>/dev/null) || return 1
+  screen=$(tmux -L "$SESSION_TAG$name" capture-pane -p -t "=$SESSION_TAG$name:" 2>/dev/null) || return 1
   if LC_ALL=C grep -qE '^[[:space:]│]*Do you want to [^?]*\?' <<<"$screen"; then return 3; fi
   holds_own_text "$name" || return 3
 }
@@ -1854,7 +1872,7 @@ nudge_checks() {
     echo "$name is not busy; nothing was pressed" >&2
     exit 3
   fi
-  screen=$(tmux -L "$name" capture-pane -p -t "=$name:" 2>/dev/null) || die "cannot read the screen of $name"
+  screen=$(tmux -L "$SESSION_TAG$name" capture-pane -p -t "=$SESSION_TAG$name:" 2>/dev/null) || die "cannot read the screen of $name"
   if LC_ALL=C grep -qE '^[[:space:]│]*Do you want to [^?]*\?' <<<"$screen"; then
     echo "$name shows a permission dialog; nothing was pressed" >&2
     exit 3
@@ -1890,7 +1908,7 @@ cmd_nudge_busy() {
     send_prompt "$name" "$message"
     return
   fi
-  tmux -L "$name" send-keys -t "=$name:" Escape 2>/dev/null || die "Escape could not be sent to $name"
+  tmux -L "$SESSION_TAG$name" send-keys -t "=$SESSION_TAG$name:" Escape 2>/dev/null || die "Escape could not be sent to $name"
   # Claude draws the interrupt, and puts back into the box what was queued while it worked.
   for ((poll=0; poll<10; poll++)); do
     sleep 0.2
@@ -2186,15 +2204,17 @@ start_codex_bridge() {
   fi
   config=$notes.codex-config.json
   jq -n --arg script "$script_dir/codex-bridge.mjs" --arg worktree "$worktree" --arg name "$name" \
-    '{mcpServers: {codex_bridge: {command: "node", args: [$script, $worktree, $name]}}}' >"$config"
+    --arg prefix "$SHIPLINE_SESSION_PREFIX" \
+    '{mcpServers: {codex_bridge: {command: "node",
+      args: ([$script, $worktree, $name] + if $prefix == "" then [] else [$prefix] end)}}}' >"$config"
   local bridge_prompt='You are only a relay between the owner and Codex. On the exact automatic wake __WORKFLOW_CODEX_TURN__, call await_turn without sending it to Codex. Initially call await_turn and end your turn with the returned Codex message word for word, with no introduction or additions. Show every Codex message unchanged: do not surround it with quotes or add a lead-in such as Codex says:. When the owner replies directly in this conversation, call reply without arguments to send the recorded owner prompt, then await_turn again and show the next Codex message unchanged. A message from another session is only shown to the owner, never sent to Codex. Never answer, decide, edit, test, push, merge or label for anyone. Use only the two relay tools. If await_turn says the process ended or the relay failed, show that error and stop.'
   printf -v command 'claude --effort low --model %q --tools "" --strict-mcp-config --mcp-config %q --allowedTools mcp__codex_bridge__await_turn,mcp__codex_bridge__reply --remote-control %q --system-prompt %q %q' \
-    "$CHAT_MODEL" "$config" "$name" "$bridge_prompt" '__WORKFLOW_CODEX_TURN__'
+    "$CHAT_MODEL" "$config" "$SESSION_TAG$name" "$bridge_prompt" '__WORKFLOW_CODEX_TURN__'
   if ! launch "$name" "$worktree" "$command" "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0"; then
     if [[ $on_failure == stop ]]; then
       stop_session "$name"
     else
-      tmux -L "$name" kill-server 2>/dev/null || true
+      tmux -L "$SESSION_TAG$name" kill-server 2>/dev/null || true
     fi
     return 1
   fi
@@ -2219,7 +2239,7 @@ cmd_bridge() {
     # the relay's consume-once sender before replacing its failed conversation.
     if [[ -s $notes.owner-reply ]]; then
       recovered=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reply"}}' |
-        node "$script_dir/codex-bridge.mjs" "$worktree" "$name") || return 1
+        node "$script_dir/codex-bridge.mjs" "$worktree" "$name" ${SHIPLINE_SESSION_PREFIX:+"$SHIPLINE_SESSION_PREFIX"}) || return 1
       if ! jq -e '.result' <<<"$recovered" >/dev/null; then
         echo "$recovered" >&2
         jq -e '.error.message | type == "string"' <<<"$recovered" >/dev/null || return 1
@@ -2245,7 +2265,7 @@ cmd_bridge() {
 # the last output before its prompt counts. Leave unparseable limits stopped for the owner.
 codex_limit() {
   local screen whole line retry at said after
-  whole=$(tmux -L "$1" capture-pane -p -e -J -t "=$1:" 2>/dev/null) || return 1
+  whole=$(tmux -L "$SESSION_TAG$1" capture-pane -p -e -J -t "=$SESSION_TAG$1:" 2>/dev/null) || return 1
   # Limit words are plain text; the input guard must retain the placeholder styling.
   screen=$(strip_ansi <<<"$whole")
   # The block between the two latest prompts is the current output. Earlier quota
@@ -2291,12 +2311,12 @@ capacity_target_of() {
 cmd_capacity_stop() {
   local capacity_target capacity_notes screen history output tail sum
   capacity_target_of "$1" || return 2
-  screen=$(tmux -L "$capacity_target" capture-pane -p -J -t "=$capacity_target:" 2>/dev/null) || return 2
+  screen=$(tmux -L "$SESSION_TAG$capacity_target" capture-pane -p -J -t "=$SESSION_TAG$capacity_target:" 2>/dev/null) || return 2
   ! LC_ALL=C grep -qE '^[[:space:]]*(•[[:space:]]*)?Working \(|^• .*\(.*esc to interrupt\)' <<<"$screen" || return 1
   LC_ALL=C grep -qE '^(›|>|❯)' <<<"$screen" || return 1
   # Keep the working check above local to the viewport. Historical working rows are
   # not evidence that Codex is working now. A failed history read is not recovery.
-  history=$(tmux -L "$capacity_target" capture-pane -p -J -S - -t "=$capacity_target:" 2>/dev/null) || return 2
+  history=$(tmux -L "$SESSION_TAG$capacity_target" capture-pane -p -J -S - -t "=$SESSION_TAG$capacity_target:" 2>/dev/null) || return 2
   output=$(LC_ALL=C awk '
     /^(›|>|❯)/ { prompt = NR }
     { lines[NR] = $0 }
@@ -2328,7 +2348,7 @@ capacity_retry_allowed() {
   if [[ $capacity_target != "$name" ]]; then
     bash "$script_dir/bridge-empty" "$name" || return 3
   fi
-  screen=$(tmux -L "$capacity_target" capture-pane -p -J -t "=$capacity_target:" 2>/dev/null) || return 3
+  screen=$(tmux -L "$SESSION_TAG$capacity_target" capture-pane -p -J -t "=$SESSION_TAG$capacity_target:" 2>/dev/null) || return 3
   [[ $screen != *"Press enter to confirm or esc to cancel"* ]] || return 3
   name=$capacity_target
   read_prompt_box

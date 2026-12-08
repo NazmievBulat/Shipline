@@ -54,9 +54,3 @@ config_environment() {
     printf 'Environment="%s=%s"\n' "$key" "$value"
   done
 }
-
-config_command_prefix() {
-  [[ -z $named_config ]] || printf 'SHIPLINE_CONFIG=%q ' "$SHIPLINE_CONFIG"
-  [[ -z $named_config_home ]] || printf 'XDG_CONFIG_HOME=%q ' "$named_config_home"
-  return 0
-}

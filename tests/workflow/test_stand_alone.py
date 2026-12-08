@@ -407,7 +407,7 @@ def test_install_timer_runs_without_the_gh_installer(workflow: Workflow) -> None
     assert done.returncode == 0, done.stderr
     assert workflow.calls("systemctl") == [
         "systemctl --user daemon-reload",
-        "systemctl --user enable --now workflow-tick.timer",
+        "systemctl --user enable --now shipline-tick-example-org-example-app.timer",
     ]
 
 

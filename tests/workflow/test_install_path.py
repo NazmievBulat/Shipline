@@ -398,12 +398,13 @@ def test_install_hooks_and_install_timer_write_the_checkout_s_paths_and_the_repo
     assert hooks.returncode == 0, hooks.stderr
     assert timer.returncode == 0, timer.stderr
     settings = json.loads((fake_home / ".claude" / "settings.json").read_text())
-    command = f"bash {launcher} --repo {workflow.repo} notify 2>/dev/null || true"
+    command = f"bash {launcher} notify 2>/dev/null || true"
     assert {
         event: [hook["command"] for entry in entries for hook in entry["hooks"]]
         for event, entries in settings["hooks"].items()
     } == {event: [command] for event in ("Stop", "UserPromptSubmit", "Notification", "PreToolUse")}
-    service = (fake_home / ".config" / "systemd" / "user" / "workflow-tick.service").read_text()
+    units = fake_home / ".config" / "systemd" / "user"
+    service = (units / "shipline-tick-example-org-example-app.service").read_text()
     lines = service.splitlines()
     assert f"WorkingDirectory={workflow.repo}" in lines
     assert f'Environment="SHIPLINE_REPO={workflow.repo}"' in lines
@@ -413,14 +414,15 @@ def test_install_hooks_and_install_timer_write_the_checkout_s_paths_and_the_repo
     assert link.is_symlink()
     assert link.resolve() == launcher.resolve()
 
-    # The hook a session runs reaches the checkout's `notify`, on the repository named.
+    # The hook a session runs reaches the checkout's `notify`, on the repository the session's
+    # own environment names, as every session is started with it.
     (workflow.script.parent / "notify").write_text(
         f'printf "%s\\n" "$PWD" "$SHIPLINE_REPO" "$*" > "{workflow.state}/notified"\n'
     )
     done = subprocess.run(
         ["bash", "-c", command],
         cwd=worktree,
-        env=workflow.env,
+        env={**workflow.env, "SHIPLINE_REPO": str(workflow.repo)},
         input="{}\n",
         text=True,
         check=False,

@@ -500,6 +500,22 @@ def watch_room(notes: Path, parent: int) -> None:
         time.sleep(LOOK_SECONDS)
 
 
+# The last start of any installation on this machine, which `session` and the pick note beside
+# their own.
+MACHINE_LAST_START = Path.home() / ".local/state/workflow/last-start"
+
+
+def last_start(notes: Path) -> int:
+    """When a session last started: on this repository, or on any other the machine serves."""
+    moments = [0]
+    for path in (notes / "last-start", MACHINE_LAST_START):
+        try:
+            moments.append(int(path.read_text().split()[0]))
+        except OSError, ValueError, IndexError:
+            pass
+    return max(moments)
+
+
 def machine_wait(notes: Path) -> str | None:
     """Why the machine holds a start now, or None. Keep the pick's own resource checks too."""
     observed = observe_room(notes)
@@ -508,10 +524,7 @@ def machine_wait(notes: Path) -> str | None:
     since, moment = observed
     if moment - since < ROOM_SECONDS:
         return "memory and load have been under the ceilings for less than 10 minutes"
-    try:
-        last = int((notes / "last-start").read_text().split()[0])
-    except OSError, ValueError, IndexError:
-        last = 0
+    last = last_start(notes)
     if moment - last < QUIET_SECONDS:
         return "a session started in the last 5 minutes"
     return usage_wait(moment)
@@ -626,7 +639,7 @@ def tell(notes: Path, lines: dict[str, str], started: str | None) -> None:
     temporary = notes / ".start-status.json.new"
     temporary.write_text(json.dumps(lines) + "\n")
     temporary.replace(status)
-    log = Path.home() / ".local" / "state" / "workflow" / "wake.log"
+    log = CONFIG.log_folder / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as file:
         for line in changed:
@@ -872,7 +885,12 @@ def pick(main: Path, snapshot: Path) -> int:
             print(f"{number} waits: {machine}")
             lines["next"] = f"{number} waits: {MACHINE_WAIT}"
         elif add_label(number):
-            (notes / "last-start").write_text(f"{now()}\n")
+            moment = now()
+            (notes / "last-start").write_text(f"{moment}\n")
+            # The machine's too, at once: its worker starts only at the next tick, and another
+            # repository's pick in between holds by it as this repository's next pick does.
+            MACHINE_LAST_START.parent.mkdir(parents=True, exist_ok=True)
+            MACHINE_LAST_START.write_text(f"{moment} {CONFIG.repository}\n")
             started = f"started {number} (priority {name})"
             print(started)
         else:

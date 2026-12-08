@@ -83,7 +83,18 @@ THRESHOLDS: dict[str, float] = {
     "group_cores": 2,
 }
 
-STATE = Path.home() / ".local" / "state" / "workflow"
+
+def _state() -> Path:
+    """The installation's log folder (`Config.log_folder`). Read when the module is loaded, it
+    must not stop what needs no configuration (`flow-page --serve`): without one it is the
+    folder of an installation without a prefix, and what needs the configuration says why."""
+    try:
+        return workflow_config.log_folder()
+    except workflow_config.ConfigError:
+        return Path.home() / ".local" / "state" / "workflow"
+
+
+STATE = _state()
 SAMPLES = STATE / "machine.jsonl"
 KEEP_SAMPLES_SECONDS = 8 * 86400
 # The file is written again only once its oldest sample is this old: once a day, not each tick.
@@ -112,10 +123,11 @@ LOADAVG = Path(os.environ.get("WORKFLOW_LOADAVG_FILE") or PROC / "loadavg")
 PAGE = resource.getpagesize()
 HERE = Path(__file__).resolve().parent
 
-# `session` starts each session's command in a scope of its own, `workflow-<name>-<pid>.scope`;
-# the tick runs as the systemd user service `workflow-tick` (`install-timer`).
+# `session` starts each session's command in a scope of its own, `workflow-<name>-<pid>.scope`,
+# its name on the machine; the tick runs as the systemd user service `install-timer` names
+# (`Config.tick_units`), counted as `workflow-tick` whatever its unit is called.
 SESSION_SCOPE = re.compile(r"workflow-(?P<name>.+)-[0-9]+\.scope")
-TICK_SERVICE = "workflow-tick.service"
+TICK_GROUP = "workflow-tick"
 ROUND = re.compile(r"<!-- workflow-review round=(\d+)(?: result=(sent-back|passed))? -->")
 CHECK_IN = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  .+")
 TICK_LINE = re.compile(r"(\d{9,}) (.+)")
@@ -246,12 +258,14 @@ def _processors() -> int | None:
         return None
 
 
-def _groups(prefix: str | None) -> dict[str, int]:
-    """The CPU time, in microseconds, of each session's scope, of the tick's service and, when
+def _groups(config: workflow_config.Config, prefix: str | None) -> dict[str, int]:
+    """The CPU time, in microseconds, of each of the installation's own sessions' scopes, of its
+    tick's service and, when
     the runner pool names its prefix, of each of its services and containers, all named
     `<prefix>-runner…`. A group's time holds its children's: nothing below a matched group is
     read again."""
     found: dict[str, int] = {}
+    ticks = config.tick_units
     # `<prefix>-runner@1.service` is an ordinary runner, `<prefix>-runner-lend.service` another
     # of the pool's units.
     pool = prefix and re.compile(rf"{re.escape(prefix)}-runner(?:[-@].+)?\.(?:service|scope)")
@@ -259,9 +273,13 @@ def _groups(prefix: str | None) -> dict[str, int]:
         name = os.path.basename(folder)
         key = None
         if session := SESSION_SCOPE.fullmatch(name):
-            key = session["name"]
-        elif name == TICK_SERVICE:
-            key = name.removesuffix(".service")
+            key = config.own_session(session["name"])
+            if key is None:
+                # Another installation's session: its group is its own, read by nobody here.
+                children.clear()
+                continue
+        elif name in ticks:
+            key = TICK_GROUP
         elif pool and pool.fullmatch(name):
             key = name.rsplit(".", 1)[0]
         if key is None:
@@ -344,7 +362,7 @@ def sample(listed: str | None = None) -> int:
             else None
         ),
         # The runner pool names its services and containers by `runner.prefix`.
-        "groups": _groups(config.runner.prefix),
+        "groups": _groups(config, config.runner.prefix),
         "sessions": (
             _sessions()
             if listed is None

@@ -63,7 +63,9 @@ def test_the_hooks_are_added_to_settings_that_do_not_exist_yet(workflow: Workflo
     assert hooks["Notification"][0]["matcher"] == "permission_prompt"
 
 
-def test_each_hook_calls_notify_on_the_main_checkout_with_ten_seconds(workflow: Workflow) -> None:
+def test_each_hook_calls_notify_for_any_repository_with_ten_seconds(workflow: Workflow) -> None:
+    """One set of hooks serves every repository on the machine: `notify` reads the session's
+    repository from the session's own environment."""
     workflow.run_script("install-hooks")
 
     assert workflow.home
@@ -72,11 +74,11 @@ def test_each_hook_calls_notify_on_the_main_checkout_with_ten_seconds(workflow: 
         [hook] = entries[0]["hooks"]
         assert hook["type"] == "command"
         assert hook["timeout"] == 10
-        command = f"bash {launcher} --repo {workflow.repo} notify 2>/dev/null || true"
+        command = f"bash {launcher} notify 2>/dev/null || true"
         assert hook["command"] == command
 
 
-def test_installed_from_a_worktree_the_hooks_still_name_the_main_checkout(
+def test_installed_from_a_worktree_the_hooks_name_no_checkout_of_the_repository(
     workflow: Workflow,
 ) -> None:
     worktree = workflow.add_worktree(7)
@@ -85,8 +87,27 @@ def test_installed_from_a_worktree_the_hooks_still_name_the_main_checkout(
 
     assert done.returncode == 0, done.stderr
     [command] = _commands(_settings(workflow), "Stop")
-    assert f" --repo {workflow.repo} notify " in command
-    assert str(worktree) not in command
+    assert str(workflow.repo) not in command
+    assert "--repo" not in command
+
+
+def test_a_hook_an_older_shipline_wrote_for_one_repository_serves_them_all_now(
+    workflow: Workflow,
+) -> None:
+    assert workflow.home
+    launcher = workflow.home / "bin" / "shipline"
+    older = (
+        f"SHIPLINE_CONFIG=/where/config.json bash {launcher} --repo {workflow.repo} notify"
+        " 2>/dev/null || true"
+    )
+    entry = {"hooks": [{"type": "command", "command": older, "timeout": 10}]}
+    _write_settings(workflow, json.dumps({"hooks": {"Stop": [entry]}}))
+
+    workflow.run_script("install-hooks")
+
+    assert _commands(_settings(workflow), "Stop") == [
+        f"bash {launcher} notify 2>/dev/null || true"
+    ]
 
 
 def test_a_hook_written_when_the_scripts_were_in_the_repository_is_replaced_by_ours(
@@ -99,7 +120,7 @@ def test_a_hook_written_when_the_scripts_were_in_the_repository_is_replaced_by_o
     workflow.run_script("install-hooks")
 
     [command] = _commands(_settings(workflow), "Stop")
-    assert command.endswith(f" --repo {workflow.repo} notify 2>/dev/null || true")
+    assert command.endswith("/bin/shipline notify 2>/dev/null || true")
     assert "scripts/workflow" not in command
 
 
@@ -345,7 +366,7 @@ def test_another_hook_beside_ours_from_a_moved_checkout_is_left_as_it_is(
 ) -> None:
     workflow.run_script("install-hooks")
     ours = _commands(_settings(workflow), "Stop")[0]
-    moved = ours.replace(str(workflow.repo), "/where/the/checkout/was")
+    moved = ours.replace(str(workflow.home), "/where/the/checkout/was")
     entry = {"hooks": [{"type": "command", "command": c} for c in ("say done", moved)]}
     _write_settings(workflow, json.dumps({"hooks": {"Stop": [entry]}}))
 
@@ -361,14 +382,14 @@ def test_our_hook_is_known_again_when_the_checkout_path_has_a_shell_character(
     installed = _settings(workflow)
     for entries in installed["hooks"].values():
         command = entries[0]["hooks"][0]["command"]
-        entries[0]["hooks"][0]["command"] = command.replace(str(workflow.repo), r"/old/a\&b\;c\|d")
+        entries[0]["hooks"][0]["command"] = command.replace(str(workflow.home), r"/old/a\&b\;c\|d")
     _write_settings(workflow, json.dumps(installed, indent=2) + "\n")
 
     workflow.run_script("install-hooks")
 
     for event in ("Stop", "UserPromptSubmit", "Notification", "PreToolUse"):
         [command] = _commands(_settings(workflow), event)
-        assert str(workflow.repo) in command
+        assert str(workflow.home) in command
 
 
 def test_a_hook_of_the_owner_before_another_tool_is_left_beside_ours(workflow: Workflow) -> None:
@@ -385,7 +406,7 @@ def test_a_hook_of_the_owner_before_another_tool_is_left_beside_ours(workflow: W
 def test_a_command_that_holds_ours_among_others_is_left_as_it_is(workflow: Workflow) -> None:
     workflow.run_script("install-hooks")
     ours = _commands(_settings(workflow), "Stop")[0]
-    moved = ours.replace(str(workflow.repo), "/old")
+    moved = ours.replace(str(workflow.home), "/old")
     others = [
         f"{moved}; say done",
         f"cd /x && {moved}",

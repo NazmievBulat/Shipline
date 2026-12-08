@@ -85,6 +85,15 @@ _AREA = re.compile(r"[a-z0-9][a-z0-9-]*")
 _SCREEN = re.compile(r"/[A-Za-z0-9/._~:@%+*\[\]{}-]*")
 _SETTING_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 _PLANS = re.compile(r"[A-Za-z0-9/._-]+")
+# The word before an installation's session names (`app-ticket-4`): no dash, so the first word of
+# a name is its prefix, and never a kind of session, so an unprefixed name never reads as one.
+_SESSION_PREFIX = re.compile(r"[a-z0-9]{1,12}")
+# The words a session's name begins with on the machine, the panes a wake opens on cloud workers
+# (`wake-<name>`) among them: a prefix is never one, so a name splits back into its parts.
+SESSION_KINDS = ("analyst", "audit", "cloud", "codex", "hunt", "review", "ticket", "wake")
+# Where `install-timer` records the prefix it derived for a new installation, in the main
+# checkout's state folder.
+SESSION_PREFIX_RECORD = "session-prefix"
 
 
 class ConfigError(Exception):
@@ -572,6 +581,7 @@ class Config:
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
     runner: Runner = section(position=8)
+    session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
     workflows: Workflows = section(position=6)
@@ -643,6 +653,58 @@ class Config:
     def checkout_of(self, state: Path) -> Path:
         """The checkout a state folder is in, however many folders deep it is named."""
         return state.parents[len(PurePosixPath(self.state_folder).parts) - 1]
+
+    @property
+    def sessions_prefix(self) -> str:
+        """The installation's session prefix: the key, else the word `install-timer` recorded
+        for a new installation, else none (an installation from before prefixes)."""
+        if self.session_prefix is not None:
+            return self.session_prefix
+        record = self.state() / SESSION_PREFIX_RECORD
+        try:
+            word = record.read_text().strip()
+        except FileNotFoundError:
+            return ""
+        except (OSError, UnicodeError) as error:
+            raise ConfigError(f"{record}: cannot be read: {error}") from None
+        if word and not (_SESSION_PREFIX.fullmatch(word) and word not in SESSION_KINDS):
+            raise ConfigError(f"{record}: not a session prefix: {word}")
+        return word
+
+    @property
+    def tick_units(self) -> tuple[str, ...]:
+        """The systemd user services that run this installation's tick: an installation from
+        before session prefixes still runs as `workflow-tick` until `install-timer` moves it to
+        the unit named after the repository."""
+        unit = f"shipline-tick-{self.repository.replace('/', '-')}.service"
+        return (unit,) if self.sessions_prefix else ("workflow-tick.service", unit)
+
+    def own_session(self, machine_name: str) -> str | None:
+        """The name of this installation's session that runs on the machine as `machine_name`;
+        None for a session of another installation."""
+        prefix = self.sessions_prefix
+        if prefix:
+            return machine_name.removeprefix(f"{prefix}-") if machine_name.startswith(
+                f"{prefix}-"
+            ) else None
+        first, _, rest = machine_name.partition("-")
+        # A prefix is never a kind of session, so a kind after one names another installation.
+        other = first not in SESSION_KINDS and rest.partition("-")[0] in SESSION_KINDS
+        return None if other else machine_name
+
+    @property
+    def log_folder(self) -> Path:
+        """Where the tick and the wake keep their logs and notes outside the repository:
+        `~/.local/state/workflow`, or the folder named by the installation's session prefix in
+        it, so two repositories on one machine never write into each other's files."""
+        folder = Path.home() / ".local" / "state" / "workflow"
+        return folder / self.sessions_prefix if self.sessions_prefix else folder
+
+    def session_name(self, name: str) -> str:
+        """The name a session runs under on the machine: its tmux socket and session, its Remote
+        Control name and its scope."""
+        prefix = self.sessions_prefix
+        return f"{prefix}-{name}" if prefix else name
 
     def hot_paths_of(self, path: str) -> list[str]:
         """The hot paths a file of the repository matches, in the order of the file."""
@@ -804,6 +866,8 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                     f"not {json.dumps(value)}"
                 )
             merged[key] = value
+        elif DECLARATIONS[name].kind == "session-prefix":
+            merged[key] = _session_prefix(given[key], name)
         elif DECLARATIONS[name].kind == "repository":
             value = given[key]
             if value is not None and (
@@ -1111,6 +1175,31 @@ def _suites(given: Any) -> tuple[Suite, ...]:
             Suite(name, suite["select"], suite["run"], workers, part, suite.get("probe"))
         )
     return tuple(suites)
+
+
+def _session_prefix(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not (
+        value == "" or _SESSION_PREFIX.fullmatch(value) and value not in SESSION_KINDS
+    ):
+        raise ConfigError(
+            f"{FILE}: {name} must be empty or at most 12 lowercase letters and digits, and no "
+            f"kind of session ({', '.join(SESSION_KINDS)}), not {json.dumps(value)}"
+        )
+    return value
+
+
+def derived_session_prefix(repository: str, taken: Iterable[str] = ()) -> str:
+    """The prefix of a new installation: its repository's name in lowercase letters and digits,
+    at most 12, followed by a digit when another installation on the machine has it."""
+    word = re.sub(r"[^a-z0-9]", "", repository.rsplit("/", 1)[-1].lower())[:12] or "repo"
+    if word in SESSION_KINDS:
+        word = (word + "repo")[:12]
+    taken = set(taken)
+    for number in range(2, 100):
+        if word not in taken:
+            return word
+        word = word[: 12 - len(str(number))].rstrip("0123456789") + str(number)
+    raise ConfigError(f"no free session prefix for {repository}: name one as session_prefix")
 
 
 def _relative(value: str, name: str) -> str:
@@ -1564,6 +1653,11 @@ def current() -> Config:
     return load()
 
 
+def log_folder() -> Path:
+    """The log folder of the installation Shipline works on (`Config.log_folder`)."""
+    return current().log_folder
+
+
 def _conflict_values(config: Config) -> dict[str, Any] | None:
     """Preserve legacy exports and the meaning of omitted Codex options."""
     conflict = vars(config.conflict_review).copy() if config.conflict_review else None
@@ -1622,6 +1716,7 @@ def shell(config: Config, *, posix: bool = False) -> str:
         (31, "CONFIG", str(config.path) if os.path.lexists(config.path) else ""),
         (32, "CONFIG_JSON", json.dumps(config.given, separators=(",", ":"))),
         (33, "INSTALL_FOLDER", str(config.install_folder) if config.install_folder else ""),
+        (53, "SESSION_PREFIX", config.sessions_prefix),
     ]
     # Clear an inherited empty export too. A discovered checkout file must not become an
     # explicit external config for a child, which would invent an installation folder.
@@ -1635,7 +1730,8 @@ def shell(config: Config, *, posix: bool = False) -> str:
     # The main checkout, exported: every program the script starts works on the same repository,
     # whatever folder it starts in.
     lines.append(f"export SHIPLINE_REPO={shlex.quote(str(config.main))}")
-    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER")
+    # The session prefix too, for the helpers a script runs on its sessions (`bridge-empty`).
+    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER SHIPLINE_SESSION_PREFIX")
     if os.environ.get("SHIPLINE_CONFIG"):
         lines.append("export SHIPLINE_CONFIG")
     return "\n".join(lines) + "\n"
@@ -1717,6 +1813,14 @@ def docs(*, write: bool = False) -> int:
 def main() -> int:
     if sys.argv[1:] in (["docs"], ["docs", "--write"]):
         return docs(write=sys.argv[-1] == "--write")
+    if len(sys.argv) >= 3 and sys.argv[1] == "derive-session-prefix":
+        # `install-timer`: the prefix of a new installation, beside the ones named after it.
+        try:
+            print(derived_session_prefix(sys.argv[2], sys.argv[3:]))
+        except ConfigError as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
     if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("shell", "sh", "json", "worktree-setup"):
         print("usage: workflow_config.py shell|sh|json|worktree-setup [folder] | docs [--write]", file=sys.stderr)
         return 2

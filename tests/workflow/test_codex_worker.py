@@ -350,6 +350,32 @@ def test_parse_failed_reply_is_forwarded_once_before_replacing_bridge(workflow: 
     assert len(workflow.calls("tmux codex-7 send-keys")) == 2
 
 
+def test_a_prefixed_installation_forwards_the_owner_s_reply_to_its_own_codex_only(
+    workflow: Workflow,
+) -> None:
+    """Another installation from before prefixes has a `codex-7` of its own on the machine."""
+    workflow.prefixed()
+    workflow.add_worktree(7)
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    workflow.running("exampleapp-ticket-7")
+    workflow.running("exampleapp-codex-7")
+    workflow.running("codex-7")
+    _notify(workflow, "Which option? Reply 1 or 2.", bridge=True)
+    workflow.notify({"hook_event_name": "UserPromptSubmit", "prompt": "1"})
+    workflow.screen(_PARSE_FAILURE.replace("● <invoke>", "\u276f 1\n● <invoke>"), "exampleapp-ticket-7")
+    workflow.screen(_CODEX_WAITING, "exampleapp-codex-7")
+    workflow.screen(_CODEX_WAITING, "codex-7")
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stderr
+    assert not (workflow.notes(7) / "ticket-7.owner-reply").exists()
+    assert len(workflow.calls("tmux exampleapp-codex-7 send-keys")) == 2
+    assert not workflow.calls("tmux codex-7 ")
+    assert workflow.is_running("codex-7")
+
+
 def test_failed_pending_reply_delivery_is_relayed_without_resending(workflow: Workflow) -> None:
     _codex(workflow)
     _notify(workflow, "Which option? Reply 1 or 2.", bridge=True)

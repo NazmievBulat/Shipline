@@ -86,13 +86,21 @@ def scope_words(name: str, unit: str, memory: str = "8G", swap: str = "4G") -> l
     ]
 
 
-def in_scope(arguments: list[str], name: str, memory: str = "8G", swap: str = "4G") -> list[str]:
+def in_scope(
+    arguments: list[str],
+    name: str,
+    memory: str = "8G",
+    swap: str = "4G",
+    *,
+    machine: str | None = None,
+) -> list[str]:
     """What `tmux new-session` was given for a session, its pane, its scope and the check the
     scope runs first left out once they are checked: the scope's limits, and the note
-    `<name>.limits` the check writes, in bytes as the kernel holds them."""
+    `<name>.limits` the check writes, in bytes as the kernel holds them. `machine` is the name
+    the session has on the machine, its repository's prefix before it, when it differs."""
     start = arguments.index("systemd-run")
     assert arguments[start - len(PANE_WORDS) : start] == PANE_WORDS
-    words = scope_words(name, arguments[start + 5], memory, swap)
+    words = scope_words(machine or name, arguments[start + 5], memory, swap)
     assert arguments[start : start + len(words)] == words
     check = arguments[start + len(words) : start + len(words) + 6]
     # The script `session` holds as IN_SCOPE: it reads the group the scope's process is in.
@@ -104,9 +112,10 @@ def in_scope(arguments: list[str], name: str, memory: str = "8G", swap: str = "4
     return arguments[: start - len(PANE_WORDS)] + arguments[start + len(words) + len(check) :]
 
 
-def session_arguments(state: Path, name: str) -> list[str]:
+def session_arguments(state: Path, name: str, machine: str | None = None) -> list[str]:
     """What `tmux new-session` was given for a session, its scope checked and left out."""
-    return in_scope((state / "args" / name).read_text().splitlines(), name)
+    arguments = (state / "args" / (machine or name)).read_text().splitlines()
+    return in_scope(arguments, name, machine=machine)
 
 
 def instruction(sentence: str) -> str:
@@ -395,7 +404,9 @@ case "$command" in
     # What the check the session's scope runs first notes: the limits are in place. As when they
     # are not, `limits-not-set-<name>` holds what the scope has instead, and the session ends at
     # once; `scope-not-checked-<name>` leaves it as it is, with no note.
-    if [[ $name != cloud-* && ! -e "@STATE@/scope-not-checked-$name" ]]; then
+    cloud=false
+    [[ $name != cloud-* && $name != *-cloud-* ]] || cloud=true
+    if [[ $cloud == false && ! -e "@STATE@/scope-not-checked-$name" ]]; then
       words=("$@")
       for ((at = 0; at < ${#words[@]}; at++)); do [ "${words[at]}" != -- ] || break; done
       note=${words[at + 5]}
@@ -406,7 +417,7 @@ case "$command" in
         echo "in place" > "$note"
       fi
     fi
-    if [[ $name == cloud-* ]]; then
+    if [[ $cloud == true ]]; then
       # Execute the real launcher argv after tmux's working-directory option.
       while [ "$1" != -c ]; do shift; done
       shift 2
@@ -919,6 +930,12 @@ class Workflow:
         (group / "memory.low").write_text("0\n")
         return group
 
+    def prefixed(self, prefix: str = "exampleapp") -> None:
+        """The session prefix `install-timer` records for a new installation."""
+        folder = self.repo / ".local" / "workflow"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "session-prefix").write_text(f"{prefix}\n")
+
     def socket(self, name: str) -> None:
         """The socket file a `tmux` server leaves behind, whether or not it still runs."""
         folder = self.root / "tmp" / f"tmux-{os.getuid()}"
@@ -1110,6 +1127,35 @@ def make_workflow(tmp_path: Path, bin_folder: Path) -> Workflow:
     shutil.copytree(template / "repo", made.repo, symlinks=True)
     made.git("remote", "set-url", "origin", str(origin))
     return made
+
+
+# What two repositories on one machine share: the owner's home, where `tmux` keeps its sockets,
+# and the machine's own figures.
+_MACHINE = (
+    "HOME",
+    "TMUX_TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "WORKFLOW_CGROUP_ROOT",
+    "WORKFLOW_PROC_ROOT",
+    "WORKFLOW_PRESSURE_FILE",
+    "WORKFLOW_SWAPS_FILE",
+    "WORKFLOW_LOADAVG_FILE",
+    "WORKFLOW_CLAUDE_TMP_ROOT",
+)
+
+
+def neighbour(
+    made: Workflow, root: Path, bin_folder: Path, repository: str = "example-org/other-app"
+) -> Workflow:
+    """A second repository on the machine of `made`: a checkout, an origin and stand-ins of its
+    own (`bin_folder`), the same home, sockets and machine. GitHub knows it as `repository`."""
+    other = make_workflow(root, bin_folder)
+    for key in _MACHINE:
+        other.env[key] = made.env[key]
+    (other.repo / ".github" / "runner" / "settings.sh").write_text(f"repository={repository}\n")
+    other.git("commit", "--quiet", "-am", "chore: another repository")
+    other.git("push", "--quiet", "origin", "main")
+    return other
 
 
 def install_shipline(made: Workflow) -> Path:

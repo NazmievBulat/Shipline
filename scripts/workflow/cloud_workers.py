@@ -154,18 +154,20 @@ def _recover(path: Path) -> None:
         output = path.with_suffix(".launch")
         text = output.read_text() if output.exists() else ""
         if not re.search(rf"View:\s*({ADDRESS})", text):
+            # The launch's pane runs under the installation's session prefix (`session`).
+            socket = workflow_config.current().session_name(path.name)
             pane = subprocess.run(
                 [
                     "tmux",
                     "-L",
-                    path.name,
+                    socket,
                     "capture-pane",
                     "-p",
                     "-J",
                     "-S",
                     "-200",
                     "-t",
-                    f"={path.name}:",
+                    f"={socket}:",
                 ],
                 capture_output=True,
                 text=True,
@@ -565,7 +567,7 @@ def _poll(notes: Path, scripts: Path) -> int:
 
 def _log(line: str) -> None:
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
-    log = Path.home() / ".local/state/workflow/wake.log"
+    log = workflow_config.log_folder() / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as stream:
         stream.write(f"{now} {line}\n")
@@ -647,7 +649,8 @@ def _attach(name: str, address: str, text: str) -> str:
     detaches. Ending the pane ends only the local client; the cloud session goes on."""
     if not re.fullmatch(ADDRESS, address):
         return "the recorded address is not a cloud session address"
-    pane = f"wake-{name}"
+    # Named after the installation's prefix too, so two repositories' wakes never meet.
+    pane = workflow_config.current().session_name(f"wake-{name}")
     group = None
     # A clean environment, as `session` gives its panes: nothing of the tick's own reaches the
     # client. TMUX_TMPDIR goes along, or the server would put its socket elsewhere.

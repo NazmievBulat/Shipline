@@ -87,8 +87,9 @@
 # stay quiet; the first successful ring of each closed stretch names the closed orchestrator.
 #
 # Each pass reads `session list`, the open pull requests, the usage and the load, and writes what it saw
-# and did to ~/.local/state/workflow/wake.log. It starts no session, merges nothing, pushes
-# nothing and changes no file of the repository: what needs judgment is the orchestrator's.
+# and did to ~/.local/state/workflow/wake.log (to `<prefix>/wake.log` there for an installation
+# whose sessions carry a prefix). It starts no session, merges nothing, pushes nothing and
+# changes no file of the repository: what needs judgment is the orchestrator's.
 #
 # The orchestrator is named in .local/workflow/orchestrator in the main checkout. It is
 # reached by a message, as one session reaches another, which only a session can send: a short
@@ -110,20 +111,8 @@ NIGHT_UNTIL_HOUR=8
 LIST_SECONDS=15
 SEND_SECONDS=90
 NOW=${WORKFLOW_NOW:-$(date +%s)}
-STATE=$HOME/.local/state/workflow
-LOG=$STATE/wake.log
-# When the wake last looked, and the state it last told the orchestrator.
-LOOKED=$STATE/wake.looked
-TOLD=$STATE/wake.told
-# The sessions woken after a reset that the orchestrator has not yet been told of: the message
-# could not be sent, or no orchestrator was open. They are told at the next look, at any hour,
-# tried again every RETRY_SECONDS.
-PENDING=$STATE/wake.pending
 RETRY_SECONDS=$((5 * 60))
-# The questions to the owner the orchestrator was told of, one "<session> <asked at>" a line.
-ASKED=$STATE/wake.asked
 shadow=${SHIPLINE_SHADOW:-}
-[[ -z $shadow ]] || LOG=$shadow
 # The shadow tick's own notes are read only in a shadow run.
 [[ -n $shadow ]] || unset SHIPLINE_SHADOW_NOTES
 
@@ -161,6 +150,30 @@ else
     SHIPLINE_STATE_FOLDER=$cached_folder
   fi
 fi
+
+# The wake's notes and log. An installation whose sessions carry a prefix keeps them in a folder
+# of that name, so two repositories on one machine never read or write each other's. Without
+# the configuration, the prefix the tick passed on, else the one `install-timer` recorded.
+if ((config_loaded == 0)) && [[ -z ${SHIPLINE_SESSION_PREFIX:-} ]]; then
+  SHIPLINE_SESSION_PREFIX=""
+  [[ ! -f $main/$SHIPLINE_STATE_FOLDER/session-prefix ]] ||
+    IFS= read -r SHIPLINE_SESSION_PREFIX <"$main/$SHIPLINE_STATE_FOLDER/session-prefix" || true
+fi
+[[ ${SHIPLINE_SESSION_PREFIX:-} =~ ^[a-z0-9]{1,12}$ ]] || SHIPLINE_SESSION_PREFIX=""
+STATE=$HOME/.local/state/workflow${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}
+# The check-in names the log as the orchestrator reads it.
+LOG_SHOWN="~/.local/state/workflow${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}/wake.log"
+LOG=$STATE/wake.log
+# When the wake last looked, and the state it last told the orchestrator.
+LOOKED=$STATE/wake.looked
+TOLD=$STATE/wake.told
+# The sessions woken after a reset that the orchestrator has not yet been told of: the message
+# could not be sent, or no orchestrator was open. They are told at the next look, at any hour,
+# tried again every RETRY_SECONDS.
+PENDING=$STATE/wake.pending
+# The questions to the owner the orchestrator was told of, one "<session> <asked at>" a line.
+ASKED=$STATE/wake.asked
+[[ -z $shadow ]] || LOG=$shadow
 
 log() {
   printf '%s\n' "$@" >>"$LOG"
@@ -1187,7 +1200,7 @@ for line in "${refused_lines[@]}" "${lost_lines[@]}" "${stuck_lines[@]}" "${answ
   [[ $between_lines == *$'\n' ]] || between_lines=$'\n'
   between_lines+="$line"$'\n'
 done
-message="Wake check-in, $(date -d "@$NOW" '+%H:%M')${resent[*]:+, after a reset}. shipline: $installed. Usage: $usage.${resent[*]:+ Sent their instruction again: ${resent[*]}.} Sessions: $(sessions_line "$sessions"). Open pull requests: $pulls.${between_lines}Log: ~/.local/state/workflow/wake.log. Do what needs judgment by AGENTS.md, For the orchestrator session; start nothing above 85% of the 5-hour window unless it resets within the hour; never merge, never force-push, never edit code."
+message="Wake check-in, $(date -d "@$NOW" '+%H:%M')${resent[*]:+, after a reset}. shipline: $installed. Usage: $usage.${resent[*]:+ Sent their instruction again: ${resent[*]}.} Sessions: $(sessions_line "$sessions"). Open pull requests: $pulls.${between_lines}Log: $LOG_SHOWN. Do what needs judgment by AGENTS.md, For the orchestrator session; start nothing above 85% of the 5-hour window unless it resets within the hour; never merge, never force-push, never edit code."
 if ((${#judgment_lines[@]})); then
   message+=" Merge hand-backs for judgment: ${judgment_lines[*]}"
 fi

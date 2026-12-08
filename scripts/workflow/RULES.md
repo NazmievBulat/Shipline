@@ -755,9 +755,11 @@ percent signs; distinct test ids therefore remain distinct groups.
    cannot read without asking, it leaves out and names in the report.
 2. It reads, for the days its sentence names: the day's metrics report,
    `.local/analyses/metrics-<date>.md` in the main checkout, and last week's for comparison;
-   the wake log, `~/.local/state/workflow/wake.log`, and the metrics log beside it; the tick's
-   log (`journalctl --user -u workflow-tick`); the gate's refusals and hand-backs and the
-   tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
+   the wake log, `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation
+   whose sessions carry a prefix), and the metrics log beside it; the tick's log
+   (`journalctl --user -u workflow-tick`; `shipline-tick-<owner>-<name>` for an installation
+   whose sessions carry a prefix, or one installed again since); the gate's refusals and
+   hand-backs and the tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
    their pull requests' comments and reviews show them (`gh`, reading only); and the earlier
    analyses and `.local/analyses/declined-proposals.md` in the main checkout. It computes no
    numbers of its own: every number it gives is the metrics report's,
@@ -907,8 +909,8 @@ and its checks have finished, once for each turn of the line, state of main and 
 second pull request with green checks waits for its turn without a nudge. Without
 that note, an idle reviewer still needs a round published after its session started, on the
 current head or a commit the head grew from. The tick records the head under `.local/workflow/`
-and logs each nudge in `~/.local/state/workflow/wake.log`. It leaves owner-blocked sessions
-and unsent input alone; the reviewer reads the results and follows the merge gate rules.
+and logs each nudge in `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation whose sessions carry a prefix).
+It leaves owner-blocked sessions and unsent input alone; the reviewer reads the results and follows the merge gate rules.
 
 For a Codex conflict reviewer, these workflow updates go directly to native Codex, without
 creating an owner reply in the bridge. Both input boxes, pending replies, permission prompts
@@ -959,7 +961,7 @@ two cases, a still screen and a wait loop that finds itself (below); the full ta
   head, as `idle, no rule: ticket-N (<min> min, last line: <line>)`. The tick types nothing it
   has no rule for; the orchestrator decides.
 
-Each message and line is logged in `~/.local/state/workflow/wake.log`.
+Each message and line is logged in `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation whose sessions carry a prefix).
 
 The orchestrator session does what needs judgment:
 
@@ -1141,8 +1143,8 @@ The orchestrator session does what needs judgment:
   owner, who may overrule them. The
   check-in names the usage, the `/tmp` file slots, the sessions and the open pull requests; it is delivered as a
   message from a short `claude -p` on Claude Haiku 5.5. The wake itself starts,
-  merges and pushes nothing. What it saw and did is in `~/.local/state/workflow/wake.log`. A
-  check-in is answered by the rules of this section: nothing is started above 85% of the
+  merges and pushes nothing. What it saw and did is in `~/.local/state/workflow/wake.log`
+  (`<prefix>/` in it for an installation whose sessions carry a prefix). A check-in is answered by the rules of this section: nothing is started above 85% of the
   5-hour window unless it resets within the hour.
 - When `ticket_repository` names a second repository as `owner/name`, the wake's ordinary
   check-in also names each open `ticket/` pull request there, draft or ready, whose head
@@ -1204,4 +1206,5 @@ adds to `~/.claude/settings.json` (the owner runs it once).
   The stop also notes when the wait began: after 50 minutes the tick asks a Claude worker or
   reviewer once whether the wait is over (see "For the orchestrator session"). Typing that
   message rings nothing; the stop after it rings as any stop does.
-- A push that could not be sent is written to `~/.local/state/workflow/missed-pushes.log`.
+- A push that could not be sent is written to `~/.local/state/workflow/missed-pushes.log`
+  (`<prefix>/` in it for an installation whose sessions carry a prefix).

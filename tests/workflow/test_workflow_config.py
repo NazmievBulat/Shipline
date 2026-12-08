@@ -113,6 +113,7 @@ _DEFAULTS = {
     "conflict_review": None,
     "dependency_watch": None,
     "ticket_repository": None,
+    "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
     "cloud_pre_push": {"suites": {}},
 }
@@ -161,6 +162,80 @@ def test_without_a_file_every_value_is_its_default(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
 
     assert _as_json(workflow_config.load(repo)) == _DEFAULTS
+
+
+def test_an_installation_without_a_session_prefix_keeps_unprefixed_names(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+
+    config = workflow_config.load(repo)
+
+    assert config.sessions_prefix == ""
+    assert config.session_name("ticket-4") == "ticket-4"
+    assert "SHIPLINE_SESSION_PREFIX=''\n" in workflow_config.shell(config)
+
+
+def test_the_session_prefix_install_timer_recorded_names_the_sessions(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / ".local/workflow").mkdir(parents=True)
+    (repo / ".local/workflow/session-prefix").write_text("exampleapp\n")
+
+    config = workflow_config.load(repo)
+
+    assert config.session_name("ticket-4") == "exampleapp-ticket-4"
+    assert "SHIPLINE_SESSION_PREFIX=exampleapp\n" in workflow_config.shell(config)
+
+
+def test_the_session_prefix_key_wins_over_the_record_and_may_name_none(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / ".local/workflow").mkdir(parents=True)
+    (repo / ".local/workflow/session-prefix").write_text("exampleapp\n")
+    _write(repo, {"session_prefix": "other"})
+    assert workflow_config.load(repo).session_name("review-4") == "other-review-4"
+
+    _write(repo, {"session_prefix": ""})
+    assert workflow_config.load(repo).session_name("review-4") == "review-4"
+
+
+@pytest.mark.parametrize("word", ["example-app", "Example", "ticket", "hunt", "a" * 13, 7])
+def test_a_session_prefix_that_could_read_as_another_name_is_refused(
+    tmp_path: Path, word: Any
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"session_prefix": word})
+
+    with pytest.raises(workflow_config.ConfigError, match="session_prefix"):
+        workflow_config.load(repo)
+
+
+def test_a_new_installation_s_prefix_is_its_repository_s_name_made_distinct() -> None:
+    derive = workflow_config.derived_session_prefix
+    assert derive("example-owner/example-app") == "exampleapp"
+    assert derive("example-owner/A-Very.Long_Repository-Name") == "averylongrep"
+    assert derive("example-owner/review") == "reviewrepo"
+    # A cloud worker's pane on the machine is `wake-<name>`: no repository is called that.
+    assert derive("example-owner/wake") == "wakerepo"
+    assert derive("example-owner/---") == "repo"
+    assert derive("other-owner/example-app", ["exampleapp"]) == "exampleapp2"
+    assert derive("other-owner/example-app", ["exampleapp", "exampleapp2"]) == "exampleapp3"
+
+
+def test_an_installation_tells_its_own_sessions_from_another_s_on_the_machine(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path)
+    plain = workflow_config.load(repo)
+    assert [plain.own_session(name) for name in ("ticket-7", "wake-cloud-4", "app-ticket-7")] == [
+        "ticket-7",
+        "wake-cloud-4",
+        None,
+    ]
+    _write(repo, {"session_prefix": "app"})
+    prefixed = workflow_config.load(repo)
+    assert [prefixed.own_session(name) for name in ("app-ticket-7", "ticket-7", "app2-ticket-7")] == [
+        "ticket-7",
+        None,
+        None,
+    ]
 
 
 def test_ticket_repository_is_optional_and_exported(tmp_path: Path) -> None:
@@ -2149,14 +2224,17 @@ def test_installed_timers_and_hooks_keep_the_config_lookup(workflow: Workflow, s
     key = "SHIPLINE_CONFIG" if source == "explicit" else "XDG_CONFIG_HOME"
     value = str(path) if source == "explicit" else workflow.env[key]
     units = Path(workflow.env.get("XDG_CONFIG_HOME", str(Path(workflow.env["HOME"]) / ".config")))
-    for name in ("workflow-tick", "flow-page"):
+    for name in ("shipline-tick-example-org-example-app", "flow-page"):
         service = (units / "systemd/user" / f"{name}.service").read_text()
         assert f'Environment="{key}={value}"' in service.splitlines()
     settings = json.loads((Path(workflow.env["HOME"]) / ".claude/settings.json").read_text())
     command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert command.startswith(f"{key}={value} bash ")
+    # One set of hooks serves every repository: the lookup comes with the session, which the
+    # tick starts with the one of its timer.
+    assert command.startswith("bash ")
     worktree = workflow.add_worktree(7)
     clean = {k: v for k, v in workflow.env.items() if k not in ("SHIPLINE_CONFIG", "XDG_CONFIG_HOME")}
+    clean |= {key: value, "SHIPLINE_REPO": str(workflow.repo)}
     # Observe the config reached by the hook, even though hooks suppress consumer errors.
     (workflow.script.parent / "notify").write_text(
         'config=$(python3 "$(dirname "$0")/workflow_config.py" shell) || exit 1; '
@@ -2359,6 +2437,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original["hunts"].update(settings={"FEATURE_EXAMPLE": "off"},
                              area_settings={"phone": {"FEATURE_EXAMPLE": "on"}})
     original["ticket_repository"] = "example-org/example-tool"
+    original["session_prefix"] = "exampleapp"
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)
@@ -2366,6 +2445,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     expected["values"]["commands"]["pre_train_checks"].update(waits)
     expected["values"]["hunts"].update(original["hunts"])
     expected["values"]["ticket_repository"] = original["ticket_repository"]
+    expected["values"]["session_prefix"] = original["session_prefix"]
     assert _as_json(workflow_config.load(repo)) == expected["values"]
 
 

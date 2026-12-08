@@ -24,6 +24,9 @@ from workflow.test_merge_when_current import _GH, GitHub
 from workflow_harness import Workflow, install_shipline
 
 _REPOSITORY = "example-org/example-app"
+# The timer `install` writes, and the prefix it records for a new installation's sessions.
+_UNIT = "shipline-tick-example-org-example-app"
+_PREFIX = "exampleapp"
 _PRIORITIES = ["priority: blocker", "priority: high", "priority: medium", "priority: low"]
 _LABELS = ["workflow", "audited", *_PRIORITIES]
 # Where the programs of the machine are linked, each folder without one of them.
@@ -110,14 +113,12 @@ def test_install_writes_the_timer_and_the_hooks_and_creates_the_labels(
         "gh label create priority: low --color CCCCCC --description Only when the owner says so",
     ]
     home = Path(workflow.env["HOME"])
-    service = (home / ".config/systemd/user/workflow-tick.service").read_text().splitlines()
+    service = (home / f".config/systemd/user/{_UNIT}.service").read_text().splitlines()
     launcher = workflow.home / "bin" / "shipline"
     assert f'Environment="SHIPLINE_REPO={workflow.repo}"' in service
     assert f'ExecStart="{launcher}" tick' in service
-    assert "systemctl --user enable --now workflow-tick.timer" in workflow.calls("systemctl")
-    assert set(_hooks(workflow)) == {
-        f"bash {launcher} --repo {workflow.repo} notify 2>/dev/null || true"
-    }
+    assert f"systemctl --user enable --now {_UNIT}.timer" in workflow.calls("systemctl")
+    assert set(_hooks(workflow)) == {f"bash {launcher} notify 2>/dev/null || true"}
     assert (home / ".local" / "bin" / "shipline").resolve() == launcher.resolve()
     assert done.stdout.splitlines()[-1] == (
         f"Shipline is installed for {_REPOSITORY}: the tick runs every 3 minutes"
@@ -491,7 +492,7 @@ def _follow(workflow: Workflow, heading: str, ran: list[str], cwd: Path | None =
 
 def _tick(workflow: Workflow) -> str:
     """The tick as the installed service runs it: its folder, its environment, its command."""
-    unit = Path(workflow.env["HOME"]) / ".config" / "systemd" / "user" / "workflow-tick.service"
+    unit = Path(workflow.env["HOME"]) / ".config" / "systemd" / "user" / f"{_UNIT}.service"
     lines = unit.read_text().splitlines()
     folder = next(line.split("=", 1)[1] for line in lines if line.startswith("WorkingDirectory="))
     env = dict(
@@ -726,7 +727,7 @@ def _said(workflow: Workflow, name: str, words: str) -> None:
     notes = workflow.notes(7)
     notes.mkdir(parents=True, exist_ok=True)
     (notes / f"{name}.idle").touch()
-    workflow.screen(f"● Done.\n\n  {words}\n\n> \n", name)
+    workflow.screen(f"● Done.\n\n  {words}\n\n> \n", f"{_PREFIX}-{name}")
 
 
 @pytest.fixture
@@ -788,7 +789,7 @@ def test_a_newcomer_installs_shipline_and_merges_a_first_pull_request_through_it
 
     # The tick starts a worker for the draft, in a worktree of the ticket's branch.
     _tick(workflow)
-    assert workflow.is_running("ticket-7")
+    assert workflow.is_running(f"{_PREFIX}-ticket-7")
     worktree = workflow.worktree(7)
     assert workflow.git("branch", "--show-current", cwd=worktree) == "ticket/hello"
     listed = _follow(workflow, "Watch it go through", ran)
@@ -819,8 +820,8 @@ def test_a_newcomer_installs_shipline_and_merges_a_first_pull_request_through_it
 
     # The tick stops the worker and starts a fresh reviewer.
     _tick(workflow)
-    assert not workflow.is_running("ticket-7")
-    assert workflow.is_running("review-7")
+    assert not workflow.is_running(f"{_PREFIX}-ticket-7")
+    assert workflow.is_running(f"{_PREFIX}-review-7")
 
     # The reviewer publishes a passed round and hands the merge to the tick.
     github.api[f"{_API}/pulls/7/reviews"] = [
@@ -843,10 +844,10 @@ def test_a_newcomer_installs_shipline_and_merges_a_first_pull_request_through_it
     )
     readme = workflow.git("--git-dir", str(workflow.root / "origin.git"), "show", "main:README.md")
     assert readme == "# example-app\nHello."
-    assert not workflow.is_running("review-7")
+    assert not workflow.is_running(f"{_PREFIX}-review-7")
 
     _follow(workflow, "Stop it", ran)
-    assert workflow.calls("systemctl")[-1] == "systemctl --user disable --now workflow-tick.timer"
+    assert workflow.calls("systemctl")[-1] == f"systemctl --user disable --now {_UNIT}.timer"
     # Every command the guide shows ran here.
     assert ran == list(_guide())
 
