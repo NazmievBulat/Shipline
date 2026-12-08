@@ -982,7 +982,15 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     queue = Queue.read(main, open_pulls)
     pending = pending_cloud_starts(notes, open_pulls, queue.sessions)
     # Measured every pick, so the minutes of room are counted even while nothing waits.
-    machine = machine_wait(notes)
+    machine_error: OSError | subprocess.SubprocessError | None = None
+    try:
+        machine = machine_wait(notes)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A look that failed or hung holds no start that goes to the cloud: only a start on the
+        # machine looks again, and the pick still fails at its end, as before.
+        machine, machine_error = None, error
+    if machine_error is not None and (queue.held_all or queue.unclear or not queue.candidates):
+        raise machine_error
 
     if queue.held_all:
         note_usage_hold(notes, moment, 0)
@@ -1054,20 +1062,22 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                         f"pick, ceiling {ceiling})"
                     )
                     told = "no room in the cloud"
-                elif add_label(number):
+                else:
                     # The tick's worker start knows it by this: if its start would go to the
-                    # machine after all, it waits for the machine's pacing.
+                    # machine after all, it waits for the machine's pacing. Marked before the
+                    # label, so a label GitHub adds whose answer is lost still holds its place;
+                    # the next pick removes the mark of a draft that never got the label.
                     (notes / f"cloud-pick-{number}").touch()
+                    if not add_label(number):
+                        print(
+                            f"cannot add the label {LABEL} to {number}; the next tick tries again",
+                            file=sys.stderr,
+                        )
+                        tell(notes, lines, started_lines(local, cloud))
+                        return 1
                     cloud.append(f"{number} (priority {name})")
                     queue.started(pull, found)
                     continue
-                else:
-                    print(
-                        f"cannot add the label {LABEL} to {number}; the next tick tries again",
-                        file=sys.stderr,
-                    )
-                    tell(notes, lines, started_lines(local, cloud))
-                    return 1
                 print(f"{number} waits: {wait}")
                 lines["cloud"] = f"{number} waits: the cloud ({told})"
                 cloud_closed = True
@@ -1075,6 +1085,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             if local_decided:
                 continue
             local_decided = True
+            if machine_error is not None:
+                # The machine could not be looked at: its start waits, later cloud starts still
+                # go, and the pick fails at its end, as before.
+                print(f"{number} waits: the machine could not be looked at")
+                continue
             if machine is None:
                 # Finding the files may have taken minutes of fetches and model calls: the machine
                 # is looked at again just before the start.
@@ -1114,6 +1129,8 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
         print(started_lines(None, cloud)[0])
     note_usage_hold(notes, now(), len(queue.candidates) if unread else 0)
     tell(notes, lines, started_lines(local, cloud))
+    if machine_error is not None:
+        raise machine_error
     return 0
 
 
