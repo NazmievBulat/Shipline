@@ -968,7 +968,16 @@ class Routes:
         if self.switch is None:
             import usage_switch
 
-            self.switch = usage_switch.current(self.notes, now())
+            claude, codex = usage_switch.current(self.notes, now())
+            # The tick's own reading (`claude=tight codex=room`), when it read the switch: a
+            # program it held as tight, its read having failed among them, is tight here too.
+            word = os.environ.get("SHIPLINE_SWITCH", "")
+            self.switch = tuple(
+                usage_switch.Allowance(allowance.program, None, True, None)
+                if f"{key}=tight" in word.split() and not allowance.tight
+                else allowance
+                for key, allowance in (("claude", claude), ("codex", codex))
+            )
         return self.switch
 
     def auto_route(self, pull: dict[str, Any], free: int) -> str | None:

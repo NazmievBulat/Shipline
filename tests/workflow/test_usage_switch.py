@@ -654,3 +654,89 @@ def test_a_cloud_pick_gone_to_the_machine_under_auto_is_not_held_by_claudes_usag
 
     assert held.returncode == 1 and "usage window" in held.stdout, held.stdout + held.stderr
     assert under_auto.returncode == 0, under_auto.stdout + under_auto.stderr
+
+
+# What the builder's review of the second round found.
+
+
+def _switch_note(notes: Path, moment: int, claude: int) -> str | None:
+    return switch.note(
+        notes,
+        moment,
+        switch.judge("Claude", {"five_hour": (claude, moment + 2 * _HOUR)}, moment),
+        switch.judge("Codex", {"five_hour": (5, moment + 2 * _HOUR)}, moment),
+    )
+
+
+def test_a_cut_run_whose_note_the_wake_sent_does_not_write_it_again(
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notes = _notes(workflow)
+    monkeypatch.setattr(switch.workflow_config, "log_folder", lambda: workflow.root / "logs")
+    real = switch._write
+
+    def cut(path: Path, value: dict[str, object]) -> None:
+        if path.name == switch.STATE:
+            raise KeyboardInterrupt("stopped")
+        real(path, value)
+
+    monkeypatch.setattr(switch, "_write", cut)
+    with pytest.raises(KeyboardInterrupt):
+        _switch_note(notes, _NOW, 95)
+    monkeypatch.setattr(switch, "_write", real)
+    # The wake reads the note and moves it to stuck.sent, as it does.
+    (notes / "stuck.sent").mkdir()
+    for event in (notes / "stuck.pending").iterdir():
+        event.rename(notes / "stuck.sent" / event.name)
+
+    _switch_note(notes, _NOW + 180, 95)
+
+    assert _stuck(workflow) == []
+    assert json.loads((notes / switch.STATE).read_text())["mode"] == "claude"
+
+
+def test_a_lost_switch_numbers_its_next_note_after_one_still_waiting(workflow: Workflow) -> None:
+    notes = _notes(workflow)
+    _switch_note(notes, _NOW, 95)
+    _switch_note(notes, _NOW + 180, 10)
+    (notes / switch.STATE).unlink()
+
+    _switch_note(notes, _NOW + 360, 95)
+
+    names = sorted(path.name for path in (notes / "stuck.pending").iterdir())
+    assert names == [f"usage-switch-{number:012d}.json" for number in (1, 2, 3)]
+
+
+def test_the_pick_holds_a_program_the_tick_held_as_tight(
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick's read failed and it counts both as tight; the pick, which finds a kept reading
+    with room, routes by the tick's word."""
+    ticket_starts = importlib.import_module("ticket_starts")
+    room = switch.judge("Claude", {"five_hour": (5, _NOW + 2 * _HOUR)}, _NOW)
+    monkeypatch.setattr(switch, "current", lambda notes, moment: (room, room))
+    monkeypatch.setenv("SHIPLINE_SWITCH", "claude=tight codex=tight")
+
+    claude, codex = ticket_starts.Routes(workflow.repo, "auto", 0).allowances()
+
+    assert claude.tight and codex.tight
+
+
+def test_a_moved_launch_from_before_the_upgrade_keeps_the_builder_left_before_it(
+    workflow: Workflow,
+) -> None:
+    notes = _notes(workflow)
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "codex-built-7").touch()
+    started = int(time.time()) + 2
+    # The moved session's own address, after its launch.
+    (notes / "cloud-built-7").touch()
+    later = started + 60
+    import os
+
+    os.utime(notes / "cloud-built-7", (later, later))
+    (notes / f"cloud-moved-7-{started}").write_text(
+        json.dumps({"role": "worker", "started_at": started})
+    )
+
+    assert cloud.builder(notes, "7", True) == "codex"

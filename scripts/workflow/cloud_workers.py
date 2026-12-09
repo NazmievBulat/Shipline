@@ -1092,14 +1092,17 @@ def route(
 BUILT = ("codex-built", "claude-built", "cloud-built")
 
 
-def built_by(notes: Path, number: str) -> str:
+def built_by(notes: Path, number: str, before: int | None = None) -> str:
     """The program that built the ticket's last round, by the newest of its markers: claude
-    (local or in the cloud), codex, or "" before any. As the tick's `builder_of`."""
+    (local or in the cloud), codex, or "" before any. As the tick's `builder_of`. With `before`,
+    a time in seconds, only markers left before it count."""
     program, newest = "", None
     for marker in BUILT:
         try:
             moment = (notes / f"{marker}-{number}").stat().st_mtime_ns
         except OSError:
+            continue
+        if before is not None and moment >= before * 1_000_000_000:
             continue
         if newest is None or moment > newest:
             program, newest = marker.removesuffix("-built"), moment
@@ -1116,7 +1119,13 @@ def builder(notes: Path, number: str, moved: bool) -> str:
         record for _, record in _moved_records(notes, number)
         if not record.get("spent") and _role(record) == "worker"
     ]
-    before = found[-1].get("built_before") if found else None
+    if not found:
+        return ""
+    if "built_before" not in found[-1]:
+        # A launch reserved before its record kept the builder: the markers left before it.
+        started = found[-1].get("started_at")
+        return built_by(notes, number, started) if type(started) is int else ""
+    before = found[-1].get("built_before")
     return before if before in ("claude", "codex") else ""
 
 

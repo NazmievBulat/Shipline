@@ -571,8 +571,8 @@ keeps it, whatever the switch; one recorded as `auto` follows the switch under a
 A switch is named in the wake once when it begins, `usage: Claude tight until <time>, starts go
 to Codex` or the same of Codex, and once when it ends; with both tight it says which program
 resets first and when. Each name is a note numbered in turn, whatever the clock says, so the
-wake reads a switch before its end; a tick cut before it kept the switch writes the same note
-again. The tick keeps both allowances in `.local/workflow/usage-switch.json`,
+wake reads a switch before its end; a tick cut before it kept the switch rewrites its note while
+it waits, and writes none once the wake has sent it. The tick keeps both allowances in `.local/workflow/usage-switch.json`,
 and `session list` ends with `allowance-claude` and `allowance-codex`: each program's windows
 and whether it is tight, which the readers of the list take for no session. When no start
 was routed under `auto` in a tick of another default, and no ticket is recorded `auto`, the

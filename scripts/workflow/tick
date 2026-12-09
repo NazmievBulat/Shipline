@@ -2165,7 +2165,8 @@ auto_wait() {
     echo "$1 waits: Claude and Codex are both tight"
   elif ((claude_tight && ! eligible)); then
     echo "$1 waits for Claude: its usage is tight"
-  elif ((claude_tight)) || [[ $(builder_of "$1") == codex ]]; then
+  elif ((claude_tight)) || [[ $(builder_of "$1") == codex ]] ||
+      python3 -B "$here/cloud_workers.py" moved "$main" "$1" true 9>&- 8>&-; then
     # Codex alone may take it: Claude is tight, or Codex built its last round.
     echo "$1 waits: no room for Codex on the machine"
   else
@@ -2414,8 +2415,14 @@ if ((shadow == 0)); then
   # when they may start, and the next tick starts their workers. The pick routes each as the
   # starts above do, with the Codex workers that run now.
   if ((starts_go)); then
-    git_step python3 -B "$here/ticket_starts.py" pick "$main" "$snapshot" "$program" \
-      "$codex_running" 9>&- || tick_failed
+    # The pick routes as this tick does: by this tick's reading of the switch, read now if a
+    # draft the pick may label goes by `auto`.
+    if [[ $program == auto ]] ||
+        grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
+      read_switch
+    fi
+    SHIPLINE_SWITCH=${switch:-} git_step python3 -B "$here/ticket_starts.py" pick "$main" \
+      "$snapshot" "$program" "$codex_running" 9>&- || tick_failed
   fi
 fi
 exec 8>&-

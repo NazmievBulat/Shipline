@@ -17,7 +17,7 @@ folder. Under any other program, with no ticket recorded `auto`, the switch rest
 not named again when `auto` comes back, but no longer listed. A switch, the state of the two, is
 named in the wake when it begins and when it ends, once each. Each name is a note numbered in
 turn (`usage-switch-<number>.json`), whatever the clock says, so the wake reads them in order; a
-run cut before it kept the switch writes the same note again when it runs again.
+run cut before it kept the switch rewrites its note while it waits, and writes none once sent.
 """
 
 from __future__ import annotations
@@ -215,28 +215,61 @@ def kept(notes: Path) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
-def _number(value: dict[str, object] | None) -> int:
+def _told(value: dict[str, object] | None) -> int:
     """The number of the last note the kept switch told, 0 before any."""
     number = value.get("told") if value else None
     return number if type(number) is int and number >= 0 else 0
 
 
+def _name(number: int) -> str:
+    return f"usage-switch-{number:0{NOTE_DIGITS}d}.json"
+
+
+def _mode_of(path: Path) -> str | None:
+    """The switch a note told, or None when there is no such note or it cannot be read."""
+    try:
+        value = json.loads(path.read_text())
+    except OSError, ValueError:
+        return None
+    return value.get("mode") if isinstance(value, dict) else None
+
+
+def _waiting(pending: Path) -> int:
+    """The highest number of a note still waiting for the wake, 0 when none waits."""
+    numbers = [0]
+    for path in pending.glob("usage-switch-*.json"):
+        found = path.name.removeprefix("usage-switch-").removesuffix(".json")
+        if found.isdigit() and len(found) == NOTE_DIGITS:
+            numbers.append(int(found))
+    return max(numbers)
+
+
 def note(notes: Path, moment: int, claude: Allowance, codex: Allowance) -> str | None:
     """Keeps both allowances and tells the wake of a change of the switch, once. The note is
-    numbered after the last one kept: a run cut before it kept the switch rewrites that note."""
+    numbered after the last one kept. A run cut before it kept the switch left that note: the
+    re-run rewrites it while it waits, and writes nothing once the wake has sent it. A note of
+    another switch still waiting, the kept switch having been lost, is numbered after."""
     folder = _folder(notes)
     before = kept(notes)
     told = line(claude, codex, str(before.get("mode")) if before else "none")
-    number = _number(before)
+    switched = mode(claude, codex)
+    pending = folder / "stuck.pending"
+    number = _told(before)
     if told is not None:
-        number += 1
-        _write(folder / "stuck.pending" / f"usage-switch-{number:0{NOTE_DIGITS}d}.json",
-               {"line": told})
+        waiting = _waiting(pending)
+        if _mode_of(folder / "stuck.sent" / _name(number + 1)) == switched:
+            number += 1
+        elif waiting > number and _mode_of(pending / _name(waiting)) == switched:
+            number = waiting
+            _write(pending / _name(number), {"line": told, "mode": switched})
+        else:
+            number = max(number, waiting) + 1
+            _write(pending / _name(number), {"line": told, "mode": switched})
     _write(
         folder / STATE,
         {
             "at": moment,
-            "mode": mode(claude, codex),
+            "mode": switched,
             "told": number,
             "claude": claude.kept(),
             "codex": codex.kept(),
