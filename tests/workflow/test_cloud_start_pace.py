@@ -353,9 +353,11 @@ def test_the_usage_window_holds_a_cloud_start(workflow: Workflow) -> None:
 
     printed = _pick(workflow, moment, "auto")
 
+    # Under `auto` the usage switch (#125) takes the usage window's place: at 90% Claude is
+    # tight, and its screen work waits for it rather than going to the cloud.
     assert _labelled(workflow) == []
-    assert "7 waits: the 5-hour usage window is 90% used" in printed
-    assert _told(workflow) == ["7 waits: the cloud (the 5-hour usage window)"]
+    assert "7 waits: its screen work waits for Claude, whose usage is tight" in printed
+    assert _told(workflow) == ["7 waits: its screen work waits for Claude, whose usage is tight"]
 
 
 def test_a_cloud_wait_is_told_once_until_it_changes(workflow: Workflow) -> None:
