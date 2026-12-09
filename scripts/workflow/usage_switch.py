@@ -17,7 +17,8 @@ folder. Under any other program, with no ticket recorded `auto`, the switch rest
 not named again when `auto` comes back, but no longer listed. A switch, the state of the two, is
 named in the wake when it begins and when it ends, once each. Each name is a note numbered in
 turn (`usage-switch-<number>.json`), whatever the clock says, so the wake reads them in order; a
-run cut before it kept the switch rewrites its note while it waits, and writes none once sent.
+run cut before it kept the switch takes its note as told, and the re-run tells only a change
+since.
 """
 
 from __future__ import annotations
@@ -231,40 +232,46 @@ def _mode_of(path: Path) -> str | None:
         value = json.loads(path.read_text())
     except OSError, ValueError:
         return None
-    return value.get("mode") if isinstance(value, dict) else None
+    told = value.get("mode") if isinstance(value, dict) else None
+    return told if told in ("none", "claude", "codex", "both") else None
 
 
-def _waiting(pending: Path) -> int:
-    """The highest number of a note still waiting for the wake, 0 when none waits."""
+def _highest(folder: Path) -> int:
+    """The highest number of a note of the switch in the folder, 0 when there is none."""
     numbers = [0]
-    for path in pending.glob("usage-switch-*.json"):
+    for path in folder.glob("usage-switch-*.json"):
         found = path.name.removeprefix("usage-switch-").removesuffix(".json")
         if found.isdigit() and len(found) == NOTE_DIGITS:
             numbers.append(int(found))
     return max(numbers)
 
 
+def _heard(pending: Path, sent: Path, number: int) -> str | None:
+    """The switch note `number` told, waiting for the wake or sent by it; None without one."""
+    return _mode_of(pending / _name(number)) or _mode_of(sent / _name(number))
+
+
 def note(notes: Path, moment: int, claude: Allowance, codex: Allowance) -> str | None:
-    """Keeps both allowances and tells the wake of a change of the switch, once. The note is
-    numbered after the last one kept. A run cut before it kept the switch left that note: the
-    re-run rewrites it while it waits, and writes nothing once the wake has sent it. A note of
-    another switch still waiting, the kept switch having been lost, is numbered after."""
+    """Keeps both allowances and tells the wake of a change of the switch, once. The change is
+    judged against the last switch the wake has heard or will hear: the kept one, unless a note
+    came after it. A run cut before it kept the switch left its note: the re-run takes that note
+    as told, waiting or sent, and tells only a change since. With the kept switch lost, the last
+    note waiting or sent stands for it. Each note is numbered after the last."""
     folder = _folder(notes)
     before = kept(notes)
-    told = line(claude, codex, str(before.get("mode")) if before else "none")
-    switched = mode(claude, codex)
-    pending = folder / "stuck.pending"
+    pending, sent = folder / "stuck.pending", folder / "stuck.sent"
     number = _told(before)
+    last = str(before.get("mode")) if before else "none"
+    if before is None:
+        number = max(_highest(pending), _highest(sent))
+        last = (_heard(pending, sent, number) if number else None) or "none"
+    elif (cut := _heard(pending, sent, number + 1)) is not None:
+        number, last = number + 1, cut
+    told = line(claude, codex, last)
+    switched = mode(claude, codex)
     if told is not None:
-        waiting = _waiting(pending)
-        if _mode_of(folder / "stuck.sent" / _name(number + 1)) == switched:
-            number += 1
-        elif waiting > number and _mode_of(pending / _name(waiting)) == switched:
-            number = waiting
-            _write(pending / _name(number), {"line": told, "mode": switched})
-        else:
-            number = max(number, waiting) + 1
-            _write(pending / _name(number), {"line": told, "mode": switched})
+        number += 1
+        _write(pending / _name(number), {"line": told, "mode": switched})
     _write(
         folder / STATE,
         {

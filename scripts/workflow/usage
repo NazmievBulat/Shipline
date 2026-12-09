@@ -231,9 +231,12 @@ codex_lines() (
   eval "$config"
   folder=$SHIPLINE_REPO/$SHIPLINE_STATE_FOLDER
   while read -r window percent at; do
-    [[ $percent =~ ^[0-9]+$ && $at =~ ^[0-9]{1,18}$ ]] && ((at > NOW)) || continue
-    # No window resets more than a week ahead: a reset beyond that, as one in milliseconds, is
-    # not a time Codex's usage can be judged by, and the read fails for Codex alone.
+    [[ $percent =~ ^[0-9]+$ && $at =~ ^[0-9]+$ ]] || continue
+    # No window resets more than a week ahead: a reset beyond that, as one in milliseconds or
+    # nanoseconds, is not a time Codex's usage can be judged by, and the read fails for Codex
+    # alone. One of more digits than any time in seconds is beyond it before it is counted.
+    ((${#at} <= 18)) || return 1
+    ((at > NOW)) || continue
     ((at - NOW <= FURTHEST_RESET)) || return 1
     case $window in
       five_hour)
