@@ -115,6 +115,8 @@ _DEFAULTS = {
     # The fast lane is on, and four prefixes are tested at once.
     "merge_fast_lane": True,
     "merge_window": 4,
+    "tight_percent": 85,
+    "weekly_tight_percent": 92,
     # No hot paths, and the conflict reviewer of today.
     "hot_paths": [],
     "conflict_review": None,
@@ -524,6 +526,18 @@ def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) 
     _write(repo, {"cloud_starts_per_tick": count})
 
     assert workflow_config.load(repo).cloud_starts_per_tick == count
+
+
+@pytest.mark.parametrize("percent", [0, 50, 100])
+def test_the_tight_lines_of_the_usage_switch_are_whole_per_cents(
+    tmp_path: Path, percent: int
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"tight_percent": percent, "weekly_tight_percent": percent})
+
+    config = workflow_config.load(repo)
+
+    assert (config.tight_percent, config.weekly_tight_percent) == (percent, percent)
 
 
 @pytest.mark.parametrize("minutes", [0, 45])
@@ -1172,6 +1186,13 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"merge_window": "4"}', "merge_window"),
         ('{"merge_window": 1.5}', "merge_window"),
         ('{"merge_window": true}', "merge_window"),
+        ('{"tight_percent": "85"}', "tight_percent"),
+        ('{"tight_percent": -1}', "tight_percent"),
+        ('{"tight_percent": 85.5}', "tight_percent"),
+        ('{"tight_percent": true}', "tight_percent"),
+        ('{"tight_percent": 101}', "tight_percent"),
+        ('{"weekly_tight_percent": 101}', "weekly_tight_percent"),
+        ('{"weekly_tight_percent": false}', "weekly_tight_percent"),
     ],
 )
 def test_a_file_that_cannot_be_read_is_refused_by_name(
@@ -2512,6 +2533,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
     original["merge_fast_lane"] = True
     original["merge_window"] = 4
+    original.update(tight_percent=85, weekly_tight_percent=92)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)

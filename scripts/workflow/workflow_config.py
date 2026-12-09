@@ -592,7 +592,9 @@ class Config:
     runner: Runner = section(position=8)
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
+    tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
+    weekly_tight_percent: int = option('percent', 92, 'Under the worker program auto, a program whose weekly window is above this per cent is tight, and new work goes to the other.', example=92, optional=True, position=34)
     workflows: Workflows = section(position=6)
     worktree_setup: str = option('name', 'scripts/setup-worktree', 'The command that prepares a new worktree, run only when present.', example='tools/prepare-worktree', shell=(3, 'WORKTREE_SETUP'), convert=lambda value: _relative(value, "worktree_setup"), position=2)
     # The file as read, without defaults. Context fields are not config declarations.
@@ -894,6 +896,14 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
             if type(value) is not int or not 0 <= value <= MOST_COUNT:
                 raise ConfigError(
                     f"{FILE}: {name} must be a whole number from 0 to {MOST_COUNT}, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "percent":
+            value = given[key]
+            if type(value) is not int or not 0 <= value <= 100:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 0 to 100, "
                     f"not {json.dumps(value)}"
                 )
             merged[key] = value

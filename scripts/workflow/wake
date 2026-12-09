@@ -1111,7 +1111,8 @@ installed=$(
 # give no reason for a check-in; a delivered check-in still lists every session below.
 # The cloud's ceiling and the sessions in flight, which `session list` ends with, go on a part
 # of their own.
-listed_sessions=$(awk '$1 != "cloud-places"' <<<"$sessions")
+# So do the allowances under `auto`, which the wake is told of only when the switch changes.
+listed_sessions=$(awk '$1 != "cloud-places" && $1 !~ /^allowance-/' <<<"$sessions")
 compared_sessions=$(awk '$1 !~ /^analyst-/' <<<"$listed_sessions")
 cloud_places=$(sed -n 's/^cloud-places  //p' <<<"$sessions")
 seen="sessions: $(sessions_line "$compared_sessions"); pull requests: $pulls; starts: $gate${cloud_places:+; cloud: $cloud_places}; shipline: $installed; tmp pressure: $tmp_warning"

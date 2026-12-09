@@ -1045,21 +1045,88 @@ def room(state: object, flying: int, setting: int) -> int:
 
 
 def route(
-    kind: str, eligible: bool, codex_running: int, codex_limit: int, free: int, moved: bool
+    kind: str,
+    eligible: bool,
+    codex_running: int,
+    codex_limit: int,
+    free: int,
+    moved: bool,
+    claude_tight: bool = False,
+    codex_tight: bool = False,
+    builder: str = "",
 ) -> str:
     """Where the worker program `auto` starts a session: `cloud`, `codex`, `claude` (local), or
-    `wait`. `eligible` is the Codex screen routing's answer: no screen work."""
+    `wait`. `eligible` is the Codex screen routing's answer: no screen work. A program that is
+    tight (`usage_switch.py`) gets no new work while the other has room; with both tight nothing
+    starts. `builder` is the program, `claude` or `codex`, that built the ticket's last round: a
+    fix round keeps it unless it is tight."""
+    codex = "codex" if codex_running < codex_limit else "wait"
+    claude = "cloud" if free > 0 and not moved else "claude"
+    if claude_tight and codex_tight:
+        return "wait"
     if kind == "review":
-        return "cloud" if free > 0 and not moved else "claude"
+        # Reviews are Claude's: they wait while it is tight.
+        return "wait" if claude_tight else claude
+    if claude_tight:
+        # Screen work waits for Claude; the screen exclusions keep it there.
+        return codex if eligible else "wait"
+    if codex_tight:
+        return claude
+    # For a ticket moved from the cloud, the builder is that of the round before the moved
+    # session (`builder`): a first round has none and goes as #124 moves it.
+    if builder == "codex" and eligible:
+        return codex
+    if builder == "claude":
+        return claude
     if moved:
         if eligible:
-            return "codex" if codex_running < codex_limit else "wait"
+            return codex
         return "claude"
     if eligible and codex_running < codex_limit:
         return "codex"
     if free > 0:
         return "cloud"
     return "wait" if eligible else "claude"
+
+
+BUILT = ("codex-built", "claude-built", "cloud-built")
+
+
+def built_by(notes: Path, number: str, before: int | None = None) -> str:
+    """The program that built the ticket's last round, by the newest of its markers: claude
+    (local or in the cloud), codex, or "" before any. As the tick's `builder_of`. With `before`,
+    a time in seconds, only markers left before it count."""
+    program, newest = "", None
+    for marker in BUILT:
+        try:
+            moment = (notes / f"{marker}-{number}").stat().st_mtime_ns
+        except OSError:
+            continue
+        if before is not None and moment >= before * 1_000_000_000:
+            continue
+        if newest is None or moment > newest:
+            program, newest = marker.removesuffix("-built"), moment
+    return "claude" if program == "cloud" else program
+
+
+def builder(notes: Path, number: str, moved: bool) -> str:
+    """The builder a start of the ticket keeps. For a worker moved from the cloud it is the one
+    its launch found (`built_before`), as the moved session itself leaves `cloud-built-N` once
+    its address is known; "" when that launch was the first round."""
+    if not moved:
+        return built_by(notes, number)
+    found = [
+        record for _, record in _moved_records(notes, number)
+        if not record.get("spent") and _role(record) == "worker"
+    ]
+    if not found:
+        return ""
+    if "built_before" not in found[-1]:
+        # A launch reserved before its record kept the builder: the markers left before it.
+        started = found[-1].get("started_at")
+        return built_by(notes, number, started) if type(started) is int else ""
+    before = found[-1].get("built_before")
+    return before if before in ("claude", "codex") else ""
 
 
 def _moved_records(notes: Path, number: str) -> list[tuple[Path, dict[str, object]]]:
@@ -1488,18 +1555,36 @@ def main() -> int:
             print(free)
             return 0
         words = [args.url or "", *args.more]
+        # The state of the two allowances and the last builder, under the usage switch.
+        if len(words) == 4:
+            words += ["0", "0", "-"]
         if (
-            len(words) != 4
+            len(words) != 7
             or not re.fullmatch(r"[0-9]+", words[0])
             or words[1] not in ("worker", "review")
             or words[2] not in ("0", "1")
             or not words[3].isdigit()
+            or words[4] not in ("0", "1")
+            or words[5] not in ("0", "1")
+            or words[6] not in ("claude", "codex", "-")
         ):
-            parser.error("route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>")
-        number, kind, eligible, codex = words
+            parser.error(
+                "route: <snapshot> <N> <worker|review> <eligible 0|1> <Codex workers>"
+                " [<Claude tight 0|1> <Codex tight 0|1> <builder claude|codex|->]"
+            )
+        number, kind, eligible, codex, claude_tight, codex_tight, builder_word = words
         pull = pulls.get(number) or {}
         moved = moved_for(notes, number, pull.get("isDraft") is True)
-        print(route(kind, eligible == "1", int(codex), config.codex_workers, free, moved))
+        if moved and kind == "worker":
+            given = builder(notes, number, True)
+        else:
+            given = builder_word.strip("-")
+        print(
+            route(
+                kind, eligible == "1", int(codex), config.codex_workers, free, moved,
+                claude_tight == "1", codex_tight == "1", given,
+            )
+        )
         return 0
     if args.command == "wake":
         if not args.number:
@@ -1577,6 +1662,8 @@ def main() -> int:
                 record["round_before"] = max(
                     (found[0] for found in _rounds(args.number)), default=0
                 )
+            else:
+                record["built_before"] = built_by(notes, args.number)
             _write(path, record)
             return 0
         comments = _comments(args.number)
@@ -1594,6 +1681,10 @@ def main() -> int:
         if args.role == "review":
             # Its own round is one above every round published before it started.
             record["round_before"] = max((found[0] for found in _rounds(args.number)), default=0)
+        else:
+            # The round before this launch's: if the session moves to the machine, its fix round
+            # keeps that builder, as its own address leaves `cloud-built-N` (`builder`).
+            record["built_before"] = built_by(notes, args.number)
         # The caller holds the same per-ticket start lock as local sessions.
         with path.open("x") as stream:
             json.dump(record, stream)

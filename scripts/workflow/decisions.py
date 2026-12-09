@@ -366,9 +366,10 @@ def sessions() -> set[str]:
     )
     if done.returncode != 0:
         raise Failed(f"session list failed: {done.stderr.strip()}")
-    # `session list` ends with the cloud's places under `auto`, which is no session.
+    # `session list` ends with the cloud's places and the allowances under `auto`, which are no
+    # session.
     names = {line.split()[0] for line in done.stdout.splitlines() if line.split()}
-    return names - {"cloud-places"}
+    return {name for name in names - {"cloud-places"} if not name.startswith("allowance-")}
 
 
 def rounds(number: int) -> tuple[int, int]:

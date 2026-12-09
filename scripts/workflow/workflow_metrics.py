@@ -292,11 +292,12 @@ def _groups(config: workflow_config.Config, prefix: str | None) -> dict[str, int
 
 
 def _states(listed: str) -> dict[str, str]:
-    # `session list` ends with the cloud's places under `auto`, which is no session.
+    # `session list` ends with the cloud's places and the allowances under `auto`, which are no
+    # session.
     return {
         words[0]: words[1]
         for words in (line.split() for line in listed.splitlines())
-        if len(words) >= 2 and words[0] != "cloud-places"
+        if len(words) >= 2 and words[0] != "cloud-places" and not words[0].startswith("allowance-")
     }
 
 

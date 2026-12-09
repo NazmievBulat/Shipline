@@ -181,8 +181,20 @@ reviewer), moves its ticket to the machine, with a first line in the description
 tells the earlier session to stop. `session list` and the wake check-in show the
 ceiling and the number in flight. RULES.md, "The worker program auto", has the details.
 
+Under `auto` work also moves between Codex and Claude by usage. Each tick reads both
+allowances: Claude's from `usage`, Codex's from `usage codex` (its last dated quota
+message and what its command line reports). A program is tight above `tight_percent`
+of its 5-hour window, unless it resets within the hour, or above `weekly_tight_percent`
+of its weekly window; an unread allowance is tight for that program alone. With Claude
+tight, work with no screen changes goes to Codex and screen work and reviews wait; with
+Codex tight, that work goes to Claude; with both tight nothing new starts. A fix round
+keeps its builder's program unless that program is tight. The wake names a switch once
+when it begins and once when it ends, and `session list` shows both allowances. RULES.md,
+"The usage switch", has the details.
+
 Cloud starts bypass the local memory and load checks. The tick waits when the
-5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable.
+5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable;
+under `auto` the usage switch above decides instead.
 An existing cloud reservation prevents a local worker or reviewer from starting.
 A launch refused before Claude was invoked is retried on a later tick, keeping
 its reservation. A missing View address after invocation is ambiguous: the tick
@@ -307,6 +319,8 @@ installation folder, even if the checkout has a file of the same name.
 | `session_prefix` | session-prefix | The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none. | none |
 | `state_folder` | name | The folder of workflow notes in the main checkout and each worktree. | `".local/workflow"` |
 | `ticket_repository` | repository | An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old. | none |
+| `tight_percent` | percent | Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other. | `85` |
+| `weekly_tight_percent` | percent | Under the worker program auto, a program whose weekly window is above this per cent is tight, and new work goes to the other. | `92` |
 | `workflows.ci` | name | The CI workflow file under .github/workflows/. | `"ci.yml"` |
 | `workflows.ci_name` | name | The CI workflow run name used by the runner-minutes report. | `"CI"` |
 | `workflows.e2e` | name | The browser workflow file under .github/workflows/. | `"e2e.yml"` |

@@ -17,6 +17,19 @@
 # A kept file that says `"fixed": true` holds figures no one measures, as a load trial's
 # stand-in usage: they hold at any age, and Anthropic is never asked in their place.
 #
+# `usage codex` prints Codex's two windows the same way, for the usage switch of the worker program
+# `auto` (`usage_switch.py`). They come from two places, the fuller one counting:
+#
+#   - the last dated quota message of a Codex worker ("Try again at ..."), which `session` keeps
+#     in `codex-quota` of the main checkout's state folder: 100% of the window it resets in,
+#     until then;
+#   - what the Codex command line reports of its limits in its own session logs, under
+#     `$CODEX_HOME/sessions` (`~/.codex` by default): the last count that names them.
+#
+# A window neither names, or whose reset has passed, has not started. It fails, printing
+# nothing, when the kept quota message cannot be read or either source names a reset more than
+# 8 days ahead, which no window has (a reset in milliseconds, say).
+#
 # `curl`, `jq` and `date` are found on the PATH, and the paths below can be pointed elsewhere,
 # so a test can replace all of them.
 set -uo pipefail
@@ -180,4 +193,79 @@ EOF
   from_kept
 )
 
+# The windows the Codex command line last reported, one line each: window, per cent, reset.
+# Only the newest logs are read, and only their last lines: a count is written after every turn.
+codex_report() {
+  local home=${CODEX_HOME:-$HOME/.codex} files=()
+  [[ -d $home/sessions ]] || return 0
+  mapfile -t files < <(find "$home/sessions" -name 'rollout-*.jsonl' -type f -printf '%T@ %p\n' \
+    2>/dev/null | sort -rn | head -n 3 | cut -d' ' -f2-)
+  ((${#files[@]})) || return 0
+  for file in "${files[@]}"; do tail -n 2000 -- "$file" 2>/dev/null; done | jq -nrR '
+    [inputs | fromjson? | select(type == "object" and (.payload | type) == "object")
+      | select(.payload.type == "token_count" and (.payload.rate_limits | type) == "object")
+      | select(.timestamp | type == "string")]
+    | max_by(.timestamp) // empty
+    | (try (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) catch null) as $at
+    | .payload.rate_limits | to_entries[]
+    | select(.key == "primary" or .key == "secondary") | .key as $key | .value
+    | select(type == "object" and (.used_percent | type) == "number")
+    | (if (.window_minutes | type) == "number"
+        then (if .window_minutes <= 1440 then "five_hour" else "seven_day" end)
+        elif $key == "primary" then "five_hour" else "seven_day" end) as $window
+    | (if (.resets_at | type) == "number" then .resets_at
+        elif (.resets_in_seconds | type) == "number" and $at != null then $at + .resets_in_seconds
+        else empty end) as $reset
+    | "\($window) \(.used_percent | floor) \($reset | floor)"
+  ' 2>/dev/null
+}
+
+# The furthest ahead a Codex window may reset: its weekly window, and a day to spare.
+FURTHEST_RESET=$((8 * 86400))
+
+codex_lines() (
+  local config folder quota window percent at
+  local five=0 five_at=$((NOW + 5 * 3600)) five_state=" not_started"
+  local seven=0 seven_at=$((NOW + 7 * 86400)) seven_state=" not_started"
+  config=$(python3 -B "$(dirname "${BASH_SOURCE[0]}")/workflow_config.py" shell) || return 1
+  eval "$config"
+  folder=$SHIPLINE_REPO/$SHIPLINE_STATE_FOLDER
+  while read -r window percent at; do
+    [[ $percent =~ ^[0-9]+$ && $at =~ ^[0-9]+$ ]] || continue
+    # No window resets more than a week ahead: a reset beyond that, as one in milliseconds or
+    # nanoseconds, is not a time Codex's usage can be judged by, and the read fails for Codex
+    # alone. One of more digits than any time in seconds is beyond it before it is counted.
+    ((${#at} <= 18)) || return 1
+    ((at > NOW)) || continue
+    ((at - NOW <= FURTHEST_RESET)) || return 1
+    case $window in
+      five_hour)
+        if [[ -n $five_state ]] || ((percent > five)); then
+          five=$percent five_at=$at five_state=""
+        fi
+        ;;
+      seven_day)
+        if [[ -n $seven_state ]] || ((percent > seven)); then
+          seven=$percent seven_at=$at seven_state=""
+        fi
+        ;;
+    esac
+  done < <(codex_report)
+  if [[ -e $folder/codex-quota ]]; then
+    read -r quota <"$folder/codex-quota" || return 1
+    [[ $quota =~ ^[0-9]{1,18}$ ]] && ((quota - NOW <= FURTHEST_RESET)) || return 1
+    if ((quota > NOW && quota - NOW <= 5 * 3600)); then
+      five=100 five_at=$quota five_state=""
+    elif ((quota > NOW)); then
+      seven=100 seven_at=$quota seven_state=""
+    fi
+  fi
+  echo "five_hour $five $five_at$five_state"
+  echo "seven_day $seven $seven_at$seven_state"
+)
+
+if [[ ${1:-} == codex ]]; then
+  codex_lines
+  exit
+fi
 from_cache || shared_answer

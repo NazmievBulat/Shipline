@@ -3,7 +3,8 @@
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
     ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
                                                start the next tickets when they may start
-    ticket_starts.py machine-holds <main>     why a start on the machine waits now, if it does
+    ticket_starts.py machine-holds <main> [auto]
+                                               why a start on the machine waits now, if it does
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
 The files of a ticket are kept in `.local/workflow/files-N` of the main checkout, one path per
@@ -54,6 +55,12 @@ as a running one does. What started, and why the next one waits, is noted once p
 `started 3 in the cloud: 7 (priority medium), ...` for the cloud's. A wait is told in one
 wording for the machine and one per reason for the cloud, so a load that comes and goes is not
 told at every tick; the tick prints which.
+
+Under the worker program `auto` (the worker program or the ticket's recorded one) the usage
+switch (`usage_switch.py`) takes the usage window's place, and each start is routed as
+`cloud_workers.py route` will route it, by both allowances and the ticket's last builder: while
+Claude alone is tight only Codex starts, so a ticket with screen work waits for Claude, and with
+both tight no `auto` start goes.
 """
 
 from __future__ import annotations
@@ -540,8 +547,9 @@ def last_start(notes: Path) -> int:
     return max(moments)
 
 
-def machine_wait(notes: Path) -> str | None:
-    """Why the machine holds a start now, or None. Keep the pick's own resource checks too."""
+def machine_wait(notes: Path, usage: bool = True) -> str | None:
+    """Why the machine holds a start now, or None. Keep the pick's own resource checks too.
+    Without `usage` the usage window is left to the caller."""
     observed = observe_room(notes)
     if observed is None:
         return "memory or load is over the ceilings"
@@ -551,7 +559,14 @@ def machine_wait(notes: Path) -> str | None:
     last = last_start(notes)
     if moment - last < QUIET_SECONDS:
         return "a session started in the last 5 minutes"
-    return usage_wait(moment)
+    return usage_wait(moment) if usage else None
+
+
+BOTH_TIGHT = "Claude and Codex are both tight"
+
+
+SCREEN_WAITS = "its screen work waits for Claude, whose usage is tight"
+CODEX_FULL = "no room for Codex on the machine"
 
 
 def usage_wait(moment: int) -> str | None:
@@ -901,6 +916,8 @@ class Routes:
     checks: int = ROUTE_CHECKS_PER_PICK
     # When the first check of this pick began.
     began: float | None = None
+    # The usage switch's allowances (Claude's, Codex's), read once a pick, when `auto` asks.
+    switch: tuple[Any, Any] | None = None
 
     @property
     def notes(self) -> Path:
@@ -941,6 +958,67 @@ class Routes:
         temporary.write_text(f"{'codex' if done.returncode == 0 else 'screen'} {key}\n")
         temporary.replace(kept)
         return done.returncode == 0
+
+    def automatic(self, pull: dict[str, Any]) -> bool:
+        """Whether the worker program `auto` starts the ticket: recorded, else the default."""
+        return (recorded_program(self.notes, str(pull["number"])) or self.program) == "auto"
+
+    def allowances(self) -> tuple[Any, Any]:
+        """Claude's and Codex's allowances by the usage switch (`usage_switch.py`)."""
+        if self.switch is None:
+            import usage_switch
+
+            claude, codex = usage_switch.current(self.notes, now())
+            # The tick's own reading (`claude=tight codex=room`), when it read the switch: a
+            # program it held as tight, its read having failed among them, is tight here too.
+            word = os.environ.get("SHIPLINE_SWITCH", "")
+            self.switch = tuple(
+                usage_switch.Allowance(allowance.program, None, True, None)
+                if f"{key}=tight" in word.split() and not allowance.tight
+                else allowance
+                for key, allowance in (("claude", claude), ("codex", codex))
+            )
+        return self.switch
+
+    def auto_route(self, pull: dict[str, Any], free: int) -> str | None:
+        """Where `auto` starts the ticket while `free` places are left in the cloud, as the
+        tick's `cloud_workers.py route` will: cloud, codex, claude (local) or wait; None when its
+        screen check is not known yet. The check is asked only when the answer turns on it."""
+        import cloud_workers
+
+        number = str(pull["number"])
+        claude, codex = self.allowances()
+        moved = cloud_workers.moved_for(self.notes, number, True)
+        builder = cloud_workers.builder(self.notes, number, moved)
+
+        def where(eligible: bool) -> str:
+            return cloud_workers.route(
+                "worker", eligible, self.codex_running, CONFIG.codex_workers, free, moved,
+                claude.tight, codex.tight, builder,
+            )
+
+        screen, none = where(False), where(True)
+        if screen == none:
+            return none
+        eligible = self.eligible(pull)
+        if eligible is None:
+            return None
+        return none if eligible else screen
+
+    def auto_wait(self, pull: dict[str, Any], free: int) -> str:
+        """Why `auto` holds the ticket's start when its route says wait, as the tick tells it."""
+        import cloud_workers
+
+        number = str(pull["number"])
+        claude, codex = self.allowances()
+        if claude.tight and codex.tight:
+            return USAGE_UNREAD if claude.windows is None else BOTH_TIGHT
+        if claude.tight:
+            return SCREEN_WAITS if self.codex_running < CONFIG.codex_workers else CODEX_FULL
+        moved = cloud_workers.moved_for(self.notes, number, True)
+        if moved or free > 0 or cloud_workers.builder(self.notes, number, moved) == "codex":
+            return CODEX_FULL
+        return f"{CODEX_FULL} nor in the cloud"
 
     def to_cloud(self, pull: dict[str, Any], free: int) -> bool | None:
         """Whether the start goes to the cloud while `free` places are left; None when its
@@ -984,7 +1062,9 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     # Measured every pick, so the minutes of room are counted even while nothing waits.
     machine_error: OSError | subprocess.SubprocessError | None = None
     try:
-        machine = machine_wait(notes)
+        # The usage window is asked only of a start that is not `auto`'s: the usage switch
+        # takes its place under `auto`.
+        machine = machine_wait(notes, usage=False)
     except (OSError, subprocess.SubprocessError) as error:
         # A look that failed or hung holds no start that goes to the cloud: only a start on the
         # machine looks again, and the pick still fails at its end, as before.
@@ -1024,6 +1104,15 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     cloud_closed = False
     usage: str | None = ""
     unread = False
+    # Both programs tight hold every start `auto` makes, once the first was held.
+    held_auto = False
+
+    def usage_now() -> str | None:
+        nonlocal usage
+        if usage == "":
+            usage = usage_wait(now())
+        return usage
+
     try:
         for pull in queue.candidates:
             if local_decided and cloud_closed:
@@ -1040,19 +1129,39 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 if len(lines) < TOLD_WAITS and not local_decided:
                     lines[number] = f"{number} waits: {reason}"
                 continue
-            to_cloud = routes.to_cloud(pull, free - len(cloud))
+            automatic = routes.automatic(pull)
+            if automatic and held_auto:
+                continue
+            if automatic:
+                where = routes.auto_route(pull, free - len(cloud))
+                to_cloud = None if where is None else where == "cloud"
+            else:
+                where, to_cloud = None, routes.to_cloud(pull, free - len(cloud))
             if to_cloud is None:
                 # Its screen check waits for a later pick: the checks of this one are spent.
                 break
+            if where == "wait":
+                wait = routes.auto_wait(pull, free - len(cloud))
+                print(f"{number} waits: {wait}")
+                if wait in (BOTH_TIGHT, USAGE_UNREAD):
+                    held_auto = True
+                    unread = unread or wait == USAGE_UNREAD
+                    if not local_decided:
+                        local_decided = True
+                        told = BOTH_TIGHT if wait == BOTH_TIGHT else MACHINE_WAIT
+                        lines["next"] = f"{number} waits: {told}"
+                elif len(lines) < TOLD_WAITS and not local_decided:
+                    lines[number] = f"{number} waits: {wait}"
+                continue
             name = priority.of(pull.get("labels"))
             if to_cloud:
                 if cloud_closed:
                     continue
-                if usage == "":
-                    usage = usage_wait(now())
-                if usage is not None:
-                    wait, told = usage, "the 5-hour usage window"
-                    unread = unread or usage == USAGE_UNREAD
+                # Under `auto` the route has judged Claude's usage for the cloud.
+                held = None if automatic else usage_now()
+                if held is not None:
+                    wait, told = held, "the 5-hour usage window"
+                    unread = unread or held == USAGE_UNREAD
                 elif len(cloud) >= CONFIG.cloud_starts_per_tick:
                     wait = f"{CONFIG.cloud_starts_per_tick} cloud starts a tick at most"
                     told = wait
@@ -1093,7 +1202,9 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             if machine is None:
                 # Finding the files may have taken minutes of fetches and model calls: the machine
                 # is looked at again just before the start.
-                machine = machine_wait(notes)
+                machine = machine_wait(notes, usage=False)
+            if machine is None and not automatic:
+                machine = usage_now()
             if machine is not None:
                 unread = unread or machine == USAGE_UNREAD
                 print(f"{number} waits: {machine}")
@@ -1142,13 +1253,14 @@ def started_lines(local: str | None, cloud: list[str]) -> list[str]:
     return lines
 
 
-def machine_holds(main: Path) -> int:
+def machine_holds(main: Path, program: str = "") -> int:
     """For the tick: 0 when a start on the machine may go now by the pick's pacing, else 1 with
     the reason printed. A start the pick sent to the cloud that would go to the machine after
     all asks it, so it starts only as the pick's own start on the machine would."""
     notes = main / CONFIG.state_folder
     notes.mkdir(parents=True, exist_ok=True)
-    reason = machine_wait(notes)
+    # Under `auto` the tick's route has judged both allowances already.
+    reason = machine_wait(notes, usage=program != "auto")
     if reason is None:
         return 0
     print(reason)
@@ -1180,8 +1292,8 @@ if __name__ == "__main__":
             sys.exit(files_of(Path(sys.argv[2]), sys.argv[3]))
         if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "pick":
             sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
-        if len(sys.argv) == 3 and sys.argv[1] == "machine-holds":
-            sys.exit(machine_holds(Path(sys.argv[2])))
+        if len(sys.argv) in (3, 4) and sys.argv[1] == "machine-holds":
+            sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))
             sys.exit(0)
