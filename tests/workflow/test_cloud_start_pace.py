@@ -747,6 +747,23 @@ def test_tick_limits_an_existing_backlog_of_labelled_codex_workers(workflow: Wor
     assert sum(workflow.is_running(f"codex-{number}") for number in range(7, 11)) == 2, done.stdout + done.stderr
 
 
+def test_four_launches_leave_next_ticks_selection_eligible(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=12)
+    _loaded(workflow)
+    for number in range(7, 11):
+        _draft(workflow, number, f"scripts/part-{number}", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/part-{number}\n")
+    for number in range(11, 15):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(workflow.is_running(f"codex-{number}") for number in range(7, 11))
+    assert _labelled(workflow) == [str(number) for number in range(11, 15)]
+    assert not any(workflow.is_running(f"codex-{number}") for number in range(11, 15))
+
+
 def test_codex_waits_for_memory_and_says_so(workflow: Workflow) -> None:
     _backend(workflow, 7, "scripts/part-7")
     workflow.pressure_file.write_text("some avg10=20.00 avg60=20.00 avg300=20.00 total=1\n")

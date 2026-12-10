@@ -913,7 +913,9 @@ resources_short() {
       reason="Codex count full ($count/$limit)"
     elif [[ ${2:-worker} == worker ]] && ((count >= limit - SHIPLINE_CODEX_REVIEW_RESERVE)); then
       reason="Codex review reserve ($SHIPLINE_CODEX_REVIEW_RESERVE places of $limit)"
-    elif [[ ${2:-worker} == worker && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
+    # Room probes select workers for the next tick, with their own pick limit.
+    # Only actual launches consume the current tick's launch budget.
+    elif [[ ${2:-worker} == worker && ${3:-} == launch && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
       local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
       [[ ! -r $counter ]] || read -r starts <"$counter"
       if [[ ! $starts =~ ^[0-9]+$ ]] || ((starts >= SHIPLINE_MACHINE_STARTS_PER_TICK)); then
@@ -952,7 +954,7 @@ wait_for_resources() {
     if [[ ${1:-} == codex ]] && ! flock --nonblock 7; then
       resource=codex
       reason="another Codex start is under way"
-    elif ! resources_short "${1:-}" "${2:-worker}"; then
+    elif ! resources_short "${1:-}" "${2:-worker}" launch; then
       at=${WORKFLOW_NOW:-$(date +%s)}
       echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
       mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
