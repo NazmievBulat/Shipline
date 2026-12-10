@@ -966,10 +966,11 @@ wait_for_resources() {
     if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
       workflow_step_error "$reason; the next tick tries this start again"
       echo "$reason; the next tick tries this start again" >&2
-      # The tick uses 75 to hold every later machine start. Only memory is
-      # shared admission now: Claude's load and Codex's places hold their own
-      # starts. Keep the existing deferred status for callers outside a tick.
-      [[ -z ${WORKFLOW_SESSION_SNAPSHOT:-} || $resource == memory ]] || exit 1
+      # Keep the deferred status for every caller. The tick only holds later
+      # programs for a shared memory wait, using its temporary snapshot folder.
+      if [[ -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
+        echo "$resource" >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
+      fi
       exit 75
     fi
     echo "$reason; looking again in $WAIT_SECONDS seconds" >&2

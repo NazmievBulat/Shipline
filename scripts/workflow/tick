@@ -2232,6 +2232,17 @@ read_switch() {
 # local worker memory, so they can still go ahead; nothing else is asked about.
 started=0
 local_starts_held=0
+# A deferred start keeps status 75 for callers such as hand-back reviews. Only
+# memory holds every later program; load and Codex places hold their own starts.
+hold_later_starts() {
+  ((started == 75)) || return 0
+  local resource=memory
+  [[ ! -r $WORKFLOW_SESSION_SNAPSHOT.start-wait ]] ||
+    read -r resource <"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
+  [[ $resource != memory ]] || local_starts_held=1
+  rm -f -- "$WORKFLOW_SESSION_SNAPSHOT.start-wait"
+  started=0
+}
 # The Codex workers that run, for `auto`, which keeps them within `codex_workers`.
 codex_running=0
 while read -r name _; do
@@ -2246,7 +2257,7 @@ if [[ $program == auto ]]; then
   start_order=$(awk '$2 == "false"' <<<"$pulls"; awk '$2 != "false"' <<<"$pulls")
 fi
 while read -r number draft base; do
-  ((started != 75)) || local_starts_held=1
+  hold_later_starts
   [[ $number =~ ^[0-9]+$ ]] || continue
   ! grep -qxF "$number" <<<"$unfinished" || continue
   if ((local_starts_held)); then
@@ -2398,6 +2409,7 @@ while read -r number draft base; do
     ((started == 0 || started == 2)) || tick_failed
   fi
 done <<<"$start_order"
+hold_later_starts
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
 # another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the
@@ -2428,7 +2440,7 @@ fi
 exec 8>&-
 
 # Step 11, after the starts the tickets wait for, and not while one waits for memory.
-if ((local_starts_held == 0 && started != 75)); then
+if ((local_starts_held == 0)); then
   start_daily_analyst || tick_failed
 fi
 
