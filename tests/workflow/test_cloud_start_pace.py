@@ -1046,21 +1046,61 @@ def test_shadow_claude_restart_overrides_its_old_codex_marker(workflow: Workflow
     assert workflow.is_running("codex-8")
 
 
+@pytest.mark.parametrize("worker", [False, True])
 def test_shadow_codex_conflict_review_uses_reserve_without_worker_budget(
-    workflow: Workflow,
+    workflow: Workflow, worker: bool,
 ) -> None:
     from workflow.test_conflict_review import _codex_conflict
     from workflow.test_shadow_run import _decisions, _shadow_log
 
     _codex_conflict(workflow)
-    _settings(workflow, codex_workers=1, codex_review_reserve=1, machine_starts_per_tick=0)
+    _settings(workflow, codex_workers=3 if worker else 1, codex_review_reserve=1,
+              machine_starts_per_tick=1 if worker else 0)
+    if worker:
+        _draft(workflow, 8, "scripts/example.py", labels=("workflow",),
+               body="Change backend scripts.\n\n## Files\nscripts/example.py\n")
     _loaded(workflow)
 
     shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
 
     assert shadow.returncode == 0, shadow.stdout + shadow.stderr
     assert not workflow.is_running("codex-7")
+    assert not (_notes(workflow) / "review-7.conflict-reviewer").exists()
     real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
     assert real.returncode == 0, real.stdout + real.stderr
     assert workflow.is_running("codex-7")
     assert "review-7 started" in _decisions(_shadow_log(workflow))
+    if worker:
+        assert "ticket-8 started" in _decisions(_shadow_log(workflow))
+        real_tick = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+        assert real_tick.returncode == 0, real_tick.stdout + real_tick.stderr
+        assert workflow.is_running("codex-8")
+
+
+@pytest.mark.parametrize("wait", ["count", "memory", "usual"])
+def test_shadow_codex_conflict_review_keeps_count_memory_and_usual_holds(
+    workflow: Workflow, wait: str,
+) -> None:
+    from workflow.test_conflict_review import _codex_conflict
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    head, _ = _codex_conflict(workflow)
+    _settings(workflow, codex_workers=0 if wait == "count" else 1,
+              codex_review_reserve=1, machine_starts_per_tick=0)
+    _loaded(workflow)
+    if wait == "memory":
+        workflow.pressure_file.write_text("some avg10=20.00 avg60=20.00 avg300=20.00 total=1\n")
+    elif wait == "usual":
+        (_notes(workflow) / "review-7.usual-reviewer").write_text(head + "\n")
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    decisions = _decisions(_shadow_log(workflow))
+    assert "review-7 started" not in decisions
+    reason = {"count": "Codex count full", "memory": "memory is short",
+              "usual": "the processors are overloaded"}[wait]
+    assert any(reason in line for line in decisions)
+    real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert real.returncode == 75, real.stdout + real.stderr
+    assert reason in real.stdout + real.stderr

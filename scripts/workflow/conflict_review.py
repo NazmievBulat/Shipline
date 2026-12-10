@@ -3,6 +3,7 @@
     conflict_review.py sentence <folder> <N>    the sentence the fresh reviewer starts with
     conflict_review.py reviewer <folder> <N>    its effort and model, `high opus` as usual
     conflict_review.py program <folder> <N>     its recorded program and explicit Codex model
+    conflict_review.py preview-program <folder> <N>    its next program, without record writes
     conflict_review.py full-review <folder> <N> <head>    keep this head with Claude
     conflict_review.py request-panel <folder> <N> <full>    queue the kept head for the tick
     conflict_review.py run-panel <folder> <N> <head>    the tick's detached runner
@@ -250,19 +251,21 @@ def _worktree(folder: Path, number: str) -> Path:
     return workflow_config.current().checkout_of(folder) / ".claude/worktrees" / f"ticket-{number}"
 
 
-def reviewer(folder: Path, number: str) -> tuple[str, str]:
-    """The effort and model of the fresh reviewer of pull request N, noted for the gate."""
+def _reviewer_choice(
+    folder: Path, number: str
+) -> tuple[tuple[str, str], str, Scope | None, bool]:
+    """Choose the next reviewer without changing the gate's records."""
     named = workflow_config.current().conflict_review
-    record = folder / f"review-{number}.conflict-reviewer"
     usual = folder / f"review-{number}.usual-reviewer"
     chosen, scope, program = USUAL, None, "claude"
+    clear_usual = False
     try:
         root = _worktree(folder, number)
         head = _git(root, "rev-parse", "HEAD").strip()
         # The gate sent this head to the usual reviewer: it stays there until the head moves.
-        if usual.exists() and usual.read_text().strip() != head:
-            usual.unlink()
-        if named is not None and not usual.exists():
+        usual_holds = usual.exists() and usual.read_text().strip() == head
+        clear_usual = usual.exists() and not usual_holds
+        if named is not None and not usual_holds:
             scope = Scope.read(folder, number)
             if scope and _holds(folder, number, scope):
                 lines, outside = scope.size(root, head)
@@ -274,6 +277,18 @@ def reviewer(folder: Path, number: str) -> tuple[str, str]:
     except ValueError, TypeError, OSError, subprocess.SubprocessError, CommandTimeout:
         # A conflict that cannot be measured gets the usual reviewer.
         chosen, program = USUAL, "claude"
+    return chosen, program, scope, clear_usual
+
+
+def reviewer(folder: Path, number: str) -> tuple[str, str]:
+    """The effort and model of the fresh reviewer of pull request N, noted for the gate."""
+    chosen, program, scope, clear_usual = _reviewer_choice(folder, number)
+    if clear_usual:
+        try:
+            (folder / f"review-{number}.usual-reviewer").unlink(missing_ok=True)
+        except OSError:
+            chosen, program = USUAL, "claude"
+    record = folder / f"review-{number}.conflict-reviewer"
     if (chosen == USUAL and program == "claude") or scope is None:
         record.unlink(missing_ok=True)
     else:
@@ -484,6 +499,8 @@ def main() -> None:
         sys.stdout.write(" ".join(reviewer(folder, number)) + "\n")
     elif action == "program":
         sys.stdout.write(program(folder, number) + "\n")
+    elif action == "preview-program":
+        sys.stdout.write(_reviewer_choice(folder, number)[1] + "\n")
     elif action == "full-review":
         full_review(folder, number, sys.argv[4])
     elif action == "request-panel":

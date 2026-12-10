@@ -54,6 +54,8 @@
 #   session room                succeeds when a start would not wait for memory or the
 #                               processors now; otherwise says why and fails (the tick's
 #                               automatic ticket start counts the minutes of room)
+#   session room codex [--launch|--review]  check Codex count and memory; --launch also
+#                               checks the worker budget, --review uses reserved places
 #   session resend <name>       type the instruction of a worker or an audit into it again;
 #                               only for one that is stopped on the usage limit
 #   session capacity-stop <name>  print a fingerprint of a Codex capacity stop, if present
@@ -203,6 +205,7 @@ usage: session start <worker|audit|review> <N> [low|medium|high|xhigh|max] [opus
        session list
        session load
        session room
+       session room codex [--launch|--review]
        session squeeze|protect|unprotect|stop <ticket-N|audit-N|review-N|hunt-name|analyst-name>
        session resend <ticket-N|audit-N|review-N>
        session capacity-stop|capacity-retry|would-capacity-retry <ticket-N|review-N|hunt-name>
@@ -2602,12 +2605,16 @@ case ${1:-} in
     ;;
   room)
     [[ $# -eq 1 || ( $# -eq 2 && $2 == codex ) ||
-       ( $# -eq 3 && $2 == codex && $3 == --launch ) ]] || usage
+       ( $# -eq 3 && $2 == codex && ( $3 == --launch || $3 == --review ) ) ]] || usage
     check_load_per_processor
     [[ ${2:-} != codex ]] || find_main_checkout
     # A shadow launch checks the same tick budget as a real launch. Ordinary
     # room probes still select the next batch independently of that budget.
-    cmd_room "${2:-}" worker "${3:+launch}"
+    if [[ ${3:-} == --review ]]; then
+      cmd_room codex review
+    else
+      cmd_room "${2:-}" worker "${3:+launch}"
+    fi
     ;;
   list)
     [[ $# -eq 1 ]] || usage
