@@ -988,7 +988,7 @@ wait_for_resources() {
       # Keep the deferred status for every caller. The tick only holds later
       # programs for a shared memory wait, using its temporary snapshot folder.
       if [[ -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
-        echo "$resource" >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
+        printf '%s\n' "$resource" "$reason" >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
       fi
       exit 75
     fi

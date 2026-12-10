@@ -2254,6 +2254,22 @@ read_switch() {
 # local worker memory, so they can still go ahead; nothing else is asked about.
 started=0
 local_starts_held=0
+worker_launches=$WORKFLOW_TRAIN_TICK/worker-launches
+# A Codex pick reserves a place. Report the outcome only when the tick attempts the launch.
+note_worker_launch() {
+  ((shadow == 0)) && [[ -e $main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 ]] || return 0
+  local resource reason="" wait=$WORKFLOW_SESSION_SNAPSHOT.start-wait
+  case $started in
+    0) ;;
+    75)
+      [[ -r $wait ]] || return 0
+      { IFS= read -r resource && IFS= read -r reason; } <"$wait" || return 0
+      [[ $resource == codex || $resource == memory ]] || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  printf '%s\t%s\n' "$1" "$reason" >>"$worker_launches" || tick_failed
+}
 # A deferred start keeps status 75 for callers such as hand-back reviews. Only
 # memory holds every later program; load and Codex places hold their own starts.
 hold_later_starts() {
@@ -2360,6 +2376,7 @@ while read -r number draft base; do
     esac
     started=$?
     ((started == 0 || started == 75)) || tick_failed
+    note_worker_launch "$number"
     ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
@@ -2381,6 +2398,7 @@ while read -r number draft base; do
     fi
     started=$?
     ((started == 0 || started == 75)) || tick_failed
+    note_worker_launch "$number"
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
@@ -2449,6 +2467,9 @@ if ((shadow == 0)); then
   # when they may start, and the next tick starts their workers. The pick routes each as the
   # starts above do, with the Codex workers that run now.
   if ((starts_go)); then
+    if [[ -s $worker_launches || -e $main/$SHIPLINE_STATE_FOLDER/machine-launch-status.json ]]; then
+      python3 -B "$here/ticket_starts.py" worker-launches "$main" "$worker_launches" 9>&- 8>&- || tick_failed
+    fi
     # The pick routes as this tick does: by this tick's reading of the switch, read now if a
     # draft the pick may label goes by `auto`.
     if [[ $program == auto ]] ||

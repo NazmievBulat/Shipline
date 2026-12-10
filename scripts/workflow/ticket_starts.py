@@ -5,6 +5,7 @@
                                                start the next tickets when they may start
     ticket_starts.py machine-holds <main> [program [auto]]
                                                why a start on the machine waits now, if it does
+    ticket_starts.py worker-launches <main> <results>  record picked workers' launch outcomes
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
 The files of a ticket are kept in `.local/workflow/files-N` of the main checkout, one path per
@@ -56,7 +57,8 @@ as a running one does. What started, and why the next one waits, is noted once p
 `ticket-starts.pending/` for the wake: `started 7 (priority medium)` for the machine's start,
 `started 3 in the cloud: 7 (priority medium), ...` for the cloud's. A wait is told in one
 wording for the machine and one per reason for the cloud, so a load that comes and goes is not
-told at every tick; the tick prints which.
+told at every tick; the tick prints which. A picked Codex worker is reported on launch, or
+with the reason its launch waited.
 
 Under the worker program `auto` (the worker program or the ticket's recorded one) the usage
 switch (`usage_switch.py`) takes the usage window's place, and each start is routed as
@@ -660,9 +662,11 @@ def note_usage_hold(notes: Path, moment: int, waiting: int) -> None:
     write_hold_note(record, held)
 
 
-def tell(notes: Path, lines: dict[str, str], started: list[str]) -> None:
-    """Note for the wake each line that changed since the last pick, and the starts."""
-    status = notes / "start-status.json"
+def tell(
+    notes: Path, lines: dict[str, str], started: list[str], status_name: str = "start-status.json"
+) -> None:
+    """Note for the wake each wait that changed, and the starts."""
+    status = notes / status_name
     try:
         told = json.loads(status.read_text())
     except OSError, ValueError:
@@ -675,7 +679,7 @@ def tell(notes: Path, lines: dict[str, str], started: list[str]) -> None:
         temporary = pending / f".{event.name}"
         temporary.write_text(json.dumps({"lines": changed}) + "\n")
         temporary.replace(event)
-    temporary = notes / ".start-status.json.new"
+    temporary = notes / f".{status_name}.new"
     temporary.write_text(json.dumps(lines) + "\n")
     temporary.replace(status)
     log = CONFIG.log_folder / "wake.log"
@@ -683,6 +687,38 @@ def tell(notes: Path, lines: dict[str, str], started: list[str]) -> None:
     with log.open("a") as file:
         for line in changed:
             file.write(f"{now()} ticket start: {line}\n")
+
+
+def worker_launches(notes: Path, results: Path) -> None:
+    """Report actual launches and changed admission waits for workers the pick reserved."""
+    try:
+        outcomes = results.read_text().splitlines()
+    except FileNotFoundError:
+        outcomes = []
+    waits: dict[str, str] = {}
+    started: list[str] = []
+    launched: list[Path] = []
+    for outcome in outcomes:
+        number, separator, reason = outcome.partition("\t")
+        if not separator or not re.fullmatch(r"[0-9]+", number):
+            continue
+        if reason:
+            waits[number] = f"{number} waits: the machine ({reason})"
+            continue
+        mark = notes / f"machine-pick-{number}"
+        try:
+            name = mark.read_text().strip()
+        except FileNotFoundError:
+            continue
+        if name in priority.PRIORITIES:
+            started.append(f"started {number} (priority {name})")
+        launched.append(mark)
+    status = "machine-launch-status.json"
+    tell(notes, waits, started, status)
+    if not waits:
+        (notes / status).unlink(missing_ok=True)
+    for mark in launched:
+        mark.unlink(missing_ok=True)
 
 
 def add_label(number: str) -> bool:
@@ -1165,7 +1201,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     lines: dict[str, str] = {}
     # Local Claude keeps its pacing. Codex uses count and memory; cloud starts use cloud room.
     local: str | None = None
-    codex: list[str] = []
+    codex_selected = 0
     local_decided = False
     cloud: list[str] = []
     cloud_closed = False
@@ -1252,7 +1288,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                             f"cannot add the label {LABEL} to {number}; the next tick tries again",
                             file=sys.stderr,
                         )
-                        tell(notes, lines, started_lines(local, cloud, codex))
+                        tell(notes, lines, started_lines(local, cloud))
                         return 1
                     cloud.append(f"{number} (priority {name})")
                     queue.started(pull, found)
@@ -1263,7 +1299,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 continue
             if where == "codex":
                 wait = codex_wait(routes.codex_running + pending_machine)
-                if wait is None and len(codex) >= CONFIG.machine_starts_per_tick:
+                if wait is None and codex_selected >= CONFIG.machine_starts_per_tick:
                     wait = f"{CONFIG.machine_starts_per_tick} machine starts a tick at most"
                 if wait is None and not automatic:
                     wait = usage_now()
@@ -1273,14 +1309,13 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     lines.setdefault("codex", f"{number} waits: the machine ({wait})")
                     continue
                 # Reserve before labelling: a lost GitHub answer must not overbook places.
-                (notes / f"machine-pick-{number}").touch()
+                (notes / f"machine-pick-{number}").write_text(f"{name}\n")
                 if not add_label(number):
                     print(f"cannot add the label {LABEL} to {number}; the next tick tries again", file=sys.stderr)
-                    tell(notes, lines, started_lines(local, cloud, codex))
+                    tell(notes, lines, started_lines(local, cloud))
                     return 1
-                line = f"started {number} (priority {name})"
-                codex.append(line)
-                print(line)
+                codex_selected += 1
+                print(f"selected {number} (priority {name})")
                 routes.codex_running += 1
                 queue.started(pull, found)
                 continue
@@ -1317,7 +1352,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     f"cannot add the label {LABEL} to {number}; the next tick tries again",
                     file=sys.stderr,
                 )
-                tell(notes, lines, started_lines(local, cloud, codex))
+                tell(notes, lines, started_lines(local, cloud))
                 return 1
         # Files are found for the drafts after the last one looked at too, once each, as the calls
         # allow.
@@ -1326,21 +1361,21 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 break
             queue.files.of(pull, queue.fetched)
     except BaseException:
-        # Labels already given are starts: the wake hears of them however the pick ends.
-        tell(notes, lines, started_lines(local, cloud, codex))
+        # Report each Claude and cloud selection already made, however the pick ends.
+        tell(notes, lines, started_lines(local, cloud))
         raise
     if cloud:
         print(started_lines(None, cloud)[0])
     note_usage_hold(notes, now(), len(queue.candidates) if unread else 0)
-    tell(notes, lines, started_lines(local, cloud, codex))
+    tell(notes, lines, started_lines(local, cloud))
     if machine_error is not None:
         raise machine_error
     return 0
 
 
-def started_lines(local: str | None, cloud: list[str], codex: list[str] | None = None) -> list[str]:
+def started_lines(local: str | None, cloud: list[str]) -> list[str]:
     """What the wake is told the pick started: the machine's start, then the cloud's."""
-    lines = ([local] if local else []) + (codex or [])
+    lines = [local] if local else []
     if cloud:
         lines.append(f"started {len(cloud)} in the cloud: {', '.join(cloud)}")
     return lines
@@ -1393,6 +1428,9 @@ if __name__ == "__main__":
             sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
         if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "machine-holds":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
+        if len(sys.argv) == 4 and sys.argv[1] == "worker-launches":
+            worker_launches(Path(sys.argv[2]) / CONFIG.state_folder, Path(sys.argv[3]))
+            sys.exit(0)
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))
             sys.exit(0)

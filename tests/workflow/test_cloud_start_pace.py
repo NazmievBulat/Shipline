@@ -24,6 +24,7 @@ from workflow.test_ticket_starts import (
 )
 from workflow.test_session_memory import _scope_check
 from workflow.test_usage import _ANSWER, _answering, _credentials
+from workflow.test_wake import _at
 
 _URL = "https://claude.ai/code/session_01Cloud?from=cli&m=0"
 _OVERLOADED = "6.50 6.40 6.30 1/100 1234\n"
@@ -668,6 +669,63 @@ def test_after_a_start_on_the_machine_later_waits_are_not_told(workflow: Workflo
 
 def _loaded(workflow: Workflow) -> None:
     workflow.loadavg_file.write_text("10.00 10.00 10.00 1/100 1234\n")
+
+
+def _hold_machine_start(workflow: Workflow, reason: str) -> str:
+    if reason == "count":
+        _settings(workflow, codex_workers=0, codex_review_reserve=0)
+        return "Codex count full (0/0)"
+    if reason == "reserve":
+        _settings(workflow, codex_workers=2, codex_review_reserve=2)
+        return "Codex review reserve (2 places of 2)"
+    workflow.pressure_file.write_text("some avg10=0 avg60=10.001 avg300=0 total=1\n")
+    return "memory is short"
+
+
+@pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
+def test_wait_after_selection_reaches_the_night_check_in(workflow: Workflow, reason: str) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    assert not workflow.is_running("codex-21")
+
+    expected = _hold_machine_start(workflow, reason)
+    workflow.orchestrator("idle")
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert expected in done.stderr
+    assert not workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    assert expected in check_in, f"wake check-in omitted the launch wait: {expected}"
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_a_selected_worker_is_reported_once_it_launches(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    workflow.orchestrator("idle")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    done = workflow.run_script("wake", env={**_at(23), **program})
+    assert done.returncode == 0, done.stderr
+    [before_launch] = workflow.sent()
+    assert "started 21 (priority medium)" not in before_launch
+
+    expected = _hold_machine_start(workflow, "reserve")
+    for at in (_at(23, 30), _at(0, day=14)):
+        done = workflow.run_script("tick", env={**at, **program})
+        assert done.returncode == 0, done.stderr
+        assert expected in done.stderr
+    assert sum(expected in message for message in workflow.sent()) == 1
+
+    _settings(workflow, codex_workers=8)
+    done = workflow.run_script("tick", env={**_at(0, 30, day=14), **program})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    check_in = [message for message in workflow.sent() if "Wake check-in," in message][-1]
+    assert "started 21 (priority medium)" in check_in
+    assert expected not in check_in
 
 
 @pytest.mark.parametrize("program", ["auto", "codex"])
