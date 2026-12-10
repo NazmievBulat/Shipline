@@ -954,3 +954,113 @@ def test_two_ticks_share_one_batch_budget(workflow: Workflow) -> None:
 
 def test_auto_batch_exhaustion_is_a_successful_tick(workflow: Workflow) -> None:
     test_one_tick_launches_four_at_two_point_five_load_per_processor(workflow, 6, "auto")
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize(
+    ("limit", "reserve", "batch", "backlog", "review", "old_markers", "expected"),
+    [(8, 2, 4, 6, False, False, 4),
+     (3, 1, 4, 4, False, False, 2),
+     (1, 0, 4, 3, False, True, 1),
+     (2, 0, 4, 3, True, False, 1),
+     (8, 2, 0, 3, False, False, 0)],
+    ids=["batch", "reserve", "old-markers", "running-review", "zero-batch"],
+)
+def test_shadow_codex_admission_matches_real_launches(
+    workflow: Workflow, program: str, limit: int, reserve: int, batch: int,
+    backlog: int, review: bool, old_markers: bool, expected: int,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _loaded(workflow)
+    _settings(workflow, codex_workers=limit, codex_review_reserve=reserve,
+              machine_starts_per_tick=batch)
+    if review:
+        workflow.add_worktree(5, draft=False)
+        workflow.notes(5).mkdir(parents=True, exist_ok=True)
+        (workflow.notes(5) / "review-5.codex").touch()
+        workflow.running("review-5")
+        workflow.running("codex-5")
+    numbers = range(21, 21 + backlog)
+    for number in numbers:
+        if old_markers:
+            workflow.add_worktree(number)
+            workflow.notes(number).mkdir(parents=True, exist_ok=True)
+            (workflow.notes(number) / f"ticket-{number}.codex").touch()
+        else:
+            workflow.add_pull_request(number)
+        (workflow.state / f"body-{number}").write_text(
+            f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n"
+        )
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert [n for n in numbers if f"ticket-{n} started" in _decisions(_shadow_log(workflow))] == list(numbers)[:expected]
+    assert not any(workflow.is_running(f"codex-{n}") for n in numbers)
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert [n for n in numbers if workflow.is_running(f"codex-{n}")] == list(numbers)[:expected]
+
+
+def test_shadow_claude_load_wait_does_not_hold_codex(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _loaded(workflow)
+    workflow.add_pull_request(7, draft=False)
+    _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert "ticket-8 started" in _decisions(_shadow_log(workflow))
+    assert not workflow.is_running("codex-8")
+
+
+def test_shadow_claude_restart_overrides_its_old_codex_marker(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    workflow.add_worktree(7)
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    (_notes(workflow) / "worker-program-7").write_text("claude\n")
+    workflow.add_pull_request(8)
+    (workflow.state / "body-8").write_text(
+        "Change backend scripts.\n\n## Files\nscripts/example-8.py\n"
+    )
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    decisions = _decisions(_shadow_log(workflow))
+    assert "ticket-7 started" in decisions
+    assert "ticket-8 started" in decisions
+    assert not workflow.is_running("codex-8")
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert workflow.is_running("ticket-7") and not workflow.is_running("codex-7")
+    assert workflow.is_running("codex-8")
+
+
+def test_shadow_codex_conflict_review_uses_reserve_without_worker_budget(
+    workflow: Workflow,
+) -> None:
+    from workflow.test_conflict_review import _codex_conflict
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _codex_conflict(workflow)
+    _settings(workflow, codex_workers=1, codex_review_reserve=1, machine_starts_per_tick=0)
+    _loaded(workflow)
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert not workflow.is_running("codex-7")
+    real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert workflow.is_running("codex-7")
+    assert "review-7 started" in _decisions(_shadow_log(workflow))

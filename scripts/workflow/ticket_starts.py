@@ -769,8 +769,17 @@ class Queue:
     @property
     def codex_running(self) -> int:
         """The running Codex workers and reviews, counting each pair only once."""
+        virtual: dict[str, str] = {}
+        if os.environ.get("SHIPLINE_SHADOW") and (snapshot := os.environ.get("WORKFLOW_SESSION_SNAPSHOT")):
+            try:
+                for line in Path(snapshot + ".shadow-starts").read_text().splitlines():
+                    name, _, program = line.partition(" ")
+                    if re.fullmatch(r"(?:ticket|review|cloud)-[0-9]+", name):
+                        virtual[name.rsplit("-", 1)[1]] = program
+            except FileNotFoundError:
+                pass
         return sum(
-            any(
+            virtual[number] == "codex" if number in virtual else any(
                 (self.main / ".claude/worktrees" / f"ticket-{number}" / CONFIG.state_folder
                  / f"{kind}-{number}.codex").exists()
                 for kind in ("ticket", "review")

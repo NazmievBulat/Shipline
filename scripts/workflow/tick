@@ -475,7 +475,9 @@ shadow_alive() {
 # the pull request runs, which it refuses; with room for it, as `session room` reads it, or 75
 # as when it waits. A cloud worker needs no room here.
 shadow_start() {
-  local kind=$1 number=$2 program=${3:-} name room other
+  local kind=$1 number=$2 program=${3:-} name room other resource=load
+  local -a room_args=(room)
+  [[ $program != codex ]] || room_args+=(codex --launch)
   case $kind in
     worker) name=ticket-$number ;;
     review) name=review-$number ;;
@@ -485,9 +487,20 @@ shadow_start() {
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 1
   done
-  if [[ $program != cloud ]] && ! room=$(bash "$here/session" room 2>&1 9>&-); then
+  if [[ $program != cloud ]] && ! room=$(bash "$here/session" "${room_args[@]}" 2>&1 9>&-); then
+    [[ $program != codex ]] || resource=codex
+    [[ $room != "memory is short" ]] || resource=memory
+    echo "$resource" >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
     shadow_note "$room; the next tick tries this start again"
     return 75
+  fi
+  # Only the tick's private snapshot changes: room and route probes count
+  # simulated programs instead of stale markers in real worktrees.
+  echo "$name ${program:-claude}" >>"$WORKFLOW_SESSION_SNAPSHOT.shadow-starts"
+  if [[ $program == codex ]]; then
+    local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
+    [[ ! -r $counter ]] || read -r starts <"$counter"
+    echo "$((starts + 1))" >"$counter"
   fi
   shadow_note "$name started"
   shadow_started+="$name "

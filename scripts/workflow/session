@@ -903,12 +903,26 @@ resources_short() {
     reason="memory is short"
   elif [[ ${1:-} == codex ]]; then
     resource=codex
-    local count=0 name limit=$SHIPLINE_CODEX_WORKERS
+    local count=0 name simulated limit=$SHIPLINE_CODEX_WORKERS snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
     while read -r name; do
-      [[ $name =~ ^(ticket|review)-[0-9]+$ &&
-         -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
+      [[ $name =~ ^(ticket|review)-[0-9]+$ ]] || continue
+      simulated=""
+      if [[ -n ${SHIPLINE_SHADOW:-} && -r $snapshot.shadow-starts ]]; then
+        simulated=$(awk -v name="$name" '$1 == name {program=$2} END {print program}' "$snapshot.shadow-starts")
+      fi
+      if [[ -n $simulated ]]; then
+        [[ $simulated == codex ]] || continue
+      else
+        [[ -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
+      fi
       count=$((count + 1))
-    done < <(list_running)
+    done < <(
+      if [[ -n ${SHIPLINE_SHADOW:-} && -f $snapshot ]]; then
+        awk '{print $1}' "$snapshot"
+      else
+        list_running
+      fi
+    )
     if ((count >= limit)); then
       reason="Codex count full ($count/$limit)"
     elif [[ ${2:-worker} == worker ]] && ((count >= limit - SHIPLINE_CODEX_REVIEW_RESERVE)); then
@@ -936,7 +950,7 @@ resources_short() {
 
 cmd_room() {
   local reason resource load ceiling processors
-  if resources_short "${1:-}" "${2:-worker}"; then
+  if resources_short "${1:-}" "${2:-worker}" "${3:-}"; then
     echo "$reason"
     return 1
   fi
@@ -2587,10 +2601,13 @@ case ${1:-} in
     cmd_load
     ;;
   room)
-    [[ $# -eq 1 || ( $# -eq 2 && $2 == codex ) ]] || usage
+    [[ $# -eq 1 || ( $# -eq 2 && $2 == codex ) ||
+       ( $# -eq 3 && $2 == codex && $3 == --launch ) ]] || usage
     check_load_per_processor
     [[ ${2:-} != codex ]] || find_main_checkout
-    cmd_room "${2:-}"
+    # A shadow launch checks the same tick budget as a real launch. Ordinary
+    # room probes still select the next batch independently of that budget.
+    cmd_room "${2:-}" worker "${3:+launch}"
     ;;
   list)
     [[ $# -eq 1 ]] || usage
