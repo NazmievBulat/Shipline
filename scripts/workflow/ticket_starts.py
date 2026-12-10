@@ -464,7 +464,7 @@ def labels_of(pull: dict[str, Any]) -> set[str]:
     return {label.get("name") for label in pull.get("labels") or []}
 
 
-def running_numbers() -> set[str]:
+def running_numbers(kinds: str = "ticket|audit|review|codex") -> set[str]:
     done = subprocess.run(
         ["bash", str(here / "session"), "list"],
         capture_output=True,
@@ -472,7 +472,7 @@ def running_numbers() -> set[str]:
         check=False,
         timeout=GIT_SECONDS,
     )
-    return set(re.findall(r"^(?:ticket|audit|review|codex)-([0-9]+)\s", done.stdout, re.M))
+    return set(re.findall(rf"^(?:{kinds})-([0-9]+)\s", done.stdout, re.M))
 
 
 def train_numbers(notes: Path) -> set[str]:
@@ -690,35 +690,45 @@ def tell(
 
 
 def worker_launches(notes: Path, results: Path) -> None:
-    """Report actual launches and changed admission waits for workers the pick reserved."""
+    """Report changed admission waits and actual launches of workers the pick reserved."""
     try:
-        outcomes = results.read_text().splitlines()
+        entries = results.read_text().splitlines()
     except FileNotFoundError:
-        outcomes = []
-    waits: dict[str, str] = {}
-    started: list[str] = []
+        entries = []
+    outcomes: dict[str, str] = {}
+    for entry in entries:
+        number, separator, reason = entry.partition("\t")
+        if separator and re.fullmatch(r"[0-9]+", number):
+            outcomes[number] = reason
+    # A tick can stop after launching the session and before recording its outcome.
+    marks = {mark.name.removeprefix("machine-pick-"): mark for mark in notes.glob("machine-pick-*")}
+    if marks:
+        for number in sorted(running_numbers("ticket") & marks.keys(), key=int):
+            outcomes[number] = ""
+    lines: dict[str, str] = {}
     launched: list[Path] = []
-    for outcome in outcomes:
-        number, separator, reason = outcome.partition("\t")
-        if not separator or not re.fullmatch(r"[0-9]+", number):
-            continue
+    for number, reason in outcomes.items():
         if reason:
-            waits[number] = f"{number} waits: the machine ({reason})"
+            lines[number] = f"{number} waits: the machine ({reason})"
             continue
-        mark = notes / f"machine-pick-{number}"
+        mark = marks.get(number)
+        if mark is None:
+            continue
         try:
             name = mark.read_text().strip()
         except FileNotFoundError:
             continue
         if name in priority.PRIORITIES:
-            started.append(f"started {number} (priority {name})")
+            lines[number] = f"started {number} (priority {name})"
         launched.append(mark)
     status = "machine-launch-status.json"
-    tell(notes, waits, started, status)
-    if not waits:
-        (notes / status).unlink(missing_ok=True)
+    if not lines and not launched and not (notes / status).exists():
+        return
+    tell(notes, lines, [], status)
     for mark in launched:
         mark.unlink(missing_ok=True)
+    if not any(outcomes.values()):
+        (notes / status).unlink(missing_ok=True)
 
 
 def add_label(number: str) -> bool:
@@ -962,10 +972,14 @@ def pending_machine_starts(
     pending = 0
     for mark in notes.glob("machine-pick-*"):
         number = mark.name.removeprefix("machine-pick-")
+        if number in sessions:
+            # Its session uses the place. The launch notice retires the mark, even if the
+            # ticket advances from draft while the notice is waiting to be saved.
+            continue
         pull = pulls.get(number)
         if (
             number.isdigit() and pull is not None and pull.get("isDraft")
-            and LABEL in labels_of(pull) and number not in sessions
+            and LABEL in labels_of(pull)
             and not (notes / f"cloud-{number}").exists()
         ):
             pending += 1
@@ -974,12 +988,18 @@ def pending_machine_starts(
     return pending
 
 
-def codex_wait(count: int) -> str | None:
+def codex_count_wait(count: int) -> str | None:
     """Worker starts leave the configured review places free, even before launch."""
     if count >= CONFIG.codex_workers:
         return f"Codex count full ({count}/{CONFIG.codex_workers})"
     if count >= CONFIG.codex_workers - CONFIG.codex_review_reserve:
         return f"Codex review reserve ({CONFIG.codex_review_reserve} places of {CONFIG.codex_workers})"
+    return None
+
+
+def codex_wait(count: int) -> str | None:
+    if reason := codex_count_wait(count):
+        return reason
     room = subprocess.run(
         ["bash", str(here / "session"), "room", "codex"],
         capture_output=True, text=True, check=False, timeout=GIT_SECONDS,
@@ -1071,7 +1091,7 @@ class Routes:
             )
         return self.switch
 
-    def auto_route(self, pull: dict[str, Any], free: int) -> str | None:
+    def auto_route(self, pull: dict[str, Any], free: int, occupied: int) -> str | None:
         """Where `auto` starts the ticket while `free` places are left in the cloud, as the
         tick's `cloud_workers.py route` will: cloud, codex, claude (local) or wait; None when its
         screen check is not known yet. The check is asked only when the answer turns on it."""
@@ -1084,7 +1104,8 @@ class Routes:
 
         def where(eligible: bool) -> str:
             return cloud_workers.route(
-                "worker", eligible, self.codex_running, CONFIG.codex_workers, free, moved,
+                "worker", eligible, occupied, CONFIG.codex_workers - CONFIG.codex_review_reserve,
+                free, moved,
                 claude.tight, codex.tight, builder,
             )
 
@@ -1105,7 +1126,7 @@ class Routes:
         if claude.tight and codex.tight:
             return USAGE_UNREAD if claude.windows is None else BOTH_TIGHT
         if claude.tight:
-            return SCREEN_WAITS if self.codex_running < CONFIG.codex_workers else CODEX_FULL
+            return CODEX_FULL if self.eligible(pull) else SCREEN_WAITS
         moved = cloud_workers.moved_for(self.notes, number, True)
         if moved or free > 0 or cloud_workers.builder(self.notes, number, moved) == "codex":
             return CODEX_FULL
@@ -1233,8 +1254,9 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             automatic = routes.automatic(pull)
             if automatic and held_auto:
                 continue
+            occupied = routes.codex_running + pending_machine
             if automatic:
-                where = routes.auto_route(pull, free - len(cloud))
+                where = routes.auto_route(pull, free - len(cloud), occupied)
                 to_cloud = None if where is None else where == "cloud"
             else:
                 where, to_cloud = None, routes.to_cloud(pull, free - len(cloud))
@@ -1257,7 +1279,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                         told = BOTH_TIGHT if wait == BOTH_TIGHT else MACHINE_WAIT
                         lines["next"] = f"{number} waits: {told}"
                 elif len(lines) < TOLD_WAITS and not local_decided:
-                    lines[number] = f"{number} waits: {wait}"
+                    count_wait = codex_count_wait(occupied) if wait.startswith(CODEX_FULL) else None
+                    lines[number] = (
+                        f"{number} waits: the machine ({count_wait})" if count_wait
+                        else f"{number} waits: {wait}"
+                    )
                 continue
             name = priority.of(pull.get("labels"))
             if to_cloud:
@@ -1298,7 +1324,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 cloud_closed = True
                 continue
             if where == "codex":
-                wait = codex_wait(routes.codex_running + pending_machine)
+                wait = codex_wait(occupied)
                 if wait is None and codex_selected >= CONFIG.machine_starts_per_tick:
                     wait = f"{CONFIG.machine_starts_per_tick} machine starts a tick at most"
                 if wait is None and not automatic:

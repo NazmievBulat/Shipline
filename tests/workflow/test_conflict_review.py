@@ -1660,3 +1660,15 @@ def test_reviewer_program_preview_keeps_records_unchanged(
     _reviewer(workflow)
     assert record.exists() == (usual != "current")
     assert usual_record.exists() == (usual == "current")
+
+
+def test_reviewer_program_preview_leaves_git_objects_untouched(workflow: Workflow) -> None:
+    _codex_conflict(workflow)
+    objects = workflow.repo / ".git/objects"
+    before = sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file())
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert preview.stdout.strip() == "codex"
+    assert sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file()) == before

@@ -477,7 +477,7 @@ shadow_alive() {
 shadow_start() {
   local kind=$1 number=$2 program=${3:-} name room other resource=load
   local -a room_args=(room)
-  if [[ $kind == review ]]; then
+  if [[ $kind == review && $program != codex && $program != claude ]]; then
     local review_program
     review_program=$(python3 -B "$here/conflict_review.py" preview-program \
       "$main/$SHIPLINE_STATE_FOLDER" "$number" 9>&-) || return 1
@@ -521,23 +521,27 @@ shadow_start() {
 # runs, none unless the pull request is open, ready and labelled, and none that the checks of
 # `reviewer_start.py` hold back, as for a ready pull request below. Its rounds are read the same.
 shadow_hand_back() {
-  local number=$1 other pull reviews history round sent_back
+  local number=$1 other pull reviews head history round sent_back review_program
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 0
   done
   grep -qE "^$number false " <<<"$pulls" || return 0
   pull=$(python3 "$here/tick_snapshot.py" view "$snapshot" "$number" 9>&-) || return 1
   reviews=$(gh api --paginate "repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews" 9>&-) || return 1
-  history=$(jq -scr '[.[][] | (.body // "") |
+  reviews=$(jq -sc 'add // []' <<<"$reviews") || return 1
+  history=$(jq -cr '[.[] | (.body // "") |
     capture("^<!-- workflow-review round=(?<round>[0-9]+)( result=(?<result>sent-back|passed))? -->")? |
     {round: (.round | tonumber), result: (.result // "sent-back")}] |
     [(map(.round) | max // 0), (map(select(.result == "sent-back")) | length)] | @tsv' <<<"$reviews") ||
     return 1
   read -r round sent_back <<<"$history"
+  head=$(jq -r '.headRefOid' <<<"$pull") || return 1
   python3 -B "$here/reviewer_start.py" --shadow "$main/$SHIPLINE_STATE_FOLDER" "$number" \
-    "$(jq -r '.headRefOid' <<<"$pull")" "$((round + 1))" "$sent_back" \
+    "$head" "$((round + 1))" "$sent_back" \
     "$(jq -r '.headRefName' <<<"$pull")" 9>&- || return 0
-  shadow_start review "$number"
+  review_program=$(python3 -B "$here/conflict_review.py" preview-program \
+    "$main/$SHIPLINE_STATE_FOLDER" "$number" "$head" 9>&- <<<"$reviews") || return 1
+  shadow_start review "$number" "$review_program"
 }
 
 # Whether `session nudge-busy` would press anything in the session now (`session would-nudge`).
@@ -2164,25 +2168,54 @@ paced_if_picked() {
   [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || return 0
   reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" "${@:2}" 9>&-) && return 0
   echo "$1 waits: ${reason:-the machine could not be looked at}"
+  if [[ ${2:-} == codex ]]; then
+    note_admission_wait "$1" "$reason"
+  fi
   return 1
+}
+
+# The session snapshot includes successful starts earlier in this tick, including reviews.
+codex_session_count() {
+  local count=0 name program sessions=$running
+  [[ ! -r $WORKFLOW_SESSION_SNAPSHOT ]] || sessions=$(<"$WORKFLOW_SESSION_SNAPSHOT")
+  while read -r name _; do
+    [[ $name =~ ^(ticket|review)-[0-9]+$ ]] || continue
+    program=""
+    if ((shadow)) && [[ -r $WORKFLOW_SESSION_SNAPSHOT.shadow-starts ]]; then
+      program=$(awk -v name="$name" '$1 == name {program=$2} END {print program}' \
+        "$WORKFLOW_SESSION_SNAPSHOT.shadow-starts")
+    fi
+    if [[ $program == codex || ( -z $program &&
+          -e $main/.claude/worktrees/ticket-${name##*-}/$SHIPLINE_STATE_FOLDER/$name.codex ) ]]; then
+      count=$((count + 1))
+    fi
+  done <<<"$sessions"
+  printf '%s\n' "$count"
 }
 
 # Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
 # (`cloud_workers.py route`), by both allowances and the ticket's last builder. Its kind is
 # worker or review; `eligible` is 1 for a worker with no screen work.
 auto_route() {
-  local number=$1 kind=$2
+  local number=$1 kind=$2 occupied=0
   read_switch
   eligible=0
   if [[ $kind == worker ]] && node "$here/codex-eligible.mjs" "$number" 9>&-; then
     eligible=1
+    occupied=$(codex_session_count) || return 1
+    # The router compares with the total ceiling. Worker routes cannot use the review places.
+    occupied=$((occupied + SHIPLINE_CODEX_REVIEW_RESERVE))
   fi
   route=$(python3 -B "$here/cloud_workers.py" route "$main" "$snapshot" "$number" "$kind" \
-    "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
+    "$eligible" "$occupied" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
 }
 
 # Why ticket N waits under `auto` when its route says wait.
 auto_wait() {
+  local reason
+  if ((shadow == 0 && eligible && ! codex_tight)) && ! reason=$(session room codex); then
+    note_admission_wait "$1" "$reason"
+  fi
   if ((claude_tight && codex_tight)); then
     echo "$1 waits: Claude and Codex are both tight"
   elif ((claude_tight && ! eligible)); then
@@ -2255,15 +2288,33 @@ read_switch() {
 started=0
 local_starts_held=0
 worker_launches=$WORKFLOW_TRAIN_TICK/worker-launches
-# A Codex pick reserves a place. Report the outcome only when the tick attempts the launch.
-note_worker_launch() {
-  ((shadow == 0)) && [[ -e $main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 ]] || return 0
-  local resource reason="" wait=$WORKFLOW_SESSION_SNAPSHOT.start-wait
+# Match the resource waits a Codex preflight can report. Other preflight waits keep their
+# existing path, including Claude's load gate and the usage window.
+note_admission_wait() {
+  ((shadow == 0)) || return 0
+  case $2 in
+    'Codex count full ('* | 'Codex review reserve ('* | 'memory is short')
+      printf '%s\t%s\n' "$1" "$2" >>"$worker_launches" || tick_failed
+      ;;
+  esac
+}
+
+# Report admission waits for machine sessions and success for a worker the pick reserved.
+note_machine_start() {
+  ((shadow == 0)) || return 0
+  local resource reason="" wait=$WORKFLOW_SESSION_SNAPSHOT.start-wait picked=0
+  if [[ $2 == worker && -e $main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 ]]; then
+    picked=1
+  fi
   case $started in
-    0) ;;
+    0) ((picked)) || return 0 ;;
     75)
       [[ -r $wait ]] || return 0
       { IFS= read -r resource && IFS= read -r reason; } <"$wait" || return 0
+      if ((picked == 0)); then
+        note_admission_wait "$1" "$reason"
+        return 0
+      fi
       [[ $resource == codex || $resource == memory ]] || return 0
       ;;
     *) return 0 ;;
@@ -2281,13 +2332,6 @@ hold_later_starts() {
   rm -f -- "$WORKFLOW_SESSION_SNAPSHOT.start-wait"
   started=0
 }
-# The Codex workers that run, for `auto`, which keeps them within `codex_workers`.
-codex_running=0
-while read -r name _; do
-  [[ $name =~ ^ticket-([0-9]+)$ &&
-     -e $main/.claude/worktrees/$name/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
-  codex_running=$((codex_running + 1))
-done <<<"$running"
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
 # new build does. Each kind keeps the order of the merge train.
 start_order=$pulls
@@ -2328,6 +2372,7 @@ while read -r number draft base; do
     fi
     started=$?
     ((started == 0 || started == 75)) || tick_failed
+    note_machine_start "$number" review
     continue
   fi
   [[ ! -e $main/$SHIPLINE_STATE_FOLDER/merge-wanted-$number &&
@@ -2376,8 +2421,7 @@ while read -r number draft base; do
     esac
     started=$?
     ((started == 0 || started == 75)) || tick_failed
-    note_worker_launch "$number"
-    ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
+    note_machine_start "$number" worker
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == true ]]; then
@@ -2398,7 +2442,7 @@ while read -r number draft base; do
     fi
     started=$?
     ((started == 0 || started == 75)) || tick_failed
-    note_worker_launch "$number"
+    note_machine_start "$number" worker
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
@@ -2447,6 +2491,7 @@ while read -r number draft base; do
     fi
     started=$?
     ((started == 0 || started == 2 || started == 75)) || tick_failed
+    note_machine_start "$number" review
   fi
 done <<<"$start_order"
 hold_later_starts
@@ -2467,7 +2512,9 @@ if ((shadow == 0)); then
   # when they may start, and the next tick starts their workers. The pick routes each as the
   # starts above do, with the Codex workers that run now.
   if ((starts_go)); then
-    if [[ -s $worker_launches || -e $main/$SHIPLINE_STATE_FOLDER/machine-launch-status.json ]]; then
+    machine_picks=("$main/$SHIPLINE_STATE_FOLDER"/machine-pick-[0-9]*)
+    if [[ -s $worker_launches || -e $main/$SHIPLINE_STATE_FOLDER/machine-launch-status.json ||
+        -e ${machine_picks[0]:-} ]]; then
       python3 -B "$here/ticket_starts.py" worker-launches "$main" "$worker_launches" 9>&- 8>&- || tick_failed
     fi
     # The pick routes as this tick does: by this tick's reading of the switch, read now if a
@@ -2477,7 +2524,7 @@ if ((shadow == 0)); then
       read_switch
     fi
     SHIPLINE_SWITCH=${switch:-} git_step python3 -B "$here/ticket_starts.py" pick "$main" \
-      "$snapshot" "$program" "$codex_running" 9>&- || tick_failed
+      "$snapshot" "$program" 9>&- || tick_failed
   fi
 fi
 exec 8>&-

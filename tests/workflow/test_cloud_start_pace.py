@@ -728,6 +728,89 @@ def test_a_selected_worker_is_reported_once_it_launches(workflow: Workflow) -> N
     assert expected not in check_in
 
 
+@pytest.mark.parametrize("publish_error", [False, True], ids=["restart", "publication-error"])
+def test_a_live_reserved_worker_is_reported_after_a_restart(
+    workflow: Workflow, publish_error: bool,
+) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _settings(workflow, machine_starts_per_tick=1)
+    _pick(workflow, _start_now(), "codex")
+    done = workflow.run("start", "worker", "21", "medium", "codex")
+    assert done.returncode == 0, done.stderr
+    workflow.orchestrator("idle")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+    moment = _at(23)
+    if publish_error:
+        pending = _notes(workflow) / "ticket-starts.pending"
+        saved = pending.with_suffix(".saved")
+        pending.rename(saved)
+        pending.write_text("unable to create the pending directory\n")
+        failed = workflow.run_script("tick", env={**moment, **program})
+        assert failed.returncode == 1, failed.stderr
+        assert (_notes(workflow) / "machine-pick-21").exists()
+        workflow.list_pull_request(21, draft=False)
+        failed = workflow.run_script("tick", env={**_at(23, 15), **program})
+        assert failed.returncode == 1, failed.stderr
+        assert (_notes(workflow) / "machine-pick-21").exists()
+        pending.unlink()
+        saved.rename(pending)
+        moment = _at(23, 30)
+
+    done = workflow.run_script("tick", env={**moment, **program})
+
+    assert done.returncode == 0, done.stderr
+    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+    assert not (_notes(workflow) / "machine-pick-21").exists()
+
+
+def test_a_cloud_pick_waiting_on_the_machine_reports_its_wait(workflow: Workflow) -> None:
+    _draft(workflow, 21, "scripts/example-21.py", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-21.py\n")
+    (_notes(workflow) / "cloud-pick-21").touch()
+    expected = _hold_machine_start(workflow, "reserve")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert expected in done.stdout
+    assert not workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+
+
+def test_auto_uses_cloud_room_when_a_pending_pick_leaves_only_the_reserve(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    moment = _start_now()
+    _pick(workflow, moment, "auto")
+    assert (_notes(workflow) / "machine-pick-21").exists()
+    _backend(workflow, 22, "scripts/example-22.py")
+
+    _pick(workflow, moment + 180, "auto")
+
+    assert (_notes(workflow) / "cloud-pick-22").exists()
+    assert _labelled(workflow) == ["21", "22"]
+
+
+def test_auto_uses_cloud_room_when_a_live_review_leaves_only_the_reserve(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    workflow.add_worktree(5, draft=False)
+    workflow.notes(5).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(5) / "review-5.codex").touch()
+    workflow.running("review-5")
+    workflow.running("codex-5")
+    _draft(workflow, 21, "scripts/example-21.py", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-21.py\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "auto"})
+
+    assert done.returncode == 0, done.stderr
+    assert (_notes(workflow) / "cloud-21").exists()
+    assert not workflow.is_running("codex-21")
+
+
 @pytest.mark.parametrize("program", ["auto", "codex"])
 def test_four_codex_starts_under_load_without_room_history(workflow: Workflow, program: str) -> None:
     _loaded(workflow)
@@ -1108,14 +1191,24 @@ def test_shadow_claude_restart_overrides_its_old_codex_marker(workflow: Workflow
     assert workflow.is_running("codex-8")
 
 
+def _conflict_review_handback(workflow: Workflow) -> str:
+    from workflow.test_conflict_review import _codex_conflict
+
+    head, _ = _codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([
+        {"body": "<!-- workflow-review round=1 result=passed -->", "commit_id": head},
+    ]))
+    return head
+
+
 @pytest.mark.parametrize("worker", [False, True])
 def test_shadow_codex_conflict_review_uses_reserve_without_worker_budget(
     workflow: Workflow, worker: bool,
 ) -> None:
-    from workflow.test_conflict_review import _codex_conflict
     from workflow.test_shadow_run import _decisions, _shadow_log
 
-    _codex_conflict(workflow)
+    _conflict_review_handback(workflow)
     _settings(workflow, codex_workers=3 if worker else 1, codex_review_reserve=1,
               machine_starts_per_tick=1 if worker else 0)
     if worker:
@@ -1143,10 +1236,9 @@ def test_shadow_codex_conflict_review_uses_reserve_without_worker_budget(
 def test_shadow_codex_conflict_review_keeps_count_memory_and_usual_holds(
     workflow: Workflow, wait: str,
 ) -> None:
-    from workflow.test_conflict_review import _codex_conflict
     from workflow.test_shadow_run import _decisions, _shadow_log
 
-    head, _ = _codex_conflict(workflow)
+    head = _conflict_review_handback(workflow)
     _settings(workflow, codex_workers=0 if wait == "count" else 1,
               codex_review_reserve=1, machine_starts_per_tick=0)
     _loaded(workflow)
@@ -1166,3 +1258,41 @@ def test_shadow_codex_conflict_review_keeps_count_memory_and_usual_holds(
     real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
     assert real.returncode == 75, real.stdout + real.stderr
     assert reason in real.stdout + real.stderr
+
+
+def test_shadow_uses_the_codex_reserve_for_a_first_handback(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _conflict_review_handback(workflow)
+    scope = _notes(workflow) / "review-7.conflict.json"
+    scope.unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    _loaded(workflow)
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stderr
+    assert not scope.exists()
+    assert "review-7 started" in _decisions(_shadow_log(workflow))
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stderr
+    assert workflow.is_running("codex-7")
+
+
+@pytest.mark.parametrize("handback", [False, True], ids=["review", "handback"])
+def test_a_codex_reviewer_wait_reaches_wake(workflow: Workflow, handback: bool) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _conflict_review_handback(workflow)
+    if not handback:
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    expected = _hold_machine_start(workflow, "count")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert not workflow.is_running("codex-7")
+    assert any(f"7 waits: the machine ({expected})" in message for message in workflow.sent())

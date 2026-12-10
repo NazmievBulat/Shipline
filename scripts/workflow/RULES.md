@@ -483,9 +483,9 @@ limit shown, text already in the box) is logged once and never tried again in th
 Claude in the cloud first and on the machine only when the cloud is full. `claude`, `codex`
 and `cloud` keep their meaning. Under `auto` a draft goes:
 
-- with no screen changes (Codex's screen check), to Codex while fewer than `codex_workers` of
-  `shipline.json` (8 by default) Codex workers run, else to the cloud while it has room, else
-  it waits for the next tick;
+- with no screen changes (Codex's screen check), to Codex while a worker place remains within
+  `codex_workers` after accounting for `codex_review_reserve`, else to the cloud while it has
+  room, else it waits for the next tick;
 - with screen changes, to the cloud while it has room, else to local Claude within the
   machine's memory and load limits.
 
