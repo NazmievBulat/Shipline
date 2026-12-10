@@ -3,7 +3,7 @@
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
     ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
                                                start the next tickets when they may start
-    ticket_starts.py machine-holds <main> [auto]
+    ticket_starts.py machine-holds <main> [program [auto]]
                                                why a start on the machine waits now, if it does
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
@@ -48,7 +48,7 @@ worker program; Codex's screen check, kept in `route-N` per head and description
   up to `cloud_starts_per_tick` of them, within the room left, and notes no last start. It
   marks each in `cloud-pick-N`: until its worker starts it holds its place in the cloud, and if
   that start would go to the machine after all, the tick starts it only when this pacing allows
-  (`machine-holds`), so at most one a tick.
+  (`machine-holds`): Codex uses count and memory, local Claude at most one a tick.
 
 The tickets in order are each looked at once: one the machine holds does not hold a later one
 that goes to the cloud. A ticket a pick started holds the later ones by its files and hot paths
@@ -1337,14 +1337,20 @@ def started_lines(local: str | None, cloud: list[str], codex: list[str] | None =
     return lines
 
 
-def machine_holds(main: Path, program: str = "") -> int:
+def machine_holds(main: Path, program: str = "", automatic: str = "") -> int:
     """For the tick: 0 when a start on the machine may go now by the pick's pacing, else 1 with
     the reason printed. A start the pick sent to the cloud that would go to the machine after
     all asks it, so it starts only as the pick's own start on the machine would."""
     notes = main / CONFIG.state_folder
     notes.mkdir(parents=True, exist_ok=True)
     # Under `auto` the tick's route has judged both allowances already.
-    reason = machine_wait(notes, usage=program != "auto")
+    usage = program != "auto" and automatic != "auto"
+    if program == "codex":
+        reason = codex_wait(0)
+        if reason is None and usage:
+            reason = usage_wait(now())
+    else:
+        reason = machine_wait(notes, usage=usage)
     if reason is None:
         return 0
     print(reason)
@@ -1376,7 +1382,7 @@ if __name__ == "__main__":
             sys.exit(files_of(Path(sys.argv[2]), sys.argv[3]))
         if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "pick":
             sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
-        if len(sys.argv) in (3, 4) and sys.argv[1] == "machine-holds":
+        if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "machine-holds":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))
