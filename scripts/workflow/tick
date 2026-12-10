@@ -2337,7 +2337,7 @@ while read -r number draft base; do
         ;;
     esac
     started=$?
-    ((started == 0)) || tick_failed
+    ((started == 0 || started == 75)) || tick_failed
     ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
@@ -2358,7 +2358,7 @@ while read -r number draft base; do
       session start worker "$number"
     fi
     started=$?
-    ((started == 0)) || tick_failed
+    ((started == 0 || started == 75)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
@@ -2406,7 +2406,7 @@ while read -r number draft base; do
       git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" $reviewer 9>&-
     fi
     started=$?
-    ((started == 0 || started == 2)) || tick_failed
+    ((started == 0 || started == 2 || started == 75)) || tick_failed
   fi
 done <<<"$start_order"
 hold_later_starts

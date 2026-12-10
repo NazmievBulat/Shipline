@@ -787,7 +787,8 @@ def test_a_claude_load_wait_does_not_hold_later_codex_launches(workflow: Workflo
     workflow.add_pull_request(7, draft=False)
     _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
            body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
-    workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stdout + done.stderr
     assert not workflow.is_running("review-7")
     assert workflow.is_running("codex-8")
 
@@ -896,3 +897,60 @@ def test_scope_checks_cpu_before_running_its_command(workflow: Workflow, cpu: st
     expected = cpu in ("400000 100000", "200000 50000")
     assert marker.exists() == expected
     assert done.returncode == (0 if expected else 1)
+
+
+# Returned breaker regressions: a deferred start leaves the tick successful.
+
+
+@pytest.mark.parametrize("backlog", [4, 6])
+def test_one_tick_launches_four_at_two_point_five_load_per_processor(
+    workflow: Workflow, backlog: int, program: str = "codex"
+) -> None:
+    _loaded(workflow)
+    workflow.fake("nproc", "#!/bin/bash\necho 4\n")
+    for number in range(21, 21 + backlog):
+        _draft(workflow, number, f"scripts/example-{number}.py", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+    assert [n for n in range(21, 21 + backlog) if workflow.is_running(f"codex-{n}")] == [21, 22, 23, 24]
+    for number in range(21, 25):
+        for name in (f"codex-{number}", f"ticket-{number}"):
+            assert "CPUQuota=400%" in (workflow.state / "args" / name).read_text().splitlines()
+    assert done.returncode == 0, done.stderr
+
+
+def test_two_ticks_share_one_batch_budget(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2, machine_starts_per_tick=2)
+    _loaded(workflow)
+    workflow.fake("nproc", "#!/bin/bash\necho 4\n")
+    for number in range(21, 27):
+        _draft(workflow, number, f"scripts/example-{number}.py", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n")
+    # Pause the admitted tick in worktree preparation, so the other certainly overlaps it.
+    setup = workflow.bin / "worktree-setup"
+    original = workflow.state / "breaker-setup-original"
+    original.write_text(setup.read_text())
+    workflow.fake("worktree-setup", '#!/bin/bash\n'
+                  'touch "@STATE@/breaker-tick-entered"\n'
+                  'while [ ! -e "@STATE@/breaker-tick-release" ]; do /bin/sleep 0.02; done\n'
+                  'exec bash "@STATE@/breaker-setup-original" "$@"\n')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(workflow.run_script, "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+        try:
+            deadline = time.monotonic() + 20
+            while not (workflow.state / "breaker-tick-entered").exists():
+                assert not first.done(), "first tick exited before preparation"
+                assert time.monotonic() < deadline, "first tick did not reach preparation"
+                time.sleep(0.02)
+            second = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+            assert second.returncode == 0, second.stderr
+            assert "tick before this one is still running" in second.stdout
+        finally:
+            (workflow.state / "breaker-tick-release").touch()
+        done = first.result(timeout=60)
+    assert sum(workflow.is_running(f"codex-{n}") for n in range(21, 27)) == 2
+    assert done.returncode == 0, done.stderr
+
+
+def test_auto_batch_exhaustion_is_a_successful_tick(workflow: Workflow) -> None:
+    test_one_tick_launches_four_at_two_point_five_load_per_processor(workflow, 6, "auto")
