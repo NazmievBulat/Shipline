@@ -3,7 +3,7 @@
     conflict_review.py sentence <folder> <N>    the sentence the fresh reviewer starts with
     conflict_review.py reviewer <folder> <N>    its effort and model, `high opus` as usual
     conflict_review.py program <folder> <N>     its recorded program and explicit Codex model
-    conflict_review.py preview-program <folder> <N> [head]  its next program, without record writes
+    conflict_review.py preview-program <folder> <N> [--cloud|head]  its program, without record writes
     conflict_review.py full-review <folder> <N> <head>    keep this head with Claude
     conflict_review.py request-panel <folder> <N> <full>    queue the kept head for the tick
     conflict_review.py run-panel <folder> <N> <head>    the tick's detached runner
@@ -289,8 +289,16 @@ def _reviewer_choice(
 
 
 def preview_program(
-    folder: Path, number: str, handback: tuple[str, list[dict[str, Any]]] | None
+    folder: Path, number: str, handback: tuple[str, list[dict[str, Any]]] | None,
+    cloud: bool = False,
 ) -> str:
+    if cloud:
+        try:
+            scope = Scope.read(folder, number)
+            if scope is None or not _holds(folder, number, scope):
+                return "cloud"
+        except (OSError, ValueError, TypeError, CommandTimeout):
+            return "cloud"
     if workflow_config.current().conflict_review is None:
         return "claude"
     try:
@@ -541,8 +549,9 @@ def main() -> None:
     elif action == "program":
         sys.stdout.write(program(folder, number) + "\n")
     elif action == "preview-program":
-        handback = (sys.argv[4], json.load(sys.stdin)) if len(sys.argv) > 4 else None
-        sys.stdout.write(preview_program(folder, number, handback) + "\n")
+        option = sys.argv[4] if len(sys.argv) > 4 else ""
+        handback = (option, json.load(sys.stdin)) if option and option != "--cloud" else None
+        sys.stdout.write(preview_program(folder, number, handback, cloud=option == "--cloud") + "\n")
     elif action == "full-review":
         full_review(folder, number, sys.argv[4])
     elif action == "request-panel":

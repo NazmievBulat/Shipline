@@ -478,10 +478,9 @@ shadow_start() {
   local kind=$1 number=$2 program=${3:-} name room other resource=load
   local -a room_args=(room)
   if [[ $kind == review && $program != codex && $program != claude ]]; then
-    local review_program
-    review_program=$(python3 -B "$here/conflict_review.py" preview-program \
-      "$main/$SHIPLINE_STATE_FOLDER" "$number" 9>&-) || return 1
-    [[ $review_program != codex ]] || program=codex
+    local -a preview=(preview-program "$main/$SHIPLINE_STATE_FOLDER" "$number")
+    [[ $program != cloud ]] || preview+=(--cloud)
+    program=$(python3 -B "$here/conflict_review.py" "${preview[@]}" 9>&-) || return 1
   fi
   if [[ $program == codex ]]; then
     room_args+=(codex)

@@ -780,6 +780,92 @@ def test_a_cloud_pick_waiting_on_the_machine_reports_its_wait(workflow: Workflow
     assert f"21 waits: the machine ({expected})" in check_in
 
 
+def test_a_launch_is_reported_once_if_wait_status_cannot_be_saved(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    workflow.orchestrator("idle")
+    blocked = _notes(workflow) / ".machine-launch-status.json.new"
+    blocked.mkdir()
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    workflow.run_script("tick", env={**_at(23), **program})
+    assert workflow.is_running("codex-21")
+    blocked.rmdir()
+    retry = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert retry.returncode == 0, retry.stderr
+    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+
+
+def test_a_worker_that_ends_before_the_tick_keeps_its_launch_notice(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    started = workflow.run("start", "worker", "21", "medium", "codex")
+    assert started.returncode == 0, started.stderr
+    stopped = workflow.run("stop", "ticket-21")
+    assert stopped.returncode == 0, stopped.stderr
+    assert not workflow.is_running("codex-21")
+    head = workflow.git("rev-parse", f"origin/{workflow.branch(21)}")
+    workflow.set_pull_request(21, "CLOSED", head)
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert any("started 21 (priority medium)" in message for message in workflow.sent())
+
+
+def test_the_tick_waits_to_publish_while_the_start_lock_is_held(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    started = workflow.run("start", "worker", "21", "medium", "codex")
+    assert started.returncode == 0, started.stderr
+    workflow.orchestrator("idle")
+    notes = _notes(workflow)
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), **program})
+        assert done.returncode == 0, done.stderr
+        assert (notes / "machine-pick-21").exists()
+
+    done = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert done.returncode == 0, done.stderr
+    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+
+
+def test_a_cancelled_legacy_pick_is_never_reported_as_started(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(21)
+    workflow.set_pull_request(21, "CLOSED", head)
+    _backend(workflow, 22, "scripts/example-22.py")
+    notes = _notes(workflow)
+    (notes / "machine-pick-21").touch()
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir()
+    (pending / "1-1.json").write_text(json.dumps({"lines": ["started 21 (priority medium)"]}))
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_a_zero_machine_batch_skips_worktree_setup(workflow: Workflow) -> None:
+    _settings(workflow, machine_starts_per_tick=0)
+    workflow.add_pull_request(21)
+    workflow.fake("worktree-setup", "#!/bin/bash\necho 'setup should not run' >&2\nexit 42\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert "0 machine starts a tick at most" in done.stderr
+    assert not workflow.worktree(21).exists()
+
+
 def test_auto_uses_cloud_room_when_a_pending_pick_leaves_only_the_reserve(workflow: Workflow) -> None:
     _settings(workflow, codex_workers=2, codex_review_reserve=1)
     _backend(workflow, 21, "scripts/example-21.py")
@@ -1296,3 +1382,25 @@ def test_a_codex_reviewer_wait_reaches_wake(workflow: Workflow, handback: bool) 
     assert done.returncode == 0, done.stderr
     assert not workflow.is_running("codex-7")
     assert any(f"7 waits: the machine ({expected})" in message for message in workflow.sent())
+
+
+def test_shadow_auto_keeps_a_claude_conflict_review_local(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _program, _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+    from workflow.test_usage import _usage_answer
+
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _program(workflow, "claude")
+    _usage_answer(workflow, _ANSWER, "cache")
+    _loaded(workflow)
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+    real = workflow.run_script("tick", env=env)
+
+    assert shadow.returncode == real.returncode == 0, shadow.stderr + real.stderr
+    assert "the processors are overloaded" in real.stdout + real.stderr
+    assert any("the processors are overloaded" in line for line in _decisions(_shadow_log(workflow)))
+    assert not (_notes(workflow) / "cloud-7").exists()

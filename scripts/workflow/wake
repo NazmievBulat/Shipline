@@ -508,10 +508,12 @@ if [[ -d $starts ]]; then
       start_files+=("$event")
       while IFS= read -r line; do
         # Older picks queued a start notice before launching the reserved worker.
-        if [[ $line =~ ^started\ ([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ &&
-            -f $main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]} &&
-            ! -s $main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]} ]]; then
-          continue
+        if [[ $line =~ ^started\ ([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+          mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]}
+          retired=$main/$SHIPLINE_STATE_FOLDER/retired-machine-pick-${BASH_REMATCH[1]}
+          if [[ ( -f $mark && ! -s $mark ) || ( -f $retired && ! $event -nt $retired ) ]]; then
+            continue
+          fi
         fi
         start_lines+=("$line")
       done <<<"$lines"

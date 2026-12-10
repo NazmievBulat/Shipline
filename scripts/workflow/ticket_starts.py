@@ -5,6 +5,7 @@
                                                start the next tickets when they may start
     ticket_starts.py machine-holds <main> [program [auto]]
                                                why a start on the machine waits now, if it does
+    ticket_starts.py confirm-worker-launch <main> <N>  save a worker's successful launch
     ticket_starts.py worker-launches <main> <results>  record picked workers' launch outcomes
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
@@ -682,11 +683,38 @@ def tell(
     temporary = notes / f".{status_name}.new"
     temporary.write_text(json.dumps(lines) + "\n")
     temporary.replace(status)
+    log_starts(changed)
+
+
+def log_starts(lines: list[str]) -> None:
     log = CONFIG.log_folder / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as file:
-        for line in changed:
+        for line in lines:
             file.write(f"{now()} ticket start: {line}\n")
+
+
+def confirm_worker_launch(mark: Path, number: str, contents: str) -> str:
+    if contents in priority.PRIORITIES:
+        line = f"started {number} (priority {contents})"
+        write_hold_note(mark, {"lines": [line]})
+        return line
+    if contents.startswith("{"):
+        line, = json.loads(contents)["lines"]
+        return line
+    return ""
+
+
+def publish_worker_launch(notes: Path, mark: Path, number: str, contents: str) -> None:
+    line = confirm_worker_launch(mark, number, contents)
+    if not line:
+        mark.unlink(missing_ok=True)
+        return
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir(exist_ok=True)
+    # Queue the notice and retire the reservation in a single rename.
+    mark.replace(pending / f"{now()}-{os.getpid()}-start-{number}.json")
+    log_starts([line])
 
 
 def worker_launches(notes: Path, results: Path) -> None:
@@ -700,34 +728,27 @@ def worker_launches(notes: Path, results: Path) -> None:
         number, separator, reason = entry.partition("\t")
         if separator and re.fullmatch(r"[0-9]+", number):
             outcomes[number] = reason
-    # A tick can stop after launching the session and before recording its outcome.
     marks = {mark.name.removeprefix("machine-pick-"): mark for mark in notes.glob("machine-pick-*")}
-    if marks:
-        for number in sorted(running_numbers("ticket") & marks.keys(), key=int):
-            outcomes[number] = ""
-    lines: dict[str, str] = {}
-    launched: list[Path] = []
-    for number, reason in outcomes.items():
-        if reason:
-            lines[number] = f"{number} waits: the machine ({reason})"
+    # Recover a live launch or a confirmed notice left at its original path by a failed rename.
+    running = running_numbers("ticket") if marks else set()
+    for number, mark in sorted(marks.items()):
+        if not re.fullmatch(r"[0-9]+", number):
             continue
-        mark = marks.get(number)
-        if mark is None:
-            continue
-        try:
-            name = mark.read_text().strip()
-        except FileNotFoundError:
-            continue
-        if name in priority.PRIORITIES:
-            lines[number] = f"started {number} (priority {name})"
-        launched.append(mark)
+        with (notes / f"start-{number}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                contents = mark.read_text().strip()
+            except (BlockingIOError, FileNotFoundError):
+                continue
+            if number in running or outcomes.get(number) == "" or contents.startswith("{"):
+                publish_worker_launch(notes, mark, number, contents)
+                outcomes.pop(number, None)
+    waits = {number: f"{number} waits: the machine ({reason})"
+             for number, reason in outcomes.items() if reason}
     status = "machine-launch-status.json"
-    if not lines and not launched and not (notes / status).exists():
-        return
-    tell(notes, lines, [], status)
-    for mark in launched:
-        mark.unlink(missing_ok=True)
-    if not any(outcomes.values()):
+    if waits:
+        tell(notes, waits, [], status)
+    else:
         (notes / status).unlink(missing_ok=True)
 
 
@@ -965,6 +986,18 @@ def pending_cloud_starts(
     return pending
 
 
+def retire_machine_pick(mark: Path) -> None:
+    """Keep a cutoff for older notices that reported an empty reservation as a start."""
+    try:
+        if mark.stat().st_size:
+            mark.unlink()
+        else:
+            mark.touch()
+            mark.replace(mark.with_name(f"retired-{mark.name}"))
+    except FileNotFoundError:
+        pass
+
+
 def pending_machine_starts(
     notes: Path, pulls: dict[str, dict[str, Any]], sessions: set[str]
 ) -> int:
@@ -972,7 +1005,7 @@ def pending_machine_starts(
     pending = 0
     for mark in notes.glob("machine-pick-*"):
         number = mark.name.removeprefix("machine-pick-")
-        if number in sessions:
+        if number in sessions or mark.read_text().startswith("{"):
             # Its session uses the place. The launch notice retires the mark, even if the
             # ticket advances from draft while the notice is waiting to be saved.
             continue
@@ -984,7 +1017,7 @@ def pending_machine_starts(
         ):
             pending += 1
         else:
-            mark.unlink(missing_ok=True)
+            retire_machine_pick(mark)
     return pending
 
 
@@ -1335,7 +1368,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     lines.setdefault("codex", f"{number} waits: the machine ({wait})")
                     continue
                 # Reserve before labelling: a lost GitHub answer must not overbook places.
-                (notes / f"machine-pick-{number}").write_text(f"{name}\n")
+                mark = notes / f"machine-pick-{number}"
+                if mark.is_file() and mark.read_text().startswith("{"):
+                    continue  # A confirmed notice still awaits publication.
+                retire_machine_pick(mark)
+                mark.write_text(f"{name}\n")
                 if not add_label(number):
                     print(f"cannot add the label {LABEL} to {number}; the next tick tries again", file=sys.stderr)
                     tell(notes, lines, started_lines(local, cloud))
@@ -1457,6 +1494,15 @@ if __name__ == "__main__":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "worker-launches":
             worker_launches(Path(sys.argv[2]) / CONFIG.state_folder, Path(sys.argv[3]))
+            sys.exit(0)
+        if (
+            len(sys.argv) == 4 and sys.argv[1] == "confirm-worker-launch"
+            and re.fullmatch(r"[0-9]+", sys.argv[3])
+        ):
+            number = sys.argv[3]
+            mark = Path(sys.argv[2]) / CONFIG.state_folder / f"machine-pick-{number}"
+            if mark.is_file():
+                confirm_worker_launch(mark, number, mark.read_text().strip())
             sys.exit(0)
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))

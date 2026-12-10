@@ -168,11 +168,12 @@ reservation outranks it. A record holding anything else is read as no record,
 and the wake names it once.
 Independent reviewers stay local, except under `auto`.
 
-Under `auto`, a draft with no screen changes goes to Codex while fewer than
-`codex_workers` Codex workers run, then to the cloud; screen work goes to the cloud,
-then to local Claude within the memory and load limits. An independent review starts
-in the cloud while it has room, before any new build, and otherwise locally. The
-cloud's room is measured: its ceiling starts at `cloud_sessions`, drops to the number
+Under `auto`, a draft with no screen changes goes to Codex while worker places remain
+within `codex_workers` after allowing for `codex_review_reserve`, then to the cloud.
+Screen work goes to the cloud, then to local Claude within the memory and load limits.
+An independent review starts in the cloud while it has room, before any new build,
+and otherwise locally. The cloud's room is measured: its ceiling starts at
+`cloud_sessions`, drops to the number
 in flight when a launch shows no life (no report and no push) within 20 minutes, and
 rises by 2 at most once an hour, up to twice the setting, while the cloud is full and
 every launch of the last hour showed life within 15 minutes. A launch with no life after 20 minutes, or a session

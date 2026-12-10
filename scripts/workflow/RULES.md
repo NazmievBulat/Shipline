@@ -559,8 +559,8 @@ program alone; so is Codex's when either source names a reset more than 8 days a
 window has.
 
 - Claude tight, Codex not: a draft with no screen changes, and its fix round, goes to Codex
-  while fewer than `codex_workers` run, else it waits. Screen work waits for Claude: the screen
-  exclusions keep it there, and the next ticket's label goes only to one with no screen work.
+  while a worker place remains within `codex_workers` after allowing for `codex_review_reserve`.
+  Screen work waits for Claude, and the next ticket's label goes only to one with no screen work.
   An independent review, a hand-back's reviewer among them, waits for Claude too.
 - Codex tight, Claude not: a draft with no screen changes goes to Claude, the cloud first, as
   screen work does.
