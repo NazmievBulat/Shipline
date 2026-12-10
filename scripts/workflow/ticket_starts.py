@@ -38,9 +38,11 @@ It starts, by getting the label `workflow` (the next tick's worker start does th
 start is routed as that worker start will route it (the ticket's recorded program, else the
 worker program; Codex's screen check, kept in `route-N` per head and description):
 
-- A start on the machine waits until memory and the load have been under the ceilings of
-  `session start` for 10 minutes, nothing started in the last 5 and the 5-hour usage window
-  allows starts (not above 85% unless it resets within the hour). One a pick.
+- Codex starts on the machine use free memory and `codex_workers`, leaving
+  `codex_review_reserve` places free for reviews. Up to `machine_starts_per_tick` a pick,
+  without load or time spacing. Selected workers hold their places until they launch.
+- Local Claude waits until memory and load have been under the ceilings of `session start`
+  for 10 minutes, nothing started in the last 5 and the usage window allows starts. One a pick.
 - A start that goes to the cloud (`cloud`, or `auto` while the cloud has room) waits for none
   of that but the usage window, and for room in the cloud (`cloud_workers.py`). A pick makes
   up to `cloud_starts_per_tick` of them, within the room left, and notes no last start. It
@@ -764,6 +766,18 @@ class Queue:
     def __post_init__(self) -> None:
         self.files = Files(self.main)
 
+    @property
+    def codex_running(self) -> int:
+        """The running Codex workers and reviews, counting each pair only once."""
+        return sum(
+            any(
+                (self.main / ".claude/worktrees" / f"ticket-{number}" / CONFIG.state_folder
+                 / f"{kind}-{number}.codex").exists()
+                for kind in ("ticket", "review")
+            )
+            for number in self.sessions
+        )
+
     def started(self, pull: dict[str, Any], found: list[str] | None) -> None:
         """A ticket this pick started runs now: the drafts after it are held by its files."""
         number = str(pull["number"])
@@ -894,6 +908,38 @@ def pending_cloud_starts(
         else:
             mark.unlink(missing_ok=True)
     return pending
+
+
+def pending_machine_starts(
+    notes: Path, pulls: dict[str, dict[str, Any]], sessions: set[str]
+) -> int:
+    """Count Codex places selected before their sessions launch, as for cloud picks."""
+    pending = 0
+    for mark in notes.glob("machine-pick-*"):
+        number = mark.name.removeprefix("machine-pick-")
+        pull = pulls.get(number)
+        if (
+            number.isdigit() and pull is not None and pull.get("isDraft")
+            and LABEL in labels_of(pull) and number not in sessions
+            and not (notes / f"cloud-{number}").exists()
+        ):
+            pending += 1
+        else:
+            mark.unlink(missing_ok=True)
+    return pending
+
+
+def codex_wait(count: int) -> str | None:
+    """Worker starts leave the configured review places free, even before launch."""
+    if count >= CONFIG.codex_workers:
+        return f"Codex count full ({count}/{CONFIG.codex_workers})"
+    if count >= CONFIG.codex_workers - CONFIG.codex_review_reserve:
+        return f"Codex review reserve ({CONFIG.codex_review_reserve} places of {CONFIG.codex_workers})"
+    room = subprocess.run(
+        ["bash", str(here / "session"), "room", "codex"],
+        capture_output=True, text=True, check=False, timeout=GIT_SECONDS,
+    )
+    return (room.stdout.strip() or "Codex room could not be read") if room.returncode else None
 
 
 def recorded_program(notes: Path, number: str) -> str | None:
@@ -1043,6 +1089,15 @@ class Routes:
             ) or (self.notes / f"cloud-built-{number}").exists()
         return cloud and self.eligible(pull)
 
+    def to_codex(self, pull: dict[str, Any]) -> bool | None:
+        """The explicit Codex route, with the tick's recorded program and fix-round marker."""
+        number = str(pull["number"])
+        recorded = recorded_program(self.notes, number)
+        candidate = recorded == "codex" if recorded else (
+            self.program == "codex" or (self.notes / f"codex-built-{number}").exists()
+        )
+        return self.eligible(pull) if candidate else False
+
 
 def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0") -> int:
     import decisions
@@ -1090,15 +1145,18 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
         return 0
     queue.look()
 
-    routes = Routes(main, program, int(codex_running) if codex_running.isdigit() else 0)
+    pending_machine = pending_machine_starts(notes, open_pulls, queue.sessions)
+    routes = Routes(main, program, max(
+        int(codex_running) if codex_running.isdigit() else 0, queue.codex_running
+    ))
     free, flying, ceiling = cloud_room(notes, open_pulls)
     # The cloud starts of earlier picks whose workers have not started yet hold their places.
     flying += pending
     free = max(0, free - pending)
     lines: dict[str, str] = {}
-    # One start on the machine a pick, paced by the machine; the cloud's starts, up to its room
-    # and `cloud_starts_per_tick`, paced by the cloud and the usage window.
+    # Local Claude keeps its pacing. Codex uses count and memory; cloud starts use cloud room.
     local: str | None = None
+    codex: list[str] = []
     local_decided = False
     cloud: list[str] = []
     cloud_closed = False
@@ -1115,8 +1173,6 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
 
     try:
         for pull in queue.candidates:
-            if local_decided and cloud_closed:
-                break
             number = str(pull["number"])
             found = queue.files.of(pull, queue.fetched)
             if number in unfinished:
@@ -1137,6 +1193,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 to_cloud = None if where is None else where == "cloud"
             else:
                 where, to_cloud = None, routes.to_cloud(pull, free - len(cloud))
+                if to_cloud is False:
+                    is_codex = routes.to_codex(pull)
+                    if is_codex is None:
+                        break
+                    where = "codex" if is_codex else "claude"
             if to_cloud is None:
                 # Its screen check waits for a later pick: the checks of this one are spent.
                 break
@@ -1182,7 +1243,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                             f"cannot add the label {LABEL} to {number}; the next tick tries again",
                             file=sys.stderr,
                         )
-                        tell(notes, lines, started_lines(local, cloud))
+                        tell(notes, lines, started_lines(local, cloud, codex))
                         return 1
                     cloud.append(f"{number} (priority {name})")
                     queue.started(pull, found)
@@ -1190,6 +1251,29 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 print(f"{number} waits: {wait}")
                 lines["cloud"] = f"{number} waits: the cloud ({told})"
                 cloud_closed = True
+                continue
+            if where == "codex":
+                wait = codex_wait(routes.codex_running + pending_machine)
+                if wait is None and len(codex) >= CONFIG.machine_starts_per_tick:
+                    wait = f"{CONFIG.machine_starts_per_tick} machine starts a tick at most"
+                if wait is None and not automatic:
+                    wait = usage_now()
+                if wait is not None:
+                    unread = unread or wait == USAGE_UNREAD
+                    print(f"{number} waits: {wait}")
+                    lines.setdefault("codex", f"{number} waits: the machine ({wait})")
+                    continue
+                # Reserve before labelling: a lost GitHub answer must not overbook places.
+                (notes / f"machine-pick-{number}").touch()
+                if not add_label(number):
+                    print(f"cannot add the label {LABEL} to {number}; the next tick tries again", file=sys.stderr)
+                    tell(notes, lines, started_lines(local, cloud, codex))
+                    return 1
+                line = f"started {number} (priority {name})"
+                codex.append(line)
+                print(line)
+                routes.codex_running += 1
+                queue.started(pull, found)
                 continue
             if local_decided:
                 continue
@@ -1224,7 +1308,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     f"cannot add the label {LABEL} to {number}; the next tick tries again",
                     file=sys.stderr,
                 )
-                tell(notes, lines, started_lines(local, cloud))
+                tell(notes, lines, started_lines(local, cloud, codex))
                 return 1
         # Files are found for the drafts after the last one looked at too, once each, as the calls
         # allow.
@@ -1234,20 +1318,20 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             queue.files.of(pull, queue.fetched)
     except BaseException:
         # Labels already given are starts: the wake hears of them however the pick ends.
-        tell(notes, lines, started_lines(local, cloud))
+        tell(notes, lines, started_lines(local, cloud, codex))
         raise
     if cloud:
         print(started_lines(None, cloud)[0])
     note_usage_hold(notes, now(), len(queue.candidates) if unread else 0)
-    tell(notes, lines, started_lines(local, cloud))
+    tell(notes, lines, started_lines(local, cloud, codex))
     if machine_error is not None:
         raise machine_error
     return 0
 
 
-def started_lines(local: str | None, cloud: list[str]) -> list[str]:
+def started_lines(local: str | None, cloud: list[str], codex: list[str] | None = None) -> list[str]:
     """What the wake is told the pick started: the machine's start, then the cloud's."""
-    lines = [local] if local else []
+    lines = ([local] if local else []) + (codex or [])
     if cloud:
         lines.append(f"started {len(cloud)} in the cloud: {', '.join(cloud)}")
     return lines

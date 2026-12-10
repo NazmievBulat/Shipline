@@ -842,7 +842,12 @@ cmd_start() {
   fi
   worktree=$(worktree_of "$name")
   prepare_worktree "$worktree" "$kind"
-  wait_for_resources
+  # Serialize count checks with the launch, including the bridge, across callers. The
+  # launched panes close this descriptor so it is released when this start returns.
+  if [[ $model == codex ]]; then
+    exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
+  fi
+  wait_for_resources "${model:-claude}" "$kind"
   # Read once the start goes ahead: a start the tick defers is read again at the next tick.
   if [[ -z $effort ]]; then
     effort=$(bash "$script_dir/review-effort" "$number") || effort=high
@@ -850,6 +855,11 @@ cmd_start() {
   fi
   if [[ $model == codex ]]; then
     start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model"
+    if [[ $kind == worker && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
+      local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
+      [[ ! -r $counter ]] || read -r starts <"$counter"
+      echo "$((starts + 1))" >"$counter"
+    fi
   else
     # A fix round keeps the program that built the last round, under the usage switch of `auto`.
     [[ $kind != worker ]] || touch "$main/$SHIPLINE_STATE_FOLDER/claude-built-$number"
@@ -890,6 +900,28 @@ cmd_cloud_handoff() {
 resources_short() {
   if memory_is_short; then
     reason="memory is short"
+  elif [[ ${1:-} == codex ]]; then
+    local count=0 name limit=$SHIPLINE_CODEX_WORKERS
+    while read -r name; do
+      [[ $name =~ ^(ticket|review)-[0-9]+$ &&
+         -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
+      count=$((count + 1))
+    done < <(list_running)
+    if ((count >= limit)); then
+      reason="Codex count full ($count/$limit)"
+    elif [[ ${2:-worker} == worker ]] && ((count >= limit - SHIPLINE_CODEX_REVIEW_RESERVE)); then
+      reason="Codex review reserve ($SHIPLINE_CODEX_REVIEW_RESERVE places of $limit)"
+    elif [[ ${2:-worker} == worker && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
+      local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
+      [[ ! -r $counter ]] || read -r starts <"$counter"
+      if [[ ! $starts =~ ^[0-9]+$ ]] || ((starts >= SHIPLINE_MACHINE_STARTS_PER_TICK)); then
+        reason="$SHIPLINE_MACHINE_STARTS_PER_TICK machine starts a tick at most"
+      else
+        return 1
+      fi
+    else
+      return 1
+    fi
   elif load_is_high; then
     reason="the processors are overloaded: load $load over 5 minutes, ceiling $ceiling ($LOAD_PER_PROCESSOR times $processors processors)"
   else
@@ -899,7 +931,7 @@ resources_short() {
 
 cmd_room() {
   local reason load ceiling processors
-  if resources_short; then
+  if resources_short "${1:-}" "${2:-worker}"; then
     echo "$reason"
     return 1
   fi
@@ -914,11 +946,16 @@ cmd_room() {
 wait_for_resources() {
   local reason load ceiling processors at
   while true; do
-    if ! resources_short; then
+    if [[ ${1:-} == codex ]] && ! flock --nonblock 7; then
+      reason="another Codex start is under way"
+    elif ! resources_short "${1:-}" "${2:-worker}"; then
       at=${WORKFLOW_NOW:-$(date +%s)}
       echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
       mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
       return 0
+    else
+      # A worker waiting on the reserve must leave the lock available to a review.
+      [[ ${1:-} != codex ]] || flock --unlock 7
     fi
     # The tick must release its lock so later ticks can still maintain sessions.
     # Manual starts retain their existing wait; deferred starts are tried next tick.
@@ -972,8 +1009,8 @@ check_session_limits() {
 
 # What the session's scope runs first, before its command: the command runs only when the scope's
 # group holds the session's limits, and the note says either way. Called with the note, the
-# control group folder, the two limits in bytes and the command.
-IN_SCOPE='group=$2$(sed -n "s/^0:://p" /proc/self/cgroup); { read -r memory <"$group/memory.max"; } 2>/dev/null || memory=missing; { read -r swap <"$group/memory.swap.max"; } 2>/dev/null || swap=missing; if [[ $memory == "$3" && $swap == "$4" ]]; then echo "in place" >"$1"; exec bash -c "$5"; fi; echo "memory.max $memory, memory.swap.max $swap" >"$1"; exit 1'
+# control group folder, the two memory limits in bytes, CPU percentage and the command.
+IN_SCOPE='group=$2$(sed -n "s/^0:://p" /proc/self/cgroup); { read -r memory <"$group/memory.max"; } 2>/dev/null || memory=missing; { read -r swap <"$group/memory.swap.max"; } 2>/dev/null || swap=missing; { read -r quota period <"$group/cpu.max"; } 2>/dev/null || quota=missing; if [[ $memory == "$3" && $swap == "$4" && $quota =~ ^[0-9]+$ && $period =~ ^[1-9][0-9]*$ ]] && ((10#$quota * 100 == $5 * 10#$period)); then echo "in place" >"$1"; exec bash -c "$6"; fi; echo "memory.max $memory, memory.swap.max $swap, cpu.max $quota ${period:-missing}" >"$1"; exit 1'
 
 # The pane's own process: it only runs the scope's `systemd-run` as its child and ends with it.
 PANE_WAITS='"$@"; exit'
@@ -1036,8 +1073,8 @@ launch() {
   check_session_limits
   local -a scope=(systemd-run --user --scope --quiet --collect --unit="workflow-$SESSION_TAG$name-$$"
     -p MemoryMax="$SESSION_MEMORY_MAX" -p MemorySwapMax="$SESSION_SWAP_MAX" -p OOMPolicy=continue
-    -p Delegate=yes --
-    bash -c "$IN_SCOPE" bash "$note" "$CGROUP_ROOT" "$memory_bytes" "$swap_bytes" "$command")
+    -p Delegate=yes -p CPUQuota="$SHIPLINE_SESSION_CPU_PERCENT%" --
+    bash -c "$IN_SCOPE" bash "$note" "$CGROUP_ROOT" "$memory_bytes" "$swap_bytes" "$SHIPLINE_SESSION_CPU_PERCENT" "$command")
   if [[ $name == cloud-* ]]; then
     # tmux can succeed before systemd refuses the scope. Record that definite refusal
     # outside the scope so the next tick can retry it without trusting a missing pane.
@@ -1074,7 +1111,7 @@ launch() {
     ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
     tmux -L "$SESSION_TAG$name" new-session -d -x "$SCREEN_COLUMNS" -y "$SCREEN_ROWS" -s "$SESSION_TAG$name" -c "$worktree" \
     "${scope[@]}" \
-    8>&- || return $?
+    7>&- 8>&- || return $?
   # A cloud launch's pane ends as soon as it has launched; the record of its launch is read
   # instead, and its scope's check still keeps the launcher from running without the limits.
   [[ $name == cloud-* ]] || workflow_step await_limits "$name" "$note" || return 1
@@ -2539,9 +2576,10 @@ case ${1:-} in
     cmd_load
     ;;
   room)
-    [[ $# -eq 1 ]] || usage
+    [[ $# -eq 1 || ( $# -eq 2 && $2 == codex ) ]] || usage
     check_load_per_processor
-    cmd_room
+    [[ ${2:-} != codex ]] || find_main_checkout
+    cmd_room "${2:-}"
     ;;
   list)
     [[ $# -eq 1 ]] || usage

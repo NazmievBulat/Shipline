@@ -2,10 +2,12 @@
 for no memory or load ceiling and for no 5-minute gap, only for room in the cloud and for the
 usage window, and one tick may make several."""
 
+import fcntl
 import json
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ from workflow.test_ticket_starts import (
     _tick,
     _told,
 )
+from workflow.test_session_memory import _scope_check
 from workflow.test_usage import _ANSWER, _answering, _credentials
 
 _URL = "https://claude.ai/code/session_01Cloud?from=cli&m=0"
@@ -299,7 +302,7 @@ def test_under_cloud_a_ticket_with_screen_work_keeps_the_machine_pacing(
     assert "started 1 in the cloud: 8 (priority medium)" in _told(workflow)
 
 
-def test_under_auto_codex_work_keeps_the_machine_pacing(workflow: Workflow) -> None:
+def test_under_auto_codex_work_ignores_the_machine_load(workflow: Workflow) -> None:
     _model(workflow)
     _backend(workflow, 7, "scripts")
     moment = _start_now()
@@ -308,8 +311,8 @@ def test_under_auto_codex_work_keeps_the_machine_pacing(workflow: Workflow) -> N
 
     printed = _pick(workflow, moment, "auto")
 
-    assert _labelled(workflow) == []
-    assert "7 waits: memory or load is over the ceilings" in printed
+    assert _labelled(workflow) == ["7"]
+    assert "started 7" in printed
 
 
 def test_under_auto_codex_work_goes_to_the_cloud_once_codex_is_full(workflow: Workflow) -> None:
@@ -627,7 +630,8 @@ def test_a_fix_round_marker_routes_the_start(
 
     _pick(workflow, moment, "cloud" if marker == "codex-built" else "claude")
 
-    assert _labelled(workflow) == (["7"] if cloud else [])
+    assert _labelled(workflow) == ["7"]
+    assert (_notes(workflow) / "cloud-pick-7").exists() == cloud
 
 
 def test_under_auto_a_ticket_moved_to_the_machine_keeps_its_pacing(workflow: Workflow) -> None:
@@ -657,3 +661,193 @@ def test_after_a_start_on_the_machine_later_waits_are_not_told(workflow: Workflo
 
     assert _labelled(workflow) == ["7"]
     assert _told(workflow) == ["started 7 (priority medium)"]
+
+
+# Codex starts on the machine: count, memory and CPU quota.
+
+
+def _loaded(workflow: Workflow) -> None:
+    workflow.loadavg_file.write_text("10.00 10.00 10.00 1/100 1234\n")
+
+
+@pytest.mark.parametrize("program", ["auto", "codex"])
+def test_four_codex_starts_under_load_without_room_history(workflow: Workflow, program: str) -> None:
+    _loaded(workflow)
+    moment = _start_now()
+    (_notes(workflow) / "last-start").write_text(f"{moment - 1}\n")
+    for number in range(7, 12):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    _pick(workflow, moment, program)
+
+    assert _labelled(workflow) == ["7", "8", "9", "10"]
+    assert any("4 machine starts a tick at most" in line for line in _told(workflow))
+
+
+@pytest.mark.parametrize(("running", "reserve", "expected", "reason"), [
+    (3, 0, ["7"], "count full"),
+    (4, 0, [], "count full"),
+    (1, 2, ["7"], "reserve"),
+    (0, 8, [], "reserve"),
+])
+def test_count_and_review_reserve_hold_worker_places(
+    workflow: Workflow, running: int, reserve: int, expected: list[str], reason: str
+) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=reserve)
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    _pick(workflow, _start_now(), "codex", codex_running=running)
+
+    assert _labelled(workflow) == expected
+    assert any(reason in line for line in _told(workflow))
+
+
+def test_pending_machine_picks_keep_their_places_on_the_next_pick(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    _pick(workflow, moment + 180, "codex")
+    assert _labelled(workflow) == ["7", "8"]
+
+
+def test_running_codex_reviews_count_beside_pending_worker_starts(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    workflow.add_worktree(5, draft=False)
+    workflow.notes(5).mkdir(parents=True)
+    (workflow.notes(5) / "review-5.codex").touch()
+    workflow.running("review-5")
+    workflow.running("codex-5")
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["7", "8"]
+
+
+def test_tick_launches_four_selected_codex_workers_under_load(workflow: Workflow) -> None:
+    _loaded(workflow)
+    for number in range(7, 11):
+        _backend(workflow, number, f"scripts/part-{number}")
+    moment = _start_now()
+    env = {"WORKFLOW_NOW": str(moment), "WORKFLOW_WORKER_PROGRAM": "codex"}
+    assert workflow.run_script("tick", env=env).returncode == 0
+    done = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(moment + 180)})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(workflow.is_running(f"codex-{number}") for number in range(7, 11))
+
+
+def test_tick_limits_an_existing_backlog_of_labelled_codex_workers(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=10, machine_starts_per_tick=2)
+    for number in range(7, 11):
+        _draft(workflow, number, f"scripts/part-{number}", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/part-{number}\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert sum(workflow.is_running(f"codex-{number}") for number in range(7, 11)) == 2, done.stdout + done.stderr
+
+
+def test_codex_waits_for_memory_and_says_so(workflow: Workflow) -> None:
+    _backend(workflow, 7, "scripts/part-7")
+    workflow.pressure_file.write_text("some avg10=20.00 avg60=20.00 avg300=20.00 total=1\n")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == []
+    assert any("memory is short" in line for line in _told(workflow))
+
+
+def test_claude_still_waits_on_load_beside_codex(workflow: Workflow) -> None:
+    _loaded(workflow)
+    _ticket(workflow, 7, "web")
+    _backend(workflow, 8, "scripts/part-8")
+    (_notes(workflow) / "worker-program-7").write_text("claude\n")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["8"]
+    assert any("7 waits: the machine" in line for line in _told(workflow))
+
+
+def test_codex_launch_ignores_load(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    _loaded(workflow)
+    done = workflow.run("start", "worker", "7", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_manual_worker_cannot_take_a_review_place(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    _settings(workflow, codex_workers=2, codex_review_reserve=2)
+    done = workflow.run("start", "worker", "7", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 75, done.stderr
+    assert "reserve" in done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+def test_a_codex_review_can_use_the_reserved_place_under_load(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _codex_conflict
+
+    _codex_conflict(workflow)
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    _loaded(workflow)
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_a_deferred_codex_start_does_not_wait_on_another_start_lock(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    with (_notes(workflow) / "codex-start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            done = subprocess.run(
+                ["bash", str(workflow.script), "start", "worker", "7", "medium", "codex"],
+                cwd=workflow.repo, env={**workflow.env, "WORKFLOW_DEFER_START": "1"},
+                capture_output=True, text=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail("a deferred start waited on the Codex start lock")
+    assert done.returncode == 75
+    assert "another Codex start is under way" in done.stderr
+
+
+def test_concurrent_codex_workers_cannot_claim_the_same_place(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    for number in (7, 8):
+        workflow.add_worktree(number)
+
+    def start(number: int) -> subprocess.CompletedProcess[str]:
+        return workflow.run("start", "worker", str(number), "medium", "codex",
+                            env={"WORKFLOW_DEFER_START": "1"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, (7, 8)))
+    assert sorted(done.returncode for done in results) == [0, 75], [done.stderr for done in results]
+    assert sum(workflow.is_running(f"codex-{number}") for number in (7, 8)) == 1
+
+
+@pytest.mark.parametrize("percent", [400, 250])
+def test_each_machine_scope_gets_its_cpu_quota(workflow: Workflow, percent: int) -> None:
+    workflow.add_pull_request(7)
+    _settings(workflow, session_cpu_percent=percent)
+    done = workflow.run("start", "worker", "7")
+    assert done.returncode == 0, done.stderr
+    assert f"CPUQuota={percent}%" in (workflow.state / "args/ticket-7").read_text().splitlines()
+
+
+@pytest.mark.parametrize("cpu", ["400000 100000", "200000 50000", "max 100000", "100000 100000", None])
+def test_scope_checks_cpu_before_running_its_command(workflow: Workflow, cpu: str | None) -> None:
+    workflow.add_pull_request(7)
+    workflow.run("start", "worker", "7")
+    check = _scope_check(workflow, "ticket-7")
+    own = Path(Path("/proc/self/cgroup").read_text().split("::", 1)[1].strip())
+    group = workflow.cgroup_root / own.relative_to("/")
+    group.mkdir(parents=True, exist_ok=True)
+    (group / "memory.max").write_text(f"{8 * 1024**3}\n")
+    (group / "memory.swap.max").write_text(f"{4 * 1024**3}\n")
+    (group / "cpu.max").unlink(missing_ok=True)
+    if cpu is not None:
+        (group / "cpu.max").write_text(cpu + "\n")
+    marker = workflow.state / "command-ran"
+    done = subprocess.run([*check[:-1], f"touch {marker}"], capture_output=True, text=True, timeout=10)
+    expected = cpu in ("400000 100000", "200000 50000")
+    assert marker.exists() == expected
+    assert done.returncode == (0 if expected else 1)

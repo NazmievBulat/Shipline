@@ -405,9 +405,9 @@ def _scope_check(workflow: Workflow, name: str) -> list[str]:
     ("memory", "swap", "note", "ran"),
     [
         (f"{8 * 1024 * _MB}", f"{4 * 1024 * _MB}", "in place", True),
-        ("max", f"{4 * 1024 * _MB}", f"memory.max max, memory.swap.max {4 * 1024 * _MB}", False),
-        (f"{8 * 1024 * _MB}", "max", f"memory.max {8 * 1024 * _MB}, memory.swap.max max", False),
-        (None, None, "memory.max missing, memory.swap.max missing", False),
+        ("max", f"{4 * 1024 * _MB}", f"memory.max max, memory.swap.max {4 * 1024 * _MB}, cpu.max 400000 100000", False),
+        (f"{8 * 1024 * _MB}", "max", f"memory.max {8 * 1024 * _MB}, memory.swap.max max, cpu.max 400000 100000", False),
+        (None, None, "memory.max missing, memory.swap.max missing, cpu.max 400000 100000", False),
     ],
     ids=["in-place", "no-memory-limit", "no-swap-limit", "no-memory-controller"],
 )
@@ -421,6 +421,7 @@ def test_the_scope_runs_the_command_only_once_it_holds_the_limits(
     own = Path(Path("/proc/self/cgroup").read_text().split("::", 1)[1].strip())
     group = workflow.cgroup_root / own.relative_to("/")
     group.mkdir(parents=True, exist_ok=True)
+    (group / "cpu.max").write_text("400000 100000\n")
     for file, value in (("memory.max", memory), ("memory.swap.max", swap)):
         (group / file).unlink(missing_ok=True)
         if value is not None:
@@ -542,7 +543,7 @@ def test_a_cloud_launcher_refused_for_its_limits_says_so_without_waiting(
     assert done.returncode == 1
     assert done.stderr.splitlines()[-1] == (
         "cloud-7 was not started: its scope does not hold its memory limits of 8 GB and 4 GB of "
-        "swap (memory.max missing, memory.swap.max missing)"
+        "swap (memory.max missing, memory.swap.max missing, cpu.max missing missing)"
     )
     assert workflow.calls("claude --effort") == []
     assert workflow.calls("sleep") == []
