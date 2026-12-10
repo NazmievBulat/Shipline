@@ -820,7 +820,13 @@ def test_concurrent_codex_workers_cannot_claim_the_same_place(workflow: Workflow
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(start, (7, 8)))
-    assert sorted(done.returncode for done in results) == [0, 75], [done.stderr for done in results]
+    assert sum(done.returncode == 0 for done in results) == 1, [done.stderr for done in results]
+    [refused] = [done for done in results if done.returncode != 0]
+    # Each start's cleanup also takes per-ticket locks. That existing guard may
+    # refuse the competing caller before it reaches the Codex admission lock.
+    assert refused.returncode == 75 or (
+        refused.returncode == 1 and "another start for pull request" in refused.stderr
+    ), refused.stderr
     assert sum(workflow.is_running(f"codex-{number}") for number in (7, 8)) == 1
 
 
