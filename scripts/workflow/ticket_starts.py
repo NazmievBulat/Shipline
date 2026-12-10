@@ -80,6 +80,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -694,6 +696,18 @@ def log_starts(lines: list[str]) -> None:
             file.write(f"{now()} ticket start: {line}\n")
 
 
+@contextmanager
+def machine_pick_lock(notes: Path, number: str) -> Iterator[bool]:
+    """Use the session's start lock before changing its reservation."""
+    with (notes / f"start-{number}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def confirm_worker_launch(mark: Path, number: str, contents: str) -> str:
     if contents in priority.PRIORITIES:
         line = f"started {number} (priority {contents})"
@@ -734,11 +748,12 @@ def worker_launches(notes: Path, results: Path) -> None:
     for number, mark in sorted(marks.items()):
         if not re.fullmatch(r"[0-9]+", number):
             continue
-        with (notes / f"start-{number}.lock").open("a") as lock:
+        with machine_pick_lock(notes, number) as available:
+            if not available:
+                continue
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 contents = mark.read_text().strip()
-            except (BlockingIOError, FileNotFoundError):
+            except FileNotFoundError:
                 continue
             if number in running or outcomes.get(number) == "" or contents.startswith("{"):
                 publish_worker_launch(notes, mark, number, contents)
@@ -1005,19 +1020,28 @@ def pending_machine_starts(
     pending = 0
     for mark in notes.glob("machine-pick-*"):
         number = mark.name.removeprefix("machine-pick-")
-        if number in sessions or mark.read_text().startswith("{"):
-            # Its session uses the place. The launch notice retires the mark, even if the
-            # ticket advances from draft while the notice is waiting to be saved.
+        if not number.isdigit() or number in sessions:
             continue
         pull = pulls.get(number)
-        if (
-            number.isdigit() and pull is not None and pull.get("isDraft")
+        waiting = (
+            pull is not None and pull.get("isDraft")
             and LABEL in labels_of(pull)
             and not (notes / f"cloud-{number}").exists()
-        ):
-            pending += 1
-        else:
-            retire_machine_pick(mark)
+        )
+        with machine_pick_lock(notes, number) as available:
+            if not available:
+                pending += int(bool(waiting))
+                continue
+            try:
+                confirmed = mark.read_text().startswith("{")
+            except FileNotFoundError:
+                continue
+            if confirmed:
+                continue  # Only publication retires the worker's launch notice.
+            if waiting:
+                pending += 1
+            else:
+                retire_machine_pick(mark)
     return pending
 
 
@@ -1369,10 +1393,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     continue
                 # Reserve before labelling: a lost GitHub answer must not overbook places.
                 mark = notes / f"machine-pick-{number}"
-                if mark.is_file() and mark.read_text().startswith("{"):
-                    continue  # A confirmed notice still awaits publication.
-                retire_machine_pick(mark)
-                mark.write_text(f"{name}\n")
+                with machine_pick_lock(notes, number) as available:
+                    if not available or (mark.is_file() and mark.read_text().startswith("{")):
+                        continue
+                    retire_machine_pick(mark)
+                    mark.write_text(f"{name}\n")
                 if not add_label(number):
                     print(f"cannot add the label {LABEL} to {number}; the next tick tries again", file=sys.stderr)
                     tell(notes, lines, started_lines(local, cloud))

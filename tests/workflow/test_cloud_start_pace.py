@@ -836,6 +836,28 @@ def test_the_tick_waits_to_publish_while_the_start_lock_is_held(workflow: Workfl
     assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
 
 
+def test_the_tick_keeps_a_stale_pick_while_its_start_lock_is_held(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(21)
+    workflow.set_pull_request(21, "CLOSED", head)
+    _backend(workflow, 22, "scripts/example-22.py")
+    notes = _notes(workflow)
+    mark = notes / "machine-pick-21"
+    mark.write_text("medium\n")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), **program})
+        assert done.returncode == 0, done.stderr
+        assert mark.read_text().strip() == "medium"
+
+    _backend(workflow, 23, "scripts/example-23.py")
+    done = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert done.returncode == 0, done.stderr
+    assert not mark.exists()
+
+
 def test_a_cancelled_legacy_pick_is_never_reported_as_started(workflow: Workflow) -> None:
     head = workflow.add_pull_request(21)
     workflow.set_pull_request(21, "CLOSED", head)
