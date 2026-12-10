@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 from workflow_harness import Workflow
-from workflow.test_usage import _ANSWER, _answering, _credentials
+from workflow.test_usage import _ANSWER, _answering, _credentials, _usage_answer
+from workflow.test_wake import _at
 
 
 @pytest.fixture(autouse=True)
@@ -216,7 +217,7 @@ def test_zero_batch_budget_selects_nothing(workflow: Workflow) -> None:
     assert "0 machine starts a tick at most" in done.stdout
 
 
-@pytest.mark.parametrize("stage", ["codex-21", "ticket-21"])
+@pytest.mark.parametrize("stage", ["codex-21", "ticket-21", "bridge-link"])
 def test_partial_launch_failure_does_not_spend_a_place_or_batch_budget(
     workflow: Workflow, stage: str
 ) -> None:
@@ -224,11 +225,16 @@ def test_partial_launch_failure_does_not_spend_a_place_or_batch_budget(
     for number in (21, 22):
         workflow.add_worktree(number)
     snapshot = workflow.root / "breaker-sessions"
-    (workflow.state / f"refuse-launch-{stage}").touch()
+    snapshot.touch()
+    if stage == "bridge-link":
+        workflow.screen("No link\n", "ticket-21")
+    else:
+        (workflow.state / f"refuse-launch-{stage}").touch()
     failed = start(workflow, 21, WORKFLOW_SESSION_SNAPSHOT=str(snapshot))
     assert failed.returncode != 0
     assert not workflow.is_running("codex-21"), "failed start left its Codex process running"
     assert not workflow.is_running("ticket-21"), "failed start left its bridge running"
+    assert snapshot.read_text() == "", "failed start left sessions in the tick snapshot"
     good = start(workflow, 22, WORKFLOW_SESSION_SNAPSHOT=str(snapshot))
     assert good.returncode == 0, good.stderr
     assert snapshot.with_suffix(".codex-starts").read_text().strip() == "1"
@@ -246,25 +252,71 @@ def test_held_launch_lock_defers_without_leaking_capacity(workflow: Workflow) ->
     assert start(workflow, 21).returncode == 0
 
 
+def hold_machine_start(workflow: Workflow, reason: str) -> str:
+    if reason == "count":
+        settings(workflow, codex_workers=0, codex_review_reserve=0)
+        return "Codex count full (0/0)"
+    if reason == "reserve":
+        settings(workflow, codex_workers=2, codex_review_reserve=2)
+        return "Codex review reserve (2 places of 2)"
+    workflow.pressure_file.write_text("some avg10=0 avg60=10.001 avg300=0 total=1\n")
+    return "memory is short"
+
+
 @pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
 def test_actual_pick_wait_reason_reaches_wake(workflow: Workflow, reason: str) -> None:
     high_load(workflow)
-    expected = {"count": "Codex count full (0/0)",
-                "reserve": "Codex review reserve (2 places of 2)",
-                "memory": "memory is short"}[reason]
-    if reason == "count":
-        settings(workflow, codex_workers=0, codex_review_reserve=0)
-    elif reason == "reserve":
-        settings(workflow, codex_workers=2, codex_review_reserve=2)
-    else:
-        workflow.pressure_file.write_text("some avg10=0 avg60=10.001 avg300=0 total=1\n")
+    expected = hold_machine_start(workflow, reason)
     ticket(workflow, 21)
     pick(workflow)
     assert labelled(workflow) == []
     workflow.orchestrator("idle")
-    done = workflow.run_script("wake", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    done = workflow.run_script("wake", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
     assert done.returncode == 0, done.stderr
     assert any(f"21 waits: the machine ({expected})" in message for message in workflow.sent())
+
+
+@pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
+def test_wait_after_selection_reaches_the_night_check_in(workflow: Workflow, reason: str) -> None:
+    high_load(workflow)
+    ticket(workflow, 21)
+    pick(workflow)
+    assert labelled(workflow) == ["21"]
+    assert not workflow.is_running("codex-21")
+
+    expected = hold_machine_start(workflow, reason)
+    workflow.orchestrator("idle")
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert expected in done.stderr
+    assert not workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    assert expected in check_in, f"wake check-in omitted the launch wait: {expected}"
+
+
+def test_retained_claude_conflict_review_waits_on_load_in_shadow_and_real_ticks(
+    workflow: Workflow,
+) -> None:
+    from workflow.test_conflict_review import _codex_conflict
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    head, _ = _codex_conflict(workflow)
+    (notes(workflow) / "review-7.usual-reviewer").write_text(head + "\n")
+    settings(workflow, cloud_sessions=2)
+    _usage_answer(workflow, _ANSWER, "cache")
+    high_load(workflow)
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+    assert shadow.returncode == 0, shadow.stderr
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stderr
+    assert "the processors are overloaded" in real.stdout + real.stderr
+    assert not workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+    decisions = _decisions(_shadow_log(workflow))
+    assert "review-7 started" not in decisions
+    assert any("the processors are overloaded" in line for line in decisions)
 
 
 def config_json(workflow: Workflow) -> subprocess.CompletedProcess[str]:
