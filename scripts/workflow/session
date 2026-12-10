@@ -899,8 +899,10 @@ cmd_cloud_handoff() {
 # Why a start would wait now, in `reason`; fails when it would not.
 resources_short() {
   if memory_is_short; then
+    resource=memory
     reason="memory is short"
   elif [[ ${1:-} == codex ]]; then
+    resource=codex
     local count=0 name limit=$SHIPLINE_CODEX_WORKERS
     while read -r name; do
       [[ $name =~ ^(ticket|review)-[0-9]+$ &&
@@ -923,6 +925,7 @@ resources_short() {
       return 1
     fi
   elif load_is_high; then
+    resource=load
     reason="the processors are overloaded: load $load over 5 minutes, ceiling $ceiling ($LOAD_PER_PROCESSOR times $processors processors)"
   else
     return 1
@@ -930,7 +933,7 @@ resources_short() {
 }
 
 cmd_room() {
-  local reason load ceiling processors
+  local reason resource load ceiling processors
   if resources_short "${1:-}" "${2:-worker}"; then
     echo "$reason"
     return 1
@@ -944,9 +947,10 @@ cmd_room() {
 # It is noted for the machine too, with the repository's name, as every installation on the
 # machine shares its memory and processors: a start of one holds the next of any.
 wait_for_resources() {
-  local reason load ceiling processors at
+  local reason resource load ceiling processors at
   while true; do
     if [[ ${1:-} == codex ]] && ! flock --nonblock 7; then
+      resource=codex
       reason="another Codex start is under way"
     elif ! resources_short "${1:-}" "${2:-worker}"; then
       at=${WORKFLOW_NOW:-$(date +%s)}
@@ -962,6 +966,10 @@ wait_for_resources() {
     if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
       workflow_step_error "$reason; the next tick tries this start again"
       echo "$reason; the next tick tries this start again" >&2
+      # The tick uses 75 to hold every later machine start. Only memory is
+      # shared admission now: Claude's load and Codex's places hold their own
+      # starts. Keep the existing deferred status for callers outside a tick.
+      [[ -z ${WORKFLOW_SESSION_SNAPSHOT:-} || $resource == memory ]] || exit 1
       exit 75
     fi
     echo "$reason; looking again in $WAIT_SECONDS seconds" >&2

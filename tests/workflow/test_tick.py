@@ -1791,7 +1791,7 @@ def test_a_session_on_a_prompt_the_limit_at_work_or_a_bridge_gets_no_reply(
         )
     elif case == "usage limit":
         workflow.screen(
-            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm\n" + _OWNER_BOX,
+            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm (UTC)\n" + _OWNER_BOX,
             "ticket-7",
         )
     elif case == "busy":

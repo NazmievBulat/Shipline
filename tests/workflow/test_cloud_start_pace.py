@@ -765,6 +765,28 @@ def test_claude_still_waits_on_load_beside_codex(workflow: Workflow) -> None:
     assert any("7 waits: the machine" in line for line in _told(workflow))
 
 
+def test_a_claude_load_wait_does_not_hold_later_codex_launches(workflow: Workflow) -> None:
+    _loaded(workflow)
+    workflow.add_pull_request(7, draft=False)
+    _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
+    workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert not workflow.is_running("review-7")
+    assert workflow.is_running("codex-8")
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_a_cloud_pick_rerouted_to_codex_uses_count_instead_of_load(
+    workflow: Workflow, program: str
+) -> None:
+    _loaded(workflow)
+    _draft(workflow, 7, "scripts/part-7", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-7\n")
+    (_notes(workflow) / "cloud-pick-7").touch()
+    workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+    assert workflow.is_running("codex-7")
+
+
 def test_codex_launch_ignores_load(workflow: Workflow) -> None:
     workflow.add_pull_request(7)
     _loaded(workflow)
