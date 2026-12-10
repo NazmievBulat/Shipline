@@ -736,9 +736,13 @@ def test_four_codex_starts_under_load_without_room_history(workflow: Workflow, p
     for number in range(7, 12):
         _backend(workflow, number, f"scripts/part-{number}")
 
-    _pick(workflow, moment, program)
+    printed = _pick(workflow, moment, program)
 
     assert _labelled(workflow) == ["7", "8", "9", "10"]
+    # The load trial counts the labels the tick gave from these lines.
+    assert [line for line in printed.splitlines() if line.startswith("started ")] == [
+        f"started {number} (priority medium)" for number in range(7, 11)
+    ]
     assert any("4 machine starts a tick at most" in line for line in _told(workflow))
 
 

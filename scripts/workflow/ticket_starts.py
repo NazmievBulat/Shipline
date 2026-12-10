@@ -1315,7 +1315,8 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     tell(notes, lines, started_lines(local, cloud))
                     return 1
                 codex_selected += 1
-                print(f"selected {number} (priority {name})")
+                # The load trial counts labels given from this output.
+                print(f"started {number} (priority {name})")
                 routes.codex_running += 1
                 queue.started(pull, found)
                 continue
