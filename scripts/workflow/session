@@ -770,8 +770,53 @@ record_review_start() {
     "$main/$SHIPLINE_STATE_FOLDER/$name.lost-nudged-"*
 }
 
+record_worker_launch() {
+  local number=$1
+  [[ -f $main/$SHIPLINE_STATE_FOLDER/machine-pick-$number ]] || return 0
+  local -a args=(confirm-worker-launch "$main" "$number")
+  [[ -n ${WORKFLOW_TRAIN_TICK:-} ]] || args+=(--elsewhere)
+  python3 -B "$script_dir/ticket_starts.py" "${args[@]}"
+}
+
+lock_ticket_start() {
+  local number=$1 kind=$2 status=0 reason="another start for pull request $1 is under way"
+  mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
+  exec 8>"$main/$SHIPLINE_STATE_FOLDER/start-$number.lock"
+  flock --nonblock --conflict-exit-code 75 8 || status=$?
+  if ((status == 75)); then
+    if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
+      if [[ $kind == worker ]]; then
+        defer_resource_wait elsewhere-pending "$reason"
+      fi
+      defer_resource_wait lock "$reason"
+    fi
+    die "$reason"
+  fi
+  ((status == 0)) || die "cannot lock the start for pull request $number"
+}
+
+check_start_conflicts() {
+  local number=$1 kind=$2 model=$3 other reason=""
+  if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] &&
+      ! { [[ $model == cloud ]] && python3 -B "$script_dir/cloud_workers.py" retryable "$main" "$number"; }; then
+    reason="cloud-$number is already recorded"
+  else
+    for other in "ticket-$number" "audit-$number" "review-$number" "codex-$number" "cloud-$number"; do
+      if is_running "$other"; then
+        reason="$other is already running"
+        break
+      fi
+    done
+  fi
+  [[ -n $reason ]] || return 0
+  if [[ $kind == worker && ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
+    defer_resource_wait elsewhere "$reason"
+  fi
+  die "$reason"
+}
+
 cmd_start() {
-  local kind=$1 number=$2 effort=$3 model=$4 name prompt worktree other command codex_model=""
+  local kind=$1 number=$2 effort=$3 model=$4 name prompt worktree codex_model=""
   case $kind in
     worker) name="ticket-$number" ;;
     audit) name="audit-$number" ;;
@@ -798,28 +843,10 @@ cmd_start() {
   # One start at a time for a pull request. Preparing the worktree and waiting for memory take
   # minutes; without the lock a worker and an audit started in that time would both find no
   # session and end up in the same worktree.
-  mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
-  exec 8>"$main/$SHIPLINE_STATE_FOLDER/start-$number.lock"
-  local lock_status=0
-  flock --nonblock --conflict-exit-code 75 8 || lock_status=$?
-  if ((lock_status == 75)); then
-    local lock_reason="another start for pull request $number is under way"
-    if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
-      defer_resource_wait lock "$lock_reason"
-    fi
-    die "$lock_reason"
-  fi
-  ((lock_status == 0)) || die "cannot lock the start for pull request $number"
-
-  if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    [[ $model == cloud ]] && python3 -B "$script_dir/cloud_workers.py" retryable "$main" "$number" ||
-      die "cloud-$number is already recorded"
-  fi
+  lock_ticket_start "$number" "$kind"
+  check_start_conflicts "$number" "$kind" "$model"
   read_pull_request "$number" || die "cannot read pull request $number"
   [[ $pr_state == OPEN ]] || die "pull request $number is closed"
-  for other in "ticket-$number" "audit-$number" "review-$number" "codex-$number" "cloud-$number"; do
-    ! is_running "$other" || die "$other is already running"
-  done
   # A crashed pair may leave its flag behind. Only the new pair may claim codex-N,
   # including when its bridge later disappears and list_running reconstructs its name.
   local old_notes=$main/.claude/worktrees/ticket-$number/$SHIPLINE_STATE_FOLDER
@@ -855,7 +882,8 @@ cmd_start() {
     return
   fi
   if [[ $model == cloud ]]; then
-    start_cloud_worker "$number" "$effort"
+    start_cloud_worker "$number" "$effort" || return $?
+    record_worker_launch "$number"
     return
   fi
   worktree=$(worktree_of "$name")
@@ -863,7 +891,7 @@ cmd_start() {
   # The locked admission below still checks the budget with the real resource limits.
   if [[ $model == codex && $kind == worker && ${WORKFLOW_DEFER_START:-0} == 1 ]] && codex_batch_full; then
     local reason resource
-    if resources_short codex worker launch; then
+    if resources_short codex worker launch "$number"; then
       defer_resource_wait "$resource" "$reason"
     fi
   fi
@@ -873,7 +901,7 @@ cmd_start() {
   if [[ $model == codex ]]; then
     exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
   fi
-  wait_for_resources "${model:-claude}" "$kind"
+  wait_for_resources "${model:-claude}" "$kind" "$number"
   # Read once the start goes ahead: a start the tick defers is read again at the next tick.
   if [[ -z $effort ]]; then
     effort=$(bash "$script_dir/review-effort" "$number") || effort=high
@@ -896,8 +924,8 @@ cmd_start() {
     fi
   fi
   [[ $model == codex ]] || save_link "$name" "$worktree"
-  if [[ $kind == worker && -f $main/$SHIPLINE_STATE_FOLDER/machine-pick-$number ]]; then
-    python3 -B "$script_dir/ticket_starts.py" confirm-worker-launch "$main" "$number"
+  if [[ $kind == worker ]]; then
+    record_worker_launch "$number"
   fi
   if [[ $kind == review ]]; then
     python3 -B "$script_dir/reviewer_start.py" --started "$main/$SHIPLINE_STATE_FOLDER" "$number"
@@ -933,6 +961,50 @@ codex_batch_full() {
   [[ ! $starts =~ ^[0-9]+$ ]] || ((starts >= SHIPLINE_MACHINE_STARTS_PER_TICK))
 }
 
+# Read the live count. For a named worker without a reservation, pending picks
+# hold places too. Reserved workers can use available worker places even after
+# the ceiling shrinks. Reviews and general room probes read only the live count.
+codex_occupancy() (
+  local kind=$1 number=${2:-} count=0 name ticket simulated mark
+  local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
+  local -A running=()
+  while read -r name; do
+    [[ $name =~ ^(ticket|review)-([0-9]+)$ ]] || continue
+    ticket=${BASH_REMATCH[2]}
+    simulated=""
+    if [[ -n ${SHIPLINE_SHADOW:-} && -r $snapshot.shadow-starts ]]; then
+      simulated=$(awk -v name="$name" '$1 == name {program=$2} END {print program}' "$snapshot.shadow-starts")
+    fi
+    if [[ $simulated == codex || ( -z $simulated &&
+          -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ) ]]; then
+      [[ -n ${running[$ticket]:-} ]] || count=$((count + 1))
+      running[$ticket]=1
+    fi
+  done < <(
+    if [[ -n ${SHIPLINE_SHADOW:-} && -f $snapshot ]]; then
+      awk '{print $1}' "$snapshot"
+    else
+      list_running
+    fi
+  )
+  local notes=$main/$SHIPLINE_STATE_FOLDER
+  if [[ $kind == worker && -n $number ]] && ! codex_pick_pending "$notes/machine-pick-$number"; then
+    shopt -s nullglob
+    for mark in "$notes"/machine-pick-[0-9]*; do
+      ticket=${mark##*-}
+      [[ ${mark##*/} == "machine-pick-$ticket" && $ticket =~ ^[0-9]+$ &&
+         $ticket != "$number" && -z ${running[$ticket]:-} ]] || continue
+      ! codex_pick_pending "$mark" || count=$((count + 1))
+    done
+  fi
+  printf '%s\n' "$count"
+)
+
+codex_pick_pending() {
+  local contents
+  [[ -f $1 ]] && contents=$(<"$1") && [[ $contents != '{'* ]]
+}
+
 # Why a start would wait now, in `reason`; fails when it would not.
 resources_short() {
   if memory_is_short; then
@@ -940,31 +1012,8 @@ resources_short() {
     reason="memory is short"
   elif [[ ${1:-} == codex ]]; then
     resource=codex
-    local count=0 name simulated limit=$SHIPLINE_CODEX_WORKERS snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
-    while read -r name; do
-      [[ $name =~ ^(ticket|review)-[0-9]+$ ]] || continue
-      simulated=""
-      if [[ -n ${SHIPLINE_SHADOW:-} && -r $snapshot.shadow-starts ]]; then
-        simulated=$(awk -v name="$name" '$1 == name {program=$2} END {print program}' "$snapshot.shadow-starts")
-      fi
-      if [[ -n $simulated ]]; then
-        [[ $simulated == codex ]] || continue
-      else
-        [[ -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
-      fi
-      count=$((count + 1))
-    done < <(
-      if [[ -n ${SHIPLINE_SHADOW:-} && -f $snapshot ]]; then
-        awk '{print $1}' "$snapshot"
-      else
-        list_running
-      fi
-    )
-    # The tick passes places held by picks to unreserved worker launches only.
-    local reserved=${WORKFLOW_CODEX_RESERVED_PLACES:-0}
-    if [[ ${2:-worker} == worker && ${3:-} == launch && $reserved =~ ^(0|[1-9][0-9]*)$ ]]; then
-      count=$((count + reserved))
-    fi
+    local count limit=$SHIPLINE_CODEX_WORKERS
+    count=$(codex_occupancy "${2:-worker}" "${4:-}")
     if ((count >= limit)); then
       reason="Codex count full ($count/$limit)"
     elif [[ ${2:-worker} == worker ]] && ((count >= limit - SHIPLINE_CODEX_REVIEW_RESERVE)); then
@@ -986,7 +1035,7 @@ resources_short() {
 
 cmd_room() {
   local reason resource load ceiling processors
-  if resources_short "${1:-}" "${2:-worker}" "${3:-}"; then
+  if resources_short "${1:-}" "${2:-worker}" "${3:-}" "${4:-}"; then
     echo "$reason"
     return 1
   fi
@@ -995,8 +1044,10 @@ cmd_room() {
 
 # The tick retries on status 75. Its snapshot carries the wait into the check-in.
 defer_resource_wait() {
-  workflow_step_error "$2; the next tick tries this start again"
-  echo "$2; the next tick tries this start again" >&2
+  local message=$2
+  [[ $1 == elsewhere* ]] || message+="; the next tick tries this start again"
+  workflow_step_error "$message"
+  echo "$message" >&2
   if [[ -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
     printf '%s\n' "$1" "$2" >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
   fi
@@ -1014,7 +1065,7 @@ wait_for_resources() {
     if [[ ${1:-} == codex ]] && ! flock --nonblock 7; then
       resource=codex
       reason="another Codex start is under way"
-    elif ! resources_short "${1:-}" "${2:-worker}" launch; then
+    elif ! resources_short "${1:-}" "${2:-worker}" launch "${3:-}"; then
       at=${WORKFLOW_NOW:-$(date +%s)}
       echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
       mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
@@ -2560,7 +2611,7 @@ cmd_capacity_retry() {
 }
 
 # A shadow run (`tick --shadow`) reads the sessions and changes none, whoever calls this.
-if [[ -n ${SHIPLINE_SHADOW:-} && ! ${1:-} =~ ^(list|running|load|room|would-status-check|would-nudge|would-answer|capacity-stop|would-capacity-retry)$ ]]; then
+if [[ -n ${SHIPLINE_SHADOW:-} && ! ${1:-} =~ ^(list|running|load|room|codex-worker-occupancy|would-status-check|would-nudge|would-answer|capacity-stop|would-capacity-retry)$ ]]; then
   echo "a shadow run does not run session ${1:-}" >&2
   exit 1
 fi
@@ -2640,18 +2691,31 @@ case ${1:-} in
     check_load_per_processor
     cmd_load
     ;;
+  check-worker-start)
+    [[ $# -eq 2 && $2 =~ ^[0-9]+$ ]] || usage
+    find_main_checkout
+    lock_ticket_start "$2" worker
+    check_start_conflicts "$2" worker cloud
+    ;;
+  codex-worker-occupancy)
+    [[ $# -eq 2 && $2 =~ ^[0-9]+$ ]] || usage
+    find_main_checkout
+    codex_occupancy worker "$2"
+    ;;
   room)
     [[ $# -eq 1 || ( $# -eq 2 && $2 == codex ) ||
-       ( $# -eq 3 && $2 == codex && ( $3 == --launch || $3 == --review ) ) ]] || usage
+       ( $# -eq 3 && $2 == codex && ( $3 == --launch || $3 == --review ) ) ||
+       ( $# -eq 4 && $2 == codex && ( $3 == --launch || $3 == --worker ) &&
+         $4 =~ ^[0-9]+$ ) ]] || usage
     check_load_per_processor
     [[ ${2:-} != codex ]] || find_main_checkout
     # A shadow launch checks the same tick budget as a real launch. Ordinary
     # room probes still select the next batch independently of that budget.
-    if [[ ${3:-} == --review ]]; then
-      cmd_room codex review
-    else
-      cmd_room "${2:-}" worker "${3:+launch}"
-    fi
+    case ${3:-} in
+      --review) cmd_room codex review ;;
+      --launch) cmd_room codex worker launch "${4:-}" ;;
+      *) cmd_room "${2:-}" worker "" "${4:-}" ;;
+    esac
     ;;
   list)
     [[ $# -eq 1 ]] || usage

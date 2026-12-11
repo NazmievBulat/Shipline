@@ -3,9 +3,9 @@
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
     ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
                                                start the next tickets when they may start
-    ticket_starts.py machine-holds <main> [program [auto]]
+    ticket_starts.py machine-holds <main> [program [auto [N]]]
                                                why a start on the machine waits now, if it does
-    ticket_starts.py confirm-worker-launch <main> <N>  save a worker's successful launch
+    ticket_starts.py confirm-worker-launch <main> <N> [--elsewhere]  save a worker's launch
     ticket_starts.py worker-launches <main> <results>  record picked workers' launch outcomes
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
@@ -81,7 +81,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -697,9 +697,10 @@ def log_starts(lines: list[str]) -> None:
 
 
 @contextmanager
-def machine_pick_lock(notes: Path, number: str) -> Iterator[bool]:
-    """Use the session's start lock before changing its reservation."""
-    with (notes / f"start-{number}.lock").open("a") as lock:
+def start_lock(path: Path) -> Iterator[bool]:
+    """Try a session start lock without holding up unrelated tickets."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -708,19 +709,32 @@ def machine_pick_lock(notes: Path, number: str) -> Iterator[bool]:
             yield True
 
 
-def confirm_worker_launch(mark: Path, number: str, contents: str) -> str:
+def machine_pick_lock(notes: Path, number: str) -> AbstractContextManager[bool]:
+    """Use the session's start lock before changing its reservation."""
+    return start_lock(notes / f"start-{number}.lock")
+
+
+def confirm_worker_launch(mark: Path, number: str, contents: str, elsewhere: bool = False) -> str:
+    started = f"started {number}"
+    confirmed = contents.startswith("{")
     if contents in priority.PRIORITIES:
-        line = f"started {number} (priority {contents})"
-        write_hold_note(mark, {"lines": [line]})
-        return line
-    if contents.startswith("{"):
+        line = f"{started} (priority {contents})"
+    elif confirmed:
         line, = json.loads(contents)["lines"]
-        return line
-    return ""
+    else:
+        line = ""
+    if elsewhere and (not line or line.startswith(started + " ")):
+        line = f"{number} started elsewhere{line.removeprefix(started)}"
+        confirmed = False
+    if line and not confirmed:
+        write_hold_note(mark, {"lines": [line]})
+    return line
 
 
-def publish_worker_launch(notes: Path, mark: Path, number: str, contents: str) -> None:
-    line = confirm_worker_launch(mark, number, contents)
+def publish_worker_launch(
+    notes: Path, mark: Path, number: str, contents: str, elsewhere: bool = False,
+) -> None:
+    line = confirm_worker_launch(mark, number, contents, elsewhere)
     if not line:
         mark.unlink(missing_ok=True)
         return
@@ -732,16 +746,17 @@ def publish_worker_launch(notes: Path, mark: Path, number: str, contents: str) -
 
 
 def worker_launches(notes: Path, results: Path) -> None:
-    """Report changed admission waits and actual launches of workers the pick reserved."""
+    """Report worker launches, competing starts and changed admission waits."""
     try:
         entries = results.read_text().splitlines()
     except FileNotFoundError:
         entries = []
-    outcomes: dict[str, str] = {}
+    outcomes: dict[str, tuple[str, str]] = {}
     for entry in entries:
-        number, separator, reason = entry.partition("\t")
-        if separator and re.fullmatch(r"[0-9]+", number):
-            outcomes[number] = reason
+        fields = entry.split("\t", 2)
+        if len(fields) == 3 and re.fullmatch(r"[0-9]+", fields[0]):
+            number, outcome, reason = fields
+            outcomes[number] = outcome, reason
     marks = {mark.name.removeprefix("machine-pick-"): mark for mark in notes.glob("machine-pick-*")}
     # Recover a live launch or a confirmed notice left at its original path by a failed rename.
     running = running_numbers("ticket") if marks else set()
@@ -755,14 +770,21 @@ def worker_launches(notes: Path, results: Path) -> None:
                 contents = mark.read_text().strip()
             except FileNotFoundError:
                 continue
-            if number in running or outcomes.get(number) == "" or contents.startswith("{"):
-                publish_worker_launch(notes, mark, number, contents)
+            outcome, _ = outcomes.get(number, ("", ""))
+            if number in running or outcome == "started" or contents.startswith("{"):
+                publish_worker_launch(notes, mark, number, contents, outcome.startswith("elsewhere"))
                 outcomes.pop(number, None)
-    waits = {number: f"{number} waits: the machine ({reason})"
-             for number, reason in outcomes.items() if reason}
+    lines: dict[str, str] = {}
+    for number, (outcome, reason) in outcomes.items():
+        if outcome == "wait":
+            lines[number] = f"{number} waits: the machine ({reason})"
+        elif outcome == "elsewhere-pending":
+            lines[number] = f"{number} started elsewhere (start in progress)"
+        elif outcome == "elsewhere":
+            lines[number] = f"{number} started elsewhere"
     status = "machine-launch-status.json"
-    if waits:
-        tell(notes, waits, [], status)
+    if lines:
+        tell(notes, lines, [], status)
     else:
         (notes / status).unlink(missing_ok=True)
 
@@ -1054,11 +1076,14 @@ def codex_count_wait(count: int) -> str | None:
     return None
 
 
-def codex_wait(count: int) -> str | None:
+def codex_wait(count: int, number: str = "") -> str | None:
     if reason := codex_count_wait(count):
         return reason
+    command = ["bash", str(here / "session"), "room", "codex"]
+    if number:
+        command.extend(("--worker", number))
     room = subprocess.run(
-        ["bash", str(here / "session"), "room", "codex"],
+        command,
         capture_output=True, text=True, check=False, timeout=GIT_SECONDS,
     )
     return (room.stdout.strip() or "Codex room could not be read") if room.returncode else None
@@ -1237,6 +1262,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     unfinished = decisions.unfinished(notes)
     queue = Queue.read(main, open_pulls)
     pending = pending_cloud_starts(notes, open_pulls, queue.sessions)
+    pending_machine = pending_machine_starts(notes, open_pulls, queue.sessions)
     # Measured every pick, so the minutes of room are counted even while nothing waits.
     machine_error: OSError | subprocess.SubprocessError | None = None
     try:
@@ -1268,7 +1294,6 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
         return 0
     queue.look()
 
-    pending_machine = pending_machine_starts(notes, open_pulls, queue.sessions)
     routes = Routes(main, program, max(
         int(codex_running) if codex_running.isdigit() else 0, queue.codex_running
     ))
@@ -1381,7 +1406,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 cloud_closed = True
                 continue
             if where == "codex":
-                wait = codex_wait(occupied)
+                wait = codex_wait(occupied, number)
                 if wait is None and codex_selected >= CONFIG.machine_starts_per_tick:
                     wait = f"{CONFIG.machine_starts_per_tick} machine starts a tick at most"
                 if wait is None and not automatic:
@@ -1393,8 +1418,17 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     continue
                 # Reserve before labelling: a lost GitHub answer must not overbook places.
                 mark = notes / f"machine-pick-{number}"
-                with machine_pick_lock(notes, number) as available:
-                    if not available or (mark.is_file() and mark.read_text().startswith("{")):
+                with machine_pick_lock(notes, number) as ticket_available, \
+                     start_lock(notes / "codex-start.lock") as admission_available:
+                    if not ticket_available or not admission_available:
+                        continue
+                    if mark.is_file() and mark.read_text().startswith("{"):
+                        continue
+                    # The routing snapshot can predate a direct start. Check again
+                    # under the same admission lock before publishing the reservation.
+                    if wait := codex_wait(0, number):
+                        print(f"{number} waits: {wait}")
+                        lines.setdefault("codex", f"{number} waits: the machine ({wait})")
                         continue
                     retire_machine_pick(mark)
                     mark.write_text(f"{name}\n")
@@ -1470,7 +1504,7 @@ def started_lines(local: str | None, cloud: list[str]) -> list[str]:
     return lines
 
 
-def machine_holds(main: Path, program: str = "", automatic: str = "") -> int:
+def machine_holds(main: Path, program: str = "", automatic: str = "", number: str = "") -> int:
     """For the tick: 0 when a start on the machine may go now by the pick's pacing, else 1 with
     the reason printed. A start the pick sent to the cloud that would go to the machine after
     all asks it, so it starts only as the pick's own start on the machine would."""
@@ -1479,7 +1513,7 @@ def machine_holds(main: Path, program: str = "", automatic: str = "") -> int:
     # Under `auto` the tick's route has judged both allowances already.
     usage = program != "auto" and automatic != "auto"
     if program == "codex":
-        reason = codex_wait(0)
+        reason = codex_wait(0, number)
         if reason is None and usage:
             reason = usage_wait(now())
     else:
@@ -1515,19 +1549,20 @@ if __name__ == "__main__":
             sys.exit(files_of(Path(sys.argv[2]), sys.argv[3]))
         if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "pick":
             sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
-        if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "machine-holds":
+        if len(sys.argv) in (3, 4, 5, 6) and sys.argv[1] == "machine-holds":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "worker-launches":
             worker_launches(Path(sys.argv[2]) / CONFIG.state_folder, Path(sys.argv[3]))
             sys.exit(0)
         if (
-            len(sys.argv) == 4 and sys.argv[1] == "confirm-worker-launch"
+            len(sys.argv) in (4, 5) and sys.argv[1] == "confirm-worker-launch"
             and re.fullmatch(r"[0-9]+", sys.argv[3])
+            and (len(sys.argv) == 4 or sys.argv[4] == "--elsewhere")
         ):
             number = sys.argv[3]
             mark = Path(sys.argv[2]) / CONFIG.state_folder / f"machine-pick-{number}"
             if mark.is_file():
-                confirm_worker_launch(mark, number, mark.read_text().strip())
+                confirm_worker_launch(mark, number, mark.read_text().strip(), len(sys.argv) == 5)
             sys.exit(0)
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))

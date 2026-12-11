@@ -7,7 +7,7 @@ import json
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -23,7 +23,7 @@ from workflow.test_ticket_starts import (
     _told,
 )
 from workflow.test_session_memory import _scope_check
-from workflow.test_usage import _ANSWER, _answering, _credentials
+from workflow.test_usage import _ANSWER, _answering, _credentials, _usage_answer
 from workflow.test_wake import _at
 
 _URL = "https://claude.ai/code/session_01Cloud?from=cli&m=0"
@@ -760,7 +760,7 @@ def test_a_live_reserved_worker_is_reported_after_a_restart(
     done = workflow.run_script("tick", env={**moment, **program})
 
     assert done.returncode == 0, done.stderr
-    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+    assert sum("21 started elsewhere (priority medium)" in message for message in workflow.sent()) == 1
     assert not (_notes(workflow) / "machine-pick-21").exists()
 
 
@@ -812,7 +812,7 @@ def test_a_worker_that_ends_before_the_tick_keeps_its_launch_notice(workflow: Wo
     done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
 
     assert done.returncode == 0, done.stderr
-    assert any("started 21 (priority medium)" in message for message in workflow.sent())
+    assert any("21 started elsewhere (priority medium)" in message for message in workflow.sent())
 
 
 def test_the_tick_waits_to_publish_while_the_start_lock_is_held(workflow: Workflow) -> None:
@@ -833,7 +833,7 @@ def test_the_tick_waits_to_publish_while_the_start_lock_is_held(workflow: Workfl
     done = workflow.run_script("tick", env={**_at(23, 30), **program})
 
     assert done.returncode == 0, done.stderr
-    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+    assert sum("21 started elsewhere (priority medium)" in message for message in workflow.sent()) == 1
 
 
 def test_the_tick_keeps_a_stale_pick_while_its_start_lock_is_held(workflow: Workflow) -> None:
@@ -1045,6 +1045,215 @@ def test_a_busy_selected_worker_keeps_its_place_during_the_tick(
     assert not workflow.is_running("codex-21")
     assert not workflow.is_running("codex-22")
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("path", ["picker", "labelled", "direct", "fallback"])
+@pytest.mark.parametrize("program", ["codex", "auto", "claude", "cloud"])
+def test_every_codex_worker_path_honors_another_tickets_last_place(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1, cloud_sessions=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    if program == "auto":
+        _in_flight(workflow, 5, _start_now())
+    notes = _notes(workflow)
+    _draft(workflow, 22, "scripts/example-22.py", labels=() if path == "picker" else ("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-22.py\n")
+    if program in ("claude", "cloud") or path == "fallback":
+        (notes / "worker-program-22").write_text("codex\n")
+    if path == "fallback":
+        (notes / "cloud-pick-22").touch()
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    # Keep the reservation pending even when the tick tries the selected draft first.
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path == "picker":
+            assert "22 waits:" in _pick(workflow, _start_now(), program)
+            assert any("Codex review reserve" in line for line in _told(workflow))
+            assert _labelled(workflow) == ["21"]
+        elif path == "direct":
+            done = workflow.run("start", "worker", "22", "medium", "codex",
+                                env={**env, "WORKFLOW_DEFER_START": "1"})
+            assert done.returncode == 75, done.stderr
+            assert "Codex review reserve" in done.stderr
+        else:
+            done = workflow.run_script("tick", env=env)
+            assert done.returncode == 0, done.stderr
+        assert not workflow.is_running("codex-22")
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+    selected = workflow.run("start", "worker", "21", "medium", "codex",
+                            env={**env, "WORKFLOW_DEFER_START": "1"})
+    assert selected.returncode == 0, selected.stderr
+    assert workflow.is_running("codex-21")
+
+
+def test_a_manual_codex_worker_waits_for_the_reserved_place(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    _ticket(workflow, 22, "scripts/example-22.py", labels=("workflow",))
+    waiting = workflow.state / "worker-waiting"
+    release = workflow.state / "release-worker"
+    workflow.fake(
+        "sleep",
+        '#!/bin/bash\n'
+        'if [[ $1 == 17 ]]; then\n'
+        '  touch "@STATE@/worker-waiting"\n'
+        '  while [[ ! -e "@STATE@/release-worker" ]]; do /bin/sleep 0.02; done\n'
+        'fi\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(workflow.run, "start", "worker", "22", "medium", "codex",
+                             env={"WORKFLOW_WAIT_SECONDS": "17"})
+        try:
+            deadline = time.monotonic() + 20
+            while not waiting.exists():
+                assert not worker.done(), "the manual worker took the reserved place"
+                assert time.monotonic() < deadline, "the manual worker did not reach admission"
+                time.sleep(0.02)
+            selected = workflow.run("start", "worker", "21", "medium", "codex")
+            assert selected.returncode == 0, selected.stderr
+            assert workflow.is_running("codex-21")
+            assert not workflow.is_running("codex-22")
+            stopped = workflow.run("stop", "ticket-21")
+            assert stopped.returncode == 0, stopped.stderr
+        finally:
+            release.touch()
+        done = worker.result(timeout=20)
+
+    assert done.returncode == 0, done.stderr
+    assert "Codex review reserve" in done.stderr
+    assert workflow.is_running("codex-22")
+
+
+def test_tick_reports_a_reserved_worker_that_was_already_running(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+    assert manual.returncode == 0, manual.stderr
+
+    tick = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "auto"})
+
+    assert tick.returncode == 0, tick.stderr
+    [check_in] = workflow.sent()
+    assert "21 started elsewhere (priority medium)" in check_in
+    assert "started 21 (priority medium)" not in check_in
+
+
+@pytest.mark.parametrize("program", ["codex", "auto", "claude", "cloud"])
+@pytest.mark.parametrize("outcome", ["lock", "setup", "running"])
+def test_tick_reports_a_selected_worker_started_elsewhere(
+    workflow: Workflow, program: str, outcome: str,
+) -> None:
+    _settings(workflow, codex_workers=5, codex_review_reserve=1)
+    _usage_answer(workflow, _ANSWER, "cache")
+    workflow.orchestrator("idle")
+    for number in (21, 22, 23):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22", "23"]
+    notes = _notes(workflow)
+    for number in (21, 23):
+        (notes / f"worker-program-{number}").write_text("codex\n")
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    (workflow.state / "hold-21").touch()
+    if outcome == "setup":
+        (workflow.state / "hold-22").touch()
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'number=${PWD##*-}\n'
+        'touch "@STATE@/setup-$number"\n'
+        'while [[ -e "@STATE@/hold-$number" ]]; do /bin/sleep 0.02; done\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    def await_setup(number: int, running: Future[subprocess.CompletedProcess[str]]) -> None:
+        deadline = time.monotonic() + 20
+        while not (workflow.state / f"setup-{number}").exists():
+            assert not running.done(), f"ticket {number} exited before setup"
+            assert time.monotonic() < deadline, f"ticket {number} did not reach setup"
+            time.sleep(0.02)
+
+    env = {**_at(23), "WORKFLOW_WORKER_PROGRAM": program}
+    with (notes / "start-22.lock").open("a") as lock, ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(workflow.run_script, "tick", env=env)
+        try:
+            await_setup(21, tick)
+            if outcome == "lock":
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                manual = pool.submit(workflow.run, "start", "worker", "22", "medium", "codex", env=env)
+                if outcome == "setup":
+                    await_setup(22, manual)
+                else:
+                    done = manual.result(timeout=20)
+                    assert done.returncode == 0, done.stderr
+            (workflow.state / "hold-21").unlink()
+            done = tick.result(timeout=40)
+            assert done.returncode == 0, done.stderr
+            assert workflow.is_running("codex-23")
+            assert workflow.is_running("codex-22") is (outcome == "running")
+            assert sum(message.count("22 started elsewhere") for message in workflow.sent()) == 1
+            mark = notes / "machine-pick-22"
+            if outcome == "running":
+                assert not mark.exists()
+            else:
+                assert mark.read_text() == "medium\n"
+        finally:
+            for number in (21, 22):
+                (workflow.state / f"hold-{number}").unlink(missing_ok=True)
+        if outcome == "setup":
+            done = manual.result(timeout=20)
+            assert done.returncode == 0, done.stderr
+            assert workflow.is_running("codex-22")
+
+
+def test_picker_does_not_reserve_a_place_during_codex_admission(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    notes = _notes(workflow)
+    with (notes / "codex-start.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pick(workflow, _start_now(), "codex")
+        assert not (notes / "machine-pick-21").exists()
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+
+
+def test_reserved_workers_can_launch_when_the_worker_ceiling_shrinks(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    _settings(workflow, codex_workers=2)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+    assert (_notes(workflow) / "machine-pick-22").is_file()
+
+
+def test_a_closed_pick_releases_its_place_when_no_new_draft_waits(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    mark = _notes(workflow) / "machine-pick-21"
+    assert mark.is_file()
+    workflow.set_pull_request(21, "CLOSED", workflow.git("rev-parse", f"origin/{workflow.branch(21)}"))
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert not mark.exists()
 
 
 def test_running_codex_reviews_count_beside_pending_worker_starts(workflow: Workflow) -> None:

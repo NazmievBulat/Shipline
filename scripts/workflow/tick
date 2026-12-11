@@ -484,7 +484,7 @@ shadow_start() {
   fi
   if [[ $program == codex ]]; then
     room_args+=(codex)
-    if [[ $kind == review ]]; then room_args+=(--review); else room_args+=(--launch); fi
+    if [[ $kind == review ]]; then room_args+=(--review); else room_args+=(--launch "$number"); fi
   fi
   case $kind in
     worker) name=ticket-$number ;;
@@ -571,7 +571,7 @@ shadow_cleanup() {
 # session command prints when it does it.
 shadow_session() {
   case $1 in
-    list | running | load | room | capacity-stop) bash "$here/session" "$@" 9>&- ;;
+    list | running | load | room | codex-worker-occupancy | capacity-stop) bash "$here/session" "$@" 9>&- ;;
     stop)
       # One that runs no more is left as it is: `session stop` says so, and stops nothing.
       shadow_alive "$2" || { [[ $2 =~ ^(ticket|review)- ]] && shadow_alive "codex-${2##*-}"; } ||
@@ -2165,31 +2165,12 @@ builder_of() {
 paced_if_picked() {
   local reason
   [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || return 0
-  reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" "${@:2}" 9>&-) && return 0
+  reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" "${2:-}" "${3:-}" "$1" 9>&-) && return 0
   echo "$1 waits: ${reason:-the machine could not be looked at}"
   if [[ ${2:-} == codex ]]; then
     note_admission_wait "$1" "$reason"
   fi
   return 1
-}
-
-# The session snapshot includes successful starts earlier in this tick, including reviews.
-codex_session_count() {
-  local count=0 name program sessions=$running
-  [[ ! -r $WORKFLOW_SESSION_SNAPSHOT ]] || sessions=$(<"$WORKFLOW_SESSION_SNAPSHOT")
-  while read -r name _; do
-    [[ $name =~ ^(ticket|review)-[0-9]+$ ]] || continue
-    program=""
-    if ((shadow)) && [[ -r $WORKFLOW_SESSION_SNAPSHOT.shadow-starts ]]; then
-      program=$(awk -v name="$name" '$1 == name {program=$2} END {print program}' \
-        "$WORKFLOW_SESSION_SNAPSHOT.shadow-starts")
-    fi
-    if [[ $program == codex || ( -z $program &&
-          -e $main/.claude/worktrees/ticket-${name##*-}/$SHIPLINE_STATE_FOLDER/$name.codex ) ]]; then
-      count=$((count + 1))
-    fi
-  done <<<"$sessions"
-  printf '%s\n' "$count"
 }
 
 # Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
@@ -2201,9 +2182,9 @@ auto_route() {
   eligible=0
   if [[ $kind == worker ]] && node "$here/codex-eligible.mjs" "$number" 9>&-; then
     eligible=1
-    occupied=$(codex_session_count) || return 1
+    occupied=$(session codex-worker-occupancy "$number") || return 1
     # The router compares with the total ceiling. Worker routes cannot use the review places.
-    occupied=$((occupied + SHIPLINE_CODEX_REVIEW_RESERVE + WORKFLOW_CODEX_RESERVED_PLACES))
+    occupied=$((occupied + SHIPLINE_CODEX_REVIEW_RESERVE))
   fi
   route=$(python3 -B "$here/cloud_workers.py" route "$main" "$snapshot" "$number" "$kind" \
     "$eligible" "$occupied" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
@@ -2212,7 +2193,7 @@ auto_route() {
 # Why ticket N waits under `auto` when its route says wait.
 auto_wait() {
   local reason
-  if ((shadow == 0 && eligible && ! codex_tight)) && ! reason=$(session room codex --launch); then
+  if ((shadow == 0 && eligible && ! codex_tight)) && ! reason=$(session room codex --launch "$1"); then
     note_admission_wait "$1" "$reason"
   fi
   if ((claude_tight && codex_tight)); then
@@ -2293,7 +2274,7 @@ note_admission_wait() {
   ((shadow == 0)) || return 0
   case $2 in
     'Codex count full ('* | 'Codex review reserve ('* | 'memory is short')
-      printf '%s\t%s\n' "$1" "$2" >>"$worker_launches" || tick_failed
+      printf '%s\twait\t%s\n' "$1" "$2" >>"$worker_launches" || tick_failed
       ;;
   esac
 }
@@ -2301,7 +2282,7 @@ note_admission_wait() {
 # Report admission waits for machine sessions and success for a worker the pick reserved.
 note_machine_start() {
   ((shadow == 0)) || return 0
-  local resource reason="" wait=$WORKFLOW_SESSION_SNAPSHOT.start-wait picked=0
+  local resource reason="" outcome=started wait=$WORKFLOW_SESSION_SNAPSHOT.start-wait picked=0
   if [[ $2 == worker && -e $main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 ]]; then
     picked=1
   fi
@@ -2310,15 +2291,19 @@ note_machine_start() {
     75)
       [[ -r $wait ]] || return 0
       { IFS= read -r resource && IFS= read -r reason; } <"$wait" || return 0
-      if ((picked == 0)); then
+      if [[ $resource == elsewhere || $resource == elsewhere-pending ]]; then
+        outcome=$resource
+      elif ((picked == 0)); then
         note_admission_wait "$1" "$reason"
         return 0
+      else
+        [[ $resource == codex || $resource == memory ]] || return 0
+        outcome=wait
       fi
-      [[ $resource == codex || $resource == memory ]] || return 0
       ;;
     *) return 0 ;;
   esac
-  printf '%s\t%s\n' "$1" "$reason" >>"$worker_launches" || tick_failed
+  printf '%s\t%s\t%s\n' "$1" "$outcome" "$reason" >>"$worker_launches" || tick_failed
 }
 # A deferred start keeps status 75 for callers such as hand-back reviews. Only
 # memory holds every later program; load and Codex places hold their own starts.
@@ -2344,13 +2329,11 @@ machine_pick_pending() {
   contents=$(<"$mark") || return 1
   [[ $contents != '{'* ]]
 }
-declare -A pending_machine_picks=()
 picked_drafts=() other_drafts=()
 while read -r number draft base; do
   [[ $number =~ ^[0-9]+$ && $draft == true ]] || continue
   if machine_pick_pending "$number" &&
       ! grep -qE "^(ticket|audit|review|codex)-$number " <<<"$running"; then
-    pending_machine_picks[$number]=1
     picked_drafts+=("$number $draft $base")
   else
     other_drafts+=("$number $draft $base")
@@ -2358,25 +2341,29 @@ while read -r number draft base; do
 done <<<"$start_order"
 draft_order=("${picked_drafts[@]}" "${other_drafts[@]}")
 draft_index=0
-export WORKFLOW_CODEX_RESERVED_PLACES=0
 while read -r number draft base; do
   hold_later_starts
   [[ $number =~ ^[0-9]+$ ]] || continue
-  WORKFLOW_CODEX_RESERVED_PLACES=0
   if [[ $draft == true ]]; then
     read -r number draft base <<<"${draft_order[draft_index]}"
     draft_index=$((draft_index + 1))
-    # An unreserved worker may only use places left after the pending picks. A
-    # reserved worker can take its own place, including after a previous deferral.
-    if [[ -z ${pending_machine_picks[$number]:-} ]]; then
-      for picked in "${!pending_machine_picks[@]}"; do
-        if machine_pick_pending "$picked"; then
-          WORKFLOW_CODEX_RESERVED_PLACES=$((WORKFLOW_CODEX_RESERVED_PLACES + 1))
-        fi
-      done
-    fi
   fi
   ! grep -qxF "$number" <<<"$unfinished" || continue
+  # A selected worker can start elsewhere while this tick prepares another ticket.
+  # Check before routing, which might now wait because that worker took its place.
+  # The start itself checks under the same lock in case a manual start wins later.
+  if ((shadow == 0)) && [[ $draft == true &&
+      ( -f $main/$SHIPLINE_STATE_FOLDER/machine-pick-$number ||
+        -f $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number ) ]] &&
+      ! grep -qE "^(ticket|audit|review)-$number " <<<"$running"; then
+    session check-worker-start "$number"
+    started=$?
+    if ((started != 0)); then
+      ((started == 75)) || tick_failed
+      note_machine_start "$number" worker
+      continue
+    fi
+  fi
   if ((local_starts_held)); then
     if ((shadow == 0)) && [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
       git_step python3 -B "$here/merge_driver.py" --wait-hand-back "$number" 9>&- || tick_failed
@@ -2459,7 +2446,6 @@ while read -r number draft base; do
     note_machine_start "$number" worker
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
-    ((started != 0)) || unset 'pending_machine_picks[$number]'
   elif [[ $draft == true ]]; then
     # A reservation, a recorded program or a fix-round marker holds even after the default
     # changes. Both alternative programs share the conservative screen routing.
@@ -2480,7 +2466,6 @@ while read -r number draft base; do
     ((started == 0 || started == 75)) || tick_failed
     note_machine_start "$number" worker
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
-    ((started != 0)) || unset 'pending_machine_picks[$number]'
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
     reviewer=""
@@ -2532,7 +2517,6 @@ while read -r number draft base; do
   fi
 done <<<"$start_order"
 hold_later_starts
-unset WORKFLOW_CODEX_RESERVED_PLACES
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
 # another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the
