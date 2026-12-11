@@ -794,7 +794,16 @@ cmd_start() {
   # session and end up in the same worktree.
   mkdir -p "$main/$SHIPLINE_STATE_FOLDER"
   exec 8>"$main/$SHIPLINE_STATE_FOLDER/start-$number.lock"
-  flock --nonblock 8 || die "another start for pull request $number is under way"
+  local lock_status=0
+  flock --nonblock --conflict-exit-code 75 8 || lock_status=$?
+  if ((lock_status == 75)); then
+    local lock_reason="another start for pull request $number is under way"
+    if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
+      defer_resource_wait lock "$lock_reason"
+    fi
+    die "$lock_reason"
+  fi
+  ((lock_status == 0)) || die "cannot lock the start for pull request $number"
 
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
     [[ $model == cloud ]] && python3 -B "$script_dir/cloud_workers.py" retryable "$main" "$number" ||
@@ -945,6 +954,11 @@ resources_short() {
         list_running
       fi
     )
+    # The tick passes places held by picks to unreserved worker launches only.
+    local reserved=${WORKFLOW_CODEX_RESERVED_PLACES:-0}
+    if [[ ${2:-worker} == worker && ${3:-} == launch && $reserved =~ ^(0|[1-9][0-9]*)$ ]]; then
+      count=$((count + reserved))
+    fi
     if ((count >= limit)); then
       reason="Codex count full ($count/$limit)"
     elif [[ ${2:-worker} == worker ]] && ((count >= limit - SHIPLINE_CODEX_REVIEW_RESERVE)); then

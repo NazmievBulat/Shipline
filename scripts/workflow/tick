@@ -2203,7 +2203,7 @@ auto_route() {
     eligible=1
     occupied=$(codex_session_count) || return 1
     # The router compares with the total ceiling. Worker routes cannot use the review places.
-    occupied=$((occupied + SHIPLINE_CODEX_REVIEW_RESERVE))
+    occupied=$((occupied + SHIPLINE_CODEX_REVIEW_RESERVE + WORKFLOW_CODEX_RESERVED_PLACES))
   fi
   route=$(python3 -B "$here/cloud_workers.py" route "$main" "$snapshot" "$number" "$kind" \
     "$eligible" "$occupied" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
@@ -2212,7 +2212,7 @@ auto_route() {
 # Why ticket N waits under `auto` when its route says wait.
 auto_wait() {
   local reason
-  if ((shadow == 0 && eligible && ! codex_tight)) && ! reason=$(session room codex); then
+  if ((shadow == 0 && eligible && ! codex_tight)) && ! reason=$(session room codex --launch); then
     note_admission_wait "$1" "$reason"
   fi
   if ((claude_tight && codex_tight)); then
@@ -2332,14 +2332,50 @@ hold_later_starts() {
   started=0
 }
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
-# new build does. Each kind keeps the order of the merge train.
+# new build does. Within the draft starts, serve the pick's reserved workers before other
+# labelled drafts, preserving the train order within each group.
 start_order=$pulls
 if [[ $program == auto ]]; then
   start_order=$(awk '$2 == "false"' <<<"$pulls"; awk '$2 != "false"' <<<"$pulls")
 fi
+machine_pick_pending() {
+  local mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 contents
+  [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 && -f $mark ]] || return 1
+  contents=$(<"$mark") || return 1
+  [[ $contents != '{'* ]]
+}
+declare -A pending_machine_picks=()
+picked_drafts=() other_drafts=()
+while read -r number draft base; do
+  [[ $number =~ ^[0-9]+$ && $draft == true ]] || continue
+  if machine_pick_pending "$number" &&
+      ! grep -qE "^(ticket|audit|review|codex)-$number " <<<"$running"; then
+    pending_machine_picks[$number]=1
+    picked_drafts+=("$number $draft $base")
+  else
+    other_drafts+=("$number $draft $base")
+  fi
+done <<<"$start_order"
+draft_order=("${picked_drafts[@]}" "${other_drafts[@]}")
+draft_index=0
+export WORKFLOW_CODEX_RESERVED_PLACES=0
 while read -r number draft base; do
   hold_later_starts
   [[ $number =~ ^[0-9]+$ ]] || continue
+  WORKFLOW_CODEX_RESERVED_PLACES=0
+  if [[ $draft == true ]]; then
+    read -r number draft base <<<"${draft_order[draft_index]}"
+    draft_index=$((draft_index + 1))
+    # An unreserved worker may only use places left after the pending picks. A
+    # reserved worker can take its own place, including after a previous deferral.
+    if [[ -z ${pending_machine_picks[$number]:-} ]]; then
+      for picked in "${!pending_machine_picks[@]}"; do
+        if machine_pick_pending "$picked"; then
+          WORKFLOW_CODEX_RESERVED_PLACES=$((WORKFLOW_CODEX_RESERVED_PLACES + 1))
+        fi
+      done
+    fi
+  fi
   ! grep -qxF "$number" <<<"$unfinished" || continue
   if ((local_starts_held)); then
     if ((shadow == 0)) && [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
@@ -2423,6 +2459,7 @@ while read -r number draft base; do
     note_machine_start "$number" worker
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
+    ((started != 0)) || unset 'pending_machine_picks[$number]'
   elif [[ $draft == true ]]; then
     # A reservation, a recorded program or a fix-round marker holds even after the default
     # changes. Both alternative programs share the conservative screen routing.
@@ -2443,6 +2480,7 @@ while read -r number draft base; do
     ((started == 0 || started == 75)) || tick_failed
     note_machine_start "$number" worker
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
+    ((started != 0)) || unset 'pending_machine_picks[$number]'
   elif [[ $draft == false ]]; then
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
     reviewer=""
@@ -2494,6 +2532,7 @@ while read -r number draft base; do
   fi
 done <<<"$start_order"
 hold_later_starts
+unset WORKFLOW_CODEX_RESERVED_PLACES
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
 # another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the

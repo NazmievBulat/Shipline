@@ -966,6 +966,87 @@ def test_pending_machine_picks_keep_their_places_on_the_next_pick(workflow: Work
     assert _labelled(workflow) == ["7", "8"]
 
 
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("workers", [2, 8], ids=["worker-place", "launch-budget"])
+def test_unreserved_label_does_not_take_a_selected_workers_place(
+    workflow: Workflow, program: str, workers: int,
+) -> None:
+    _settings(workflow, codex_workers=workers, codex_review_reserve=1,
+              machine_starts_per_tick=1 if workers == 8 else 4)
+    _loaded(workflow)
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["22"]
+    assert (_notes(workflow) / "machine-pick-22").exists()
+    _ticket(workflow, 21, "scripts/example-21.py", labels=("workflow",))
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+
+    assert done.returncode == 0, done.stderr
+    launched = [number for number in (21, 22) if workflow.is_running(f"codex-{number}")]
+    assert launched == [22], "the unreserved label took the selected worker's start"
+
+
+def test_tick_defers_a_selected_worker_while_its_manual_start_is_in_progress(
+    workflow: Workflow,
+) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    ready = workflow.state / "manual-start-in-setup"
+    release = workflow.state / "release-manual-start"
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'touch "@STATE@/manual-start-in-setup"\n'
+        'while [ ! -e "@STATE@/release-manual-start" ]; do /bin/sleep 0.02; done\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        manual = pool.submit(workflow.run, "start", "worker", "21", "medium", "codex")
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                assert not manual.done(), "manual start exited before setup"
+                assert time.monotonic() < deadline, "manual start did not reach setup"
+                time.sleep(0.02)
+            tick = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+            assert not workflow.is_running("codex-21")
+            assert (_notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+        finally:
+            release.touch()
+        done = manual.result(timeout=20)
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert tick.returncode == 0, tick.stderr
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_a_busy_selected_worker_keeps_its_place_during_the_tick(
+    workflow: Workflow, program: str,
+) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    _ticket(workflow, 21, "scripts/example-21.py", labels=("workflow",))
+    notes = _notes(workflow)
+
+    with (notes / "start-22.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+        assert (notes / "machine-pick-22").read_text() == "medium\n"
+
+    assert not workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+    assert done.returncode == 0, done.stderr
+
+
 def test_running_codex_reviews_count_beside_pending_worker_starts(workflow: Workflow) -> None:
     _settings(workflow, codex_workers=4, codex_review_reserve=1)
     workflow.add_worktree(5, draft=False)
