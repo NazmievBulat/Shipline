@@ -168,11 +168,21 @@ reservation outranks it. A record holding anything else is read as no record,
 and the wake names it once.
 Independent reviewers stay local, except under `auto`.
 
-Under `auto`, a draft with no screen changes goes to Codex while fewer than
-`codex_workers` Codex workers run, then to the cloud; screen work goes to the cloud,
-then to local Claude within the memory and load limits. An independent review starts
-in the cloud while it has room, before any new build, and otherwise locally. The
-cloud's room is measured: its ceiling starts at `cloud_sessions`, drops to the number
+Under `auto`, a draft with no screen changes goes to Codex while worker places remain
+within `codex_workers` after allowing for `codex_review_reserve`, then to the cloud.
+A Codex worker the tick selects holds its place until it launches: no other worker takes it,
+and a review starts only while the count, with the selected workers' places, stays under
+`codex_workers`. Worker starts leave the reserve free of every running session, so a selected
+worker may still wait for a review to end. Selected workers hold only the worker places that
+running workers leave: when `codex_workers` is lowered below them, the places kept for reviews
+still go to reviews, and running reviews never free a selected worker's place for another
+review. When another start launches a selected worker, the wake names it as started elsewhere,
+in place of any wait it named for that ticket before. A start still in progress elsewhere is
+named only until a later line, a start or a wait, says what became of it.
+Screen work goes to the cloud, then to local Claude within the memory and load limits.
+An independent review starts in the cloud while it has room, before any new build,
+and otherwise locally. The cloud's room is measured: its ceiling starts at
+`cloud_sessions`, drops to the number
 in flight when a launch shows no life (no report and no push) within 20 minutes, and
 rises by 2 at most once an hour, up to twice the setting, while the cloud is full and
 every launch of the last hour showed life within 15 minutes. A launch with no life after 20 minutes, or a session
@@ -268,9 +278,10 @@ installation folder, even if the checkout has a file of the same name.
 | `checks.web` | job | The web suite job name without its (k of n) shard suffix. | `"CI: web"` |
 | `cloud_pre_push.suites` | suites | Named cloud pre-push suites with select, run, workers and optional part and probe commands. | `{}` |
 | `cloud_sessions` | count | Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it. | `20` |
-| `cloud_starts_per_tick` | count | Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick. | `6` |
+| `cloud_starts_per_tick` | count | Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. | `6` |
 | `cloud_wake_after_minutes` | minutes | Minutes without a push or report before a cloud worker is woken; 0 disables it. | `30` |
-| `codex_workers` | count | Codex workers the worker program auto runs on the machine at once. | `8` |
+| `codex_review_reserve` | count | Places within codex_workers kept free by worker starts for reviews; at or above codex_workers no new Codex worker starts. | `2` |
+| `codex_workers` | count | Codex sessions on the machine at once, including reviews; worker starts leave codex_review_reserve places free. | `8` |
 | `commands.advisory_watch` | command | The command that detects an advisory service outage and checks whether the service answers again. | none |
 | `commands.browser` | command | The repository browser test command run by bash from the checkout with the E2E job's arguments. | none |
 | `commands.browser_plan` | command | The command that reads NUL-ended changed paths and prints needed or none. | none |
@@ -298,6 +309,7 @@ installation folder, even if the checkout has a file of the same name.
 | `labels.priority.low` | name | The low priority label. | `"priority: low"` |
 | `labels.priority.medium` | name | The medium priority label. | `"priority: medium"` |
 | `labels.workflow` | name | The label that starts a ticket. | `"workflow"` |
+| `machine_starts_per_tick` | count | Codex workers one tick may select or launch on the machine, within its session count and free memory; 0 starts none. Local Claude keeps its load and memory pacing. | `4` |
 | `machines` | machines | Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine. | `[]` |
 | `merge.scratch_prefix` | name | The beginning of scratch branch names for tested merge prefixes, ended by - or /. | `"workflow/merge-batch-"` |
 | `merge_fast_lane` | switch | Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off. | `true` |
@@ -316,6 +328,7 @@ installation folder, even if the checkout has a file of the same name.
 | `runner.labels` | names | The runner labels eligible for failed-job reruns; derived from the base label when omitted. | `[]` |
 | `runner.planner_label` | name | The planner runner label; derived as `<label>-planner` when omitted. | none |
 | `runner.prefix` | name | The word naming runner images, services, network and containers; omitted means no runner figures. | none |
+| `session_cpu_percent` | cpu-percent | CPU quota for every machine session, as a percentage of one processor; 400 allows four processors. A whole number from 1 to 10000. | `400` |
 | `session_prefix` | session-prefix | The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none. | none |
 | `state_folder` | name | The folder of workflow notes in the main checkout and each worktree. | `".local/workflow"` |
 | `ticket_repository` | repository | An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old. | none |

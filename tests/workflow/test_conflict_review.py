@@ -1637,3 +1637,38 @@ def test_failed_requested_panel_retries_its_failed_reviewer_when_requested_again
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(workflow.calls("tmux codex-7 send-keys -t =codex-7: -l Workflow update:")) == 3
     assert (workflow.state / "claude-runs").read_text().splitlines() == ["run", "run"]
+
+
+@pytest.mark.parametrize("usual", ["absent", "current", "obsolete"])
+def test_reviewer_program_preview_keeps_records_unchanged(
+    workflow: Workflow, usual: str
+) -> None:
+    head, main = _codex_conflict(workflow)
+    folder = _folder(workflow)
+    record = folder / "review-7.conflict-reviewer"
+    record.write_text('{"program": "claude"}\n')
+    usual_record = folder / "review-7.usual-reviewer"
+    if usual != "absent":
+        usual_record.write_text((head if usual == "current" else main) + "\n")
+    before = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(folder), "7")
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert preview.stdout.strip() == ("claude" if usual == "current" else "codex")
+    assert {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()} == before
+    _reviewer(workflow)
+    assert record.exists() == (usual != "current")
+    assert usual_record.exists() == (usual == "current")
+
+
+def test_reviewer_program_preview_leaves_git_objects_untouched(workflow: Workflow) -> None:
+    _codex_conflict(workflow)
+    objects = workflow.repo / ".git/objects"
+    before = sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file())
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert preview.stdout.strip() == "codex"
+    assert sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file()) == before

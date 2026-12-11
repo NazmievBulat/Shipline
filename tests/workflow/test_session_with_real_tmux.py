@@ -510,6 +510,8 @@ def test_sessions_started_one_after_another_each_run_inside_their_limits(
             (group / "memory.max").read_text().strip(),
             (group / "memory.swap.max").read_text().strip(),
         )
+        quota, period = (group / "cpu.max").read_text().split()
+        assert int(quota) * 100 == 400 * int(period)
     listed = each_tmux.run("list").stdout.splitlines()
 
     assert held == dict.fromkeys(names, (str(96 * _MB), str(16 * _MB)))
@@ -530,7 +532,7 @@ def test_a_session_whose_scope_does_not_hold_its_limits_is_refused(each_tmux: Wo
     assert done.returncode != 0
     assert done.stderr.splitlines()[-1] == (
         "ticket-7 was not started: its scope does not hold its memory limits of 8 GB and 4 GB of "
-        "swap (memory.max missing, memory.swap.max missing)"
+        "swap and CPU quota of 400% (memory.max missing, memory.swap.max missing, cpu.max missing missing)"
     )
     assert "started" not in done.stdout
     assert not (each_tmux.state / "claude-ran").exists()

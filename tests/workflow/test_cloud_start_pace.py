@@ -2,10 +2,14 @@
 for no memory or load ceiling and for no 5-minute gap, only for room in the cloud and for the
 usage window, and one tick may make several."""
 
+import fcntl
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,7 +24,9 @@ from workflow.test_ticket_starts import (
     _tick,
     _told,
 )
-from workflow.test_usage import _ANSWER, _answering, _credentials
+from workflow.test_session_memory import _scope_check
+from workflow.test_usage import _ANSWER, _answering, _credentials, _usage_answer
+from workflow.test_wake import _at
 
 _URL = "https://claude.ai/code/session_01Cloud?from=cli&m=0"
 _OVERLOADED = "6.50 6.40 6.30 1/100 1234\n"
@@ -299,7 +305,7 @@ def test_under_cloud_a_ticket_with_screen_work_keeps_the_machine_pacing(
     assert "started 1 in the cloud: 8 (priority medium)" in _told(workflow)
 
 
-def test_under_auto_codex_work_keeps_the_machine_pacing(workflow: Workflow) -> None:
+def test_under_auto_codex_work_ignores_the_machine_load(workflow: Workflow) -> None:
     _model(workflow)
     _backend(workflow, 7, "scripts")
     moment = _start_now()
@@ -308,8 +314,8 @@ def test_under_auto_codex_work_keeps_the_machine_pacing(workflow: Workflow) -> N
 
     printed = _pick(workflow, moment, "auto")
 
-    assert _labelled(workflow) == []
-    assert "7 waits: memory or load is over the ceilings" in printed
+    assert _labelled(workflow) == ["7"]
+    assert "started 7" in printed
 
 
 def test_under_auto_codex_work_goes_to_the_cloud_once_codex_is_full(workflow: Workflow) -> None:
@@ -627,7 +633,8 @@ def test_a_fix_round_marker_routes_the_start(
 
     _pick(workflow, moment, "cloud" if marker == "codex-built" else "claude")
 
-    assert _labelled(workflow) == (["7"] if cloud else [])
+    assert _labelled(workflow) == ["7"]
+    assert (_notes(workflow) / "cloud-pick-7").exists() == cloud
 
 
 def test_under_auto_a_ticket_moved_to_the_machine_keeps_its_pacing(workflow: Workflow) -> None:
@@ -657,3 +664,1618 @@ def test_after_a_start_on_the_machine_later_waits_are_not_told(workflow: Workflo
 
     assert _labelled(workflow) == ["7"]
     assert _told(workflow) == ["started 7 (priority medium)"]
+
+
+# Codex starts on the machine: count, memory and CPU quota.
+
+
+def _loaded(workflow: Workflow) -> None:
+    workflow.loadavg_file.write_text("10.00 10.00 10.00 1/100 1234\n")
+
+
+def _hold_machine_start(workflow: Workflow, reason: str) -> str:
+    if reason == "count":
+        _settings(workflow, codex_workers=0, codex_review_reserve=0)
+        return "Codex count full (0/0)"
+    if reason == "reserve":
+        _settings(workflow, codex_workers=2, codex_review_reserve=2)
+        return "Codex review reserve (2 places of 2)"
+    workflow.pressure_file.write_text("some avg10=0 avg60=10.001 avg300=0 total=1\n")
+    return "memory is short"
+
+
+@pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
+def test_wait_after_selection_reaches_the_night_check_in(workflow: Workflow, reason: str) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    assert not workflow.is_running("codex-21")
+
+    expected = _hold_machine_start(workflow, reason)
+    workflow.orchestrator("idle")
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert expected in done.stderr
+    assert not workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    assert expected in check_in, f"wake check-in omitted the launch wait: {expected}"
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_a_selected_worker_is_reported_once_it_launches(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    workflow.orchestrator("idle")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    done = workflow.run_script("wake", env={**_at(23), **program})
+    assert done.returncode == 0, done.stderr
+    [before_launch] = workflow.sent()
+    assert "started 21 (priority medium)" not in before_launch
+
+    expected = _hold_machine_start(workflow, "reserve")
+    for at in (_at(23, 30), _at(0, day=14)):
+        done = workflow.run_script("tick", env={**at, **program})
+        assert done.returncode == 0, done.stderr
+        assert expected in done.stderr
+    assert sum(expected in message for message in workflow.sent()) == 1
+
+    _settings(workflow, codex_workers=8)
+    done = workflow.run_script("tick", env={**_at(0, 30, day=14), **program})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    check_in = [message for message in workflow.sent() if "Wake check-in," in message][-1]
+    assert "started 21 (priority medium)" in check_in
+    assert expected not in check_in
+
+
+@pytest.mark.parametrize("publish_error", [False, True], ids=["restart", "publication-error"])
+def test_a_live_reserved_worker_is_reported_after_a_restart(
+    workflow: Workflow, publish_error: bool,
+) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _settings(workflow, machine_starts_per_tick=1)
+    _pick(workflow, _start_now(), "codex")
+    done = workflow.run("start", "worker", "21", "medium", "codex")
+    assert done.returncode == 0, done.stderr
+    workflow.orchestrator("idle")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+    moment = _at(23)
+    if publish_error:
+        pending = _notes(workflow) / "ticket-starts.pending"
+        saved = pending.with_suffix(".saved")
+        pending.rename(saved)
+        pending.write_text("unable to create the pending directory\n")
+        failed = workflow.run_script("tick", env={**moment, **program})
+        assert failed.returncode == 1, failed.stderr
+        assert (_notes(workflow) / "machine-pick-21").exists()
+        workflow.list_pull_request(21, draft=False)
+        failed = workflow.run_script("tick", env={**_at(23, 15), **program})
+        assert failed.returncode == 1, failed.stderr
+        assert (_notes(workflow) / "machine-pick-21").exists()
+        pending.unlink()
+        saved.rename(pending)
+        moment = _at(23, 30)
+
+    done = workflow.run_script("tick", env={**moment, **program})
+
+    assert done.returncode == 0, done.stderr
+    assert sum("21 started elsewhere (priority medium)" in message for message in workflow.sent()) == 1
+    assert not (_notes(workflow) / "machine-pick-21").exists()
+
+
+def test_a_cloud_pick_waiting_on_the_machine_reports_its_wait(workflow: Workflow) -> None:
+    _draft(workflow, 21, "scripts/example-21.py", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-21.py\n")
+    (_notes(workflow) / "cloud-pick-21").touch()
+    expected = _hold_machine_start(workflow, "reserve")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert expected in done.stdout
+    assert not workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+
+
+def test_a_launch_is_reported_once_if_wait_status_cannot_be_saved(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    workflow.orchestrator("idle")
+    blocked = _notes(workflow) / ".machine-launch-status.json.new"
+    blocked.mkdir()
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    workflow.run_script("tick", env={**_at(23), **program})
+    assert workflow.is_running("codex-21")
+    blocked.rmdir()
+    retry = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert retry.returncode == 0, retry.stderr
+    assert sum("started 21 (priority medium)" in message for message in workflow.sent()) == 1
+
+
+def test_a_worker_that_ends_before_the_tick_keeps_its_launch_notice(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    started = workflow.run("start", "worker", "21", "medium", "codex")
+    assert started.returncode == 0, started.stderr
+    stopped = workflow.run("stop", "ticket-21")
+    assert stopped.returncode == 0, stopped.stderr
+    assert not workflow.is_running("codex-21")
+    head = workflow.git("rev-parse", f"origin/{workflow.branch(21)}")
+    workflow.set_pull_request(21, "CLOSED", head)
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert any("21 started elsewhere (priority medium)" in message for message in workflow.sent())
+
+
+def test_the_tick_waits_to_publish_while_the_start_lock_is_held(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    started = workflow.run("start", "worker", "21", "medium", "codex")
+    assert started.returncode == 0, started.stderr
+    workflow.orchestrator("idle")
+    notes = _notes(workflow)
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), **program})
+        assert done.returncode == 0, done.stderr
+        assert (notes / "machine-pick-21").exists()
+
+    done = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert done.returncode == 0, done.stderr
+    assert sum("21 started elsewhere (priority medium)" in message for message in workflow.sent()) == 1
+
+
+def test_a_manual_worker_replaces_its_legacy_selection_notice(workflow: Workflow) -> None:
+    workflow.add_pull_request(21)
+    workflow.orchestrator("idle")
+    notes = _notes(workflow)
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir()
+    (notes / "machine-pick-21").touch()
+    (pending / "1-1.json").write_text(json.dumps({"lines": ["started 21 (priority medium)"]}))
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+    assert manual.returncode == 0, manual.stderr
+
+    tick = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert tick.returncode == 0, tick.stderr
+    [check_in] = workflow.sent()
+    assert check_in.count("21 started elsewhere") == 1
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_a_worker_seen_before_its_start_lock_is_rechecked_before_publication(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    mark = notes / "machine-pick-21"
+    assert mark.read_text() == "medium\n"
+    # The native session was briefly visible during launch. Once the failed
+    # bridge has been cleaned up and the lock is available, the worker is gone.
+    snapshot = workflow.state / "sessions"
+    snapshot.write_text("ticket-21 busy ? held, ? swap\n")
+
+    done = workflow.run_python("ticket_starts.py", "worker-launches", str(workflow.repo),
+                               str(workflow.state / "outcomes"),
+                               env={"WORKFLOW_SESSION_SNAPSHOT": str(snapshot)})
+
+    assert done.returncode == 0, done.stderr
+    assert mark.read_text() == "medium\n"
+    assert not any("started 21" in line for line in _told(workflow))
+
+
+def test_the_tick_keeps_a_stale_pick_while_its_start_lock_is_held(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(21)
+    workflow.set_pull_request(21, "CLOSED", head)
+    _backend(workflow, 22, "scripts/example-22.py")
+    notes = _notes(workflow)
+    mark = notes / "machine-pick-21"
+    mark.write_text("medium\n")
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), **program})
+        assert done.returncode == 0, done.stderr
+        assert mark.read_text().strip() == "medium"
+
+    _backend(workflow, 23, "scripts/example-23.py")
+    done = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert done.returncode == 0, done.stderr
+    assert not mark.exists()
+
+
+def test_a_cancelled_legacy_pick_is_never_reported_as_started(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(21)
+    workflow.set_pull_request(21, "CLOSED", head)
+    _backend(workflow, 22, "scripts/example-22.py")
+    notes = _notes(workflow)
+    (notes / "machine-pick-21").touch()
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir()
+    (pending / "1-1.json").write_text(json.dumps({"lines": ["started 21 (priority medium)"]}))
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_a_zero_machine_batch_skips_worktree_setup(workflow: Workflow) -> None:
+    _settings(workflow, machine_starts_per_tick=0)
+    workflow.add_pull_request(21)
+    workflow.fake("worktree-setup", "#!/bin/bash\necho 'setup should not run' >&2\nexit 42\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert "0 machine starts a tick at most" in done.stderr
+    assert not workflow.worktree(21).exists()
+
+
+def test_auto_uses_cloud_room_when_a_pending_pick_leaves_only_the_reserve(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    moment = _start_now()
+    _pick(workflow, moment, "auto")
+    assert (_notes(workflow) / "machine-pick-21").exists()
+    _backend(workflow, 22, "scripts/example-22.py")
+
+    _pick(workflow, moment + 180, "auto")
+
+    assert (_notes(workflow) / "cloud-pick-22").exists()
+    assert _labelled(workflow) == ["21", "22"]
+
+
+def test_auto_uses_cloud_room_when_a_live_review_leaves_only_the_reserve(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    workflow.add_worktree(5, draft=False)
+    workflow.notes(5).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(5) / "review-5.codex").touch()
+    workflow.running("review-5")
+    workflow.running("codex-5")
+    _draft(workflow, 21, "scripts/example-21.py", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-21.py\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "auto"})
+
+    assert done.returncode == 0, done.stderr
+    assert (_notes(workflow) / "cloud-21").exists()
+    assert not workflow.is_running("codex-21")
+
+
+@pytest.mark.parametrize("program", ["auto", "codex"])
+def test_four_codex_starts_under_load_without_room_history(workflow: Workflow, program: str) -> None:
+    _loaded(workflow)
+    moment = _start_now()
+    (_notes(workflow) / "last-start").write_text(f"{moment - 1}\n")
+    for number in range(7, 12):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    printed = _pick(workflow, moment, program)
+
+    assert _labelled(workflow) == ["7", "8", "9", "10"]
+    # The load trial counts the labels the tick gave from these lines.
+    assert [line for line in printed.splitlines() if line.startswith("started ")] == [
+        f"started {number} (priority medium)" for number in range(7, 11)
+    ]
+    assert any("4 machine starts a tick at most" in line for line in _told(workflow))
+
+
+@pytest.mark.parametrize(("running", "reserve", "expected", "reason"), [
+    (3, 0, ["7"], "count full"),
+    (4, 0, [], "count full"),
+    (1, 2, ["7"], "reserve"),
+    (0, 8, [], "reserve"),
+])
+def test_count_and_review_reserve_hold_worker_places(
+    workflow: Workflow, running: int, reserve: int, expected: list[str], reason: str
+) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=reserve)
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    _pick(workflow, _start_now(), "codex", codex_running=running)
+
+    assert _labelled(workflow) == expected
+    assert any(reason in line for line in _told(workflow))
+
+
+def test_pending_machine_picks_keep_their_places_on_the_next_pick(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    _pick(workflow, moment + 180, "codex")
+    assert _labelled(workflow) == ["7", "8"]
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("workers", [2, 8], ids=["worker-place", "launch-budget"])
+def test_unreserved_label_does_not_take_a_selected_workers_place(
+    workflow: Workflow, program: str, workers: int,
+) -> None:
+    _settings(workflow, codex_workers=workers, codex_review_reserve=1,
+              machine_starts_per_tick=1 if workers == 8 else 4)
+    _loaded(workflow)
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["22"]
+    assert (_notes(workflow) / "machine-pick-22").exists()
+    _ticket(workflow, 21, "scripts/example-21.py", labels=("workflow",))
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+
+    assert done.returncode == 0, done.stderr
+    launched = [number for number in (21, 22) if workflow.is_running(f"codex-{number}")]
+    assert launched == [22], "the unreserved label took the selected worker's start"
+
+
+def test_tick_defers_a_selected_worker_while_its_manual_start_is_in_progress(
+    workflow: Workflow,
+) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    ready = workflow.state / "manual-start-in-setup"
+    release = workflow.state / "release-manual-start"
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'touch "@STATE@/manual-start-in-setup"\n'
+        'while [ ! -e "@STATE@/release-manual-start" ]; do /bin/sleep 0.02; done\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        manual = pool.submit(workflow.run, "start", "worker", "21", "medium", "codex")
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                assert not manual.done(), "manual start exited before setup"
+                assert time.monotonic() < deadline, "manual start did not reach setup"
+                time.sleep(0.02)
+            tick = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+            assert not workflow.is_running("codex-21")
+            assert (_notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+        finally:
+            release.touch()
+        done = manual.result(timeout=20)
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert tick.returncode == 0, tick.stderr
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_a_busy_selected_worker_keeps_its_place_during_the_tick(
+    workflow: Workflow, program: str,
+) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    _ticket(workflow, 21, "scripts/example-21.py", labels=("workflow",))
+    notes = _notes(workflow)
+
+    with (notes / "start-22.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+        assert (notes / "machine-pick-22").read_text() == "medium\n"
+
+    assert not workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("path", ["picker", "labelled", "direct", "fallback"])
+@pytest.mark.parametrize("program", ["codex", "auto", "claude", "cloud"])
+def test_every_codex_worker_path_honors_another_tickets_last_place(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1, cloud_sessions=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    if program == "auto":
+        _in_flight(workflow, 5, _start_now())
+    notes = _notes(workflow)
+    _draft(workflow, 22, "scripts/example-22.py", labels=() if path == "picker" else ("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/example-22.py\n")
+    if program in ("claude", "cloud") or path == "fallback":
+        (notes / "worker-program-22").write_text("codex\n")
+    if path == "fallback":
+        (notes / "cloud-pick-22").touch()
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    # Keep the reservation pending even when the tick tries the selected draft first.
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path == "picker":
+            assert "22 waits:" in _pick(workflow, _start_now(), program)
+            assert any("Codex review reserve" in line for line in _told(workflow))
+            assert _labelled(workflow) == ["21"]
+        elif path == "direct":
+            done = workflow.run("start", "worker", "22", "medium", "codex",
+                                env={**env, "WORKFLOW_DEFER_START": "1"})
+            assert done.returncode == 75, done.stderr
+            assert "Codex review reserve" in done.stderr
+        else:
+            done = workflow.run_script("tick", env=env)
+            assert done.returncode == 0, done.stderr
+        assert not workflow.is_running("codex-22")
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+    selected = workflow.run("start", "worker", "21", "medium", "codex",
+                            env={**env, "WORKFLOW_DEFER_START": "1"})
+    assert selected.returncode == 0, selected.stderr
+    assert workflow.is_running("codex-21")
+
+
+def test_a_manual_codex_worker_waits_for_the_reserved_place(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    _ticket(workflow, 22, "scripts/example-22.py", labels=("workflow",))
+    waiting = workflow.state / "worker-waiting"
+    release = workflow.state / "release-worker"
+    workflow.fake(
+        "sleep",
+        '#!/bin/bash\n'
+        'if [[ $1 == 17 ]]; then\n'
+        '  touch "@STATE@/worker-waiting"\n'
+        '  while [[ ! -e "@STATE@/release-worker" ]]; do /bin/sleep 0.02; done\n'
+        'fi\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(workflow.run, "start", "worker", "22", "medium", "codex",
+                             env={"WORKFLOW_WAIT_SECONDS": "17"})
+        try:
+            deadline = time.monotonic() + 20
+            while not waiting.exists():
+                assert not worker.done(), "the manual worker took the reserved place"
+                assert time.monotonic() < deadline, "the manual worker did not reach admission"
+                time.sleep(0.02)
+            selected = workflow.run("start", "worker", "21", "medium", "codex")
+            assert selected.returncode == 0, selected.stderr
+            assert workflow.is_running("codex-21")
+            assert not workflow.is_running("codex-22")
+            stopped = workflow.run("stop", "ticket-21")
+            assert stopped.returncode == 0, stopped.stderr
+        finally:
+            release.touch()
+        done = worker.result(timeout=20)
+
+    assert done.returncode == 0, done.stderr
+    assert "Codex review reserve" in done.stderr
+    assert workflow.is_running("codex-22")
+
+
+def test_tick_reports_a_reserved_worker_that_was_already_running(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+    assert manual.returncode == 0, manual.stderr
+
+    tick = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "auto"})
+
+    assert tick.returncode == 0, tick.stderr
+    [check_in] = workflow.sent()
+    assert "21 started elsewhere (priority medium)" in check_in
+    assert "started 21 (priority medium)" not in check_in
+
+
+def test_auto_reports_an_elsewhere_launch_after_the_cloud_pick_precheck(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1, cloud_sessions=1)
+    _usage_answer(workflow, _ANSWER, "cache")
+    workflow.orchestrator("idle")
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "cloud")
+    notes = _notes(workflow)
+    assert (notes / "cloud-pick-21").is_file()
+    _in_flight(workflow, 5, _start_now())
+    release = workflow.state / "release-routing"
+    node = shutil.which("node")
+    assert node is not None
+    workflow.fake(
+        "node",
+        '#!/bin/bash\n'
+        'if [[ $1 == */codex-eligible.mjs && $2 == 21 ]]; then\n'
+        '  touch "@STATE@/routing"\n'
+        '  while [[ ! -e "@STATE@/release-routing" ]]; do /bin/sleep 0.02; done\n'
+        'fi\n'
+        f'exec {shlex.quote(node)} "$@"\n',
+    )
+    env = {**_at(23), "WORKFLOW_WORKER_PROGRAM": "auto"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tick = pool.submit(workflow.run_script, "tick", env=env)
+        try:
+            deadline = time.monotonic() + 20
+            while not (workflow.state / "routing").exists():
+                assert not tick.done(), "the tick exited before routing the selected worker"
+                assert time.monotonic() < deadline, "the tick did not reach routing"
+                time.sleep(0.02)
+            manual = workflow.run("start", "worker", "21", "medium", "codex")
+            assert manual.returncode == 0, manual.stderr
+        finally:
+            release.touch()
+        done = tick.result(timeout=40)
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert not (notes / "cloud-pick-21").exists()
+    assert sum(message.count("21 started elsewhere") for message in workflow.sent()) == 1
+    assert not any("21 waits: the machine" in message for message in workflow.sent())
+    assert not any("in the cloud: 21" in message for message in workflow.sent())
+
+
+def test_tick_reports_that_an_already_running_worker_had_a_cloud_pick(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "cloud")
+    mark = _notes(workflow) / "cloud-pick-21"
+    assert mark.exists()
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+    assert manual.returncode == 0, manual.stderr
+
+    tick = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "cloud"})
+
+    assert tick.returncode == 0, tick.stderr
+    assert not mark.exists()
+    assert sum(message.count("21 started elsewhere") for message in workflow.sent()) == 1
+    assert any("started 1 in the cloud: 22 (priority medium)" in message for message in workflow.sent())
+
+
+def test_a_cloud_worker_start_fails_when_its_address_cannot_be_saved(workflow: Workflow) -> None:
+    workflow.add_pull_request(21)
+    workflow.fake(
+        "python3",
+        '#!/bin/bash\n'
+        'if [[ $2 == */cloud_workers.py && $3 == address ]]; then exit 42; fi\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+    )
+
+    done = workflow.run("start", "worker", "21", "medium", "cloud")
+
+    assert done.returncode == 42, done.stdout + done.stderr
+    assert (_notes(workflow) / "cloud-21").is_file()
+
+
+@pytest.mark.parametrize("program", ["codex", "auto", "claude", "cloud"])
+@pytest.mark.parametrize("outcome", ["lock", "setup", "running"])
+def test_tick_reports_a_selected_worker_started_elsewhere(
+    workflow: Workflow, program: str, outcome: str,
+) -> None:
+    _settings(workflow, codex_workers=5, codex_review_reserve=1)
+    _usage_answer(workflow, _ANSWER, "cache")
+    workflow.orchestrator("idle")
+    for number in (21, 22, 23):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22", "23"]
+    notes = _notes(workflow)
+    for number in (21, 23):
+        (notes / f"worker-program-{number}").write_text("codex\n")
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    (workflow.state / "hold-21").touch()
+    if outcome == "setup":
+        (workflow.state / "hold-22").touch()
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'number=${PWD##*-}\n'
+        'touch "@STATE@/setup-$number"\n'
+        'while [[ -e "@STATE@/hold-$number" ]]; do /bin/sleep 0.02; done\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    def await_setup(number: int, running: Future[subprocess.CompletedProcess[str]]) -> None:
+        deadline = time.monotonic() + 20
+        while not (workflow.state / f"setup-{number}").exists():
+            assert not running.done(), f"ticket {number} exited before setup"
+            assert time.monotonic() < deadline, f"ticket {number} did not reach setup"
+            time.sleep(0.02)
+
+    env = {**_at(23), "WORKFLOW_WORKER_PROGRAM": program}
+    with (notes / "start-22.lock").open("a") as lock, ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(workflow.run_script, "tick", env=env)
+        try:
+            await_setup(21, tick)
+            if outcome == "lock":
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                manual = pool.submit(workflow.run, "start", "worker", "22", "medium", "codex", env=env)
+                if outcome == "setup":
+                    await_setup(22, manual)
+                else:
+                    done = manual.result(timeout=20)
+                    assert done.returncode == 0, done.stderr
+            (workflow.state / "hold-21").unlink()
+            done = tick.result(timeout=40)
+            assert done.returncode == 0, done.stderr
+            assert workflow.is_running("codex-23")
+            assert workflow.is_running("codex-22") is (outcome == "running")
+            assert sum(message.count("22 started elsewhere") for message in workflow.sent()) == 1
+            mark = notes / "machine-pick-22"
+            if outcome == "running":
+                assert not mark.exists()
+            else:
+                assert mark.read_text() == "medium\n"
+        finally:
+            for number in (21, 22):
+                (workflow.state / f"hold-{number}").unlink(missing_ok=True)
+        if outcome == "setup":
+            done = manual.result(timeout=20)
+            assert done.returncode == 0, done.stderr
+            assert workflow.is_running("codex-22")
+
+
+def test_picker_does_not_reserve_a_place_during_codex_admission(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    notes = _notes(workflow)
+    with (notes / "codex-start.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pick(workflow, _start_now(), "codex")
+        assert not (notes / "machine-pick-21").exists()
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+
+
+def test_reserved_workers_can_launch_when_the_worker_ceiling_shrinks(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    _settings(workflow, codex_workers=2)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+    assert (_notes(workflow) / "machine-pick-22").is_file()
+
+
+def test_a_closed_pick_releases_its_place_when_no_new_draft_waits(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    mark = _notes(workflow) / "machine-pick-21"
+    assert mark.is_file()
+    workflow.set_pull_request(21, "CLOSED", workflow.git("rev-parse", f"origin/{workflow.branch(21)}"))
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert not mark.exists()
+
+
+def test_running_codex_reviews_count_beside_pending_worker_starts(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    workflow.add_worktree(5, draft=False)
+    workflow.notes(5).mkdir(parents=True)
+    (workflow.notes(5) / "review-5.codex").touch()
+    workflow.running("review-5")
+    workflow.running("codex-5")
+    for number in (7, 8, 9):
+        _backend(workflow, number, f"scripts/part-{number}")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["7", "8"]
+
+
+def test_tick_launches_four_selected_codex_workers_under_load(workflow: Workflow) -> None:
+    _loaded(workflow)
+    for number in range(7, 11):
+        _backend(workflow, number, f"scripts/part-{number}")
+    moment = _start_now()
+    env = {"WORKFLOW_NOW": str(moment), "WORKFLOW_WORKER_PROGRAM": "codex"}
+    assert workflow.run_script("tick", env=env).returncode == 0
+    done = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(moment + 180)})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(workflow.is_running(f"codex-{number}") for number in range(7, 11))
+
+
+def test_tick_limits_an_existing_backlog_of_labelled_codex_workers(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=10, machine_starts_per_tick=2)
+    for number in range(7, 11):
+        _draft(workflow, number, f"scripts/part-{number}", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/part-{number}\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert sum(workflow.is_running(f"codex-{number}") for number in range(7, 11)) == 2, done.stdout + done.stderr
+
+
+def test_four_launches_leave_next_ticks_selection_eligible(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=12)
+    _loaded(workflow)
+    for number in range(7, 11):
+        _draft(workflow, number, f"scripts/part-{number}", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/part-{number}\n")
+    for number in range(11, 15):
+        _backend(workflow, number, f"scripts/part-{number}")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(workflow.is_running(f"codex-{number}") for number in range(7, 11))
+    assert _labelled(workflow) == [str(number) for number in range(11, 15)]
+    assert not any(workflow.is_running(f"codex-{number}") for number in range(11, 15))
+
+
+def test_codex_waits_for_memory_and_says_so(workflow: Workflow) -> None:
+    _backend(workflow, 7, "scripts/part-7")
+    workflow.pressure_file.write_text("some avg10=20.00 avg60=20.00 avg300=20.00 total=1\n")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == []
+    assert any("memory is short" in line for line in _told(workflow))
+
+
+def test_claude_still_waits_on_load_beside_codex(workflow: Workflow) -> None:
+    _loaded(workflow)
+    _ticket(workflow, 7, "web")
+    _backend(workflow, 8, "scripts/part-8")
+    (_notes(workflow) / "worker-program-7").write_text("claude\n")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["8"]
+    assert any("7 waits: the machine" in line for line in _told(workflow))
+
+
+def test_a_claude_load_wait_does_not_hold_later_codex_launches(workflow: Workflow) -> None:
+    _loaded(workflow)
+    workflow.add_pull_request(7, draft=False)
+    _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert workflow.is_running("codex-8")
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_a_cloud_pick_rerouted_to_codex_uses_count_instead_of_load(
+    workflow: Workflow, program: str
+) -> None:
+    _loaded(workflow)
+    _draft(workflow, 7, "scripts/part-7", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-7\n")
+    (_notes(workflow) / "cloud-pick-7").touch()
+    workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+    assert workflow.is_running("codex-7")
+
+
+def test_codex_launch_ignores_load(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    _loaded(workflow)
+    done = workflow.run("start", "worker", "7", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-7")
+
+
+@pytest.mark.parametrize("usage", ["tight", "unread"])
+@pytest.mark.parametrize("path", ["pick", "cloud-fallback"])
+def test_explicit_codex_workers_do_not_wait_on_claude_usage(
+    workflow: Workflow, usage: str, path: str,
+) -> None:
+    moment = _start_now()
+    if usage == "tight":
+        resets = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment + 7200))
+        _usage_answer(workflow, {**_ANSWER, "five_hour": {"utilization": 95, "resets_at": resets}}, "live")
+    else:
+        _answering(workflow, "{}")
+        (workflow.root / "home/.claude/.credentials.json").unlink()
+    if path == "pick":
+        _backend(workflow, 21, "scripts/example-21.py")
+        _pick(workflow, moment, "codex")
+        assert _labelled(workflow) == ["21"]
+    else:
+        _draft(workflow, 21, "scripts/example-21.py", labels=("workflow",),
+               body="Change backend scripts.\n\n## Files\nscripts/example-21.py\n")
+        (_notes(workflow) / "cloud-pick-21").touch()
+        done = workflow.run_script("tick", env={
+            "WORKFLOW_NOW": str(moment), "WORKFLOW_WORKER_PROGRAM": "codex",
+        })
+        assert done.returncode == 0, done.stderr
+        assert workflow.is_running("codex-21")
+
+
+def test_manual_worker_cannot_take_a_review_place(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    _settings(workflow, codex_workers=2, codex_review_reserve=2)
+    done = workflow.run("start", "worker", "7", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 75, done.stderr
+    assert "reserve" in done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+def test_a_codex_review_can_use_the_reserved_place_under_load(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _codex_conflict
+
+    _codex_conflict(workflow)
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    _loaded(workflow)
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_a_deferred_codex_start_does_not_wait_on_another_start_lock(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    with (_notes(workflow) / "codex-start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            done = subprocess.run(
+                ["bash", str(workflow.script), "start", "worker", "7", "medium", "codex"],
+                cwd=workflow.repo, env={**workflow.env, "WORKFLOW_DEFER_START": "1"},
+                capture_output=True, text=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail("a deferred start waited on the Codex start lock")
+    assert done.returncode == 75
+    assert "another Codex start is under way" in done.stderr
+
+
+def test_concurrent_codex_workers_cannot_claim_the_same_place(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    for number in (7, 8):
+        workflow.add_worktree(number)
+
+    def start(number: int) -> subprocess.CompletedProcess[str]:
+        return workflow.run("start", "worker", str(number), "medium", "codex",
+                            env={"WORKFLOW_DEFER_START": "1"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, (7, 8)))
+    assert sum(done.returncode == 0 for done in results) == 1, [done.stderr for done in results]
+    [refused] = [done for done in results if done.returncode != 0]
+    # Each start's cleanup also takes per-ticket locks. That existing guard may
+    # refuse the competing caller before it reaches the Codex admission lock.
+    assert refused.returncode == 75 or (
+        refused.returncode == 1 and "another start for pull request" in refused.stderr
+    ), refused.stderr
+    assert sum(workflow.is_running(f"codex-{number}") for number in (7, 8)) == 1
+
+
+@pytest.mark.parametrize("percent", [400, 250])
+def test_each_machine_scope_gets_its_cpu_quota(workflow: Workflow, percent: int) -> None:
+    workflow.add_pull_request(7)
+    _settings(workflow, session_cpu_percent=percent)
+    done = workflow.run("start", "worker", "7")
+    assert done.returncode == 0, done.stderr
+    assert f"CPUQuota={percent}%" in (workflow.state / "args/ticket-7").read_text().splitlines()
+
+
+@pytest.mark.parametrize("cpu", ["400000 100000", "200000 50000", "max 100000", "100000 100000", None])
+def test_scope_checks_cpu_before_running_its_command(workflow: Workflow, cpu: str | None) -> None:
+    workflow.add_pull_request(7)
+    workflow.run("start", "worker", "7")
+    check = _scope_check(workflow, "ticket-7")
+    own = Path(Path("/proc/self/cgroup").read_text().split("::", 1)[1].strip())
+    group = workflow.cgroup_root / own.relative_to("/")
+    group.mkdir(parents=True, exist_ok=True)
+    (group / "memory.max").write_text(f"{8 * 1024**3}\n")
+    (group / "memory.swap.max").write_text(f"{4 * 1024**3}\n")
+    (group / "cpu.max").unlink(missing_ok=True)
+    if cpu is not None:
+        (group / "cpu.max").write_text(cpu + "\n")
+    marker = workflow.state / "command-ran"
+    done = subprocess.run([*check[:-1], f"touch {marker}"], capture_output=True, text=True, timeout=10)
+    expected = cpu in ("400000 100000", "200000 50000")
+    assert marker.exists() == expected
+    assert done.returncode == (0 if expected else 1)
+
+
+# Returned breaker regressions: a deferred start leaves the tick successful.
+
+
+@pytest.mark.parametrize("backlog", [4, 6])
+def test_one_tick_launches_four_at_two_point_five_load_per_processor(
+    workflow: Workflow, backlog: int, program: str = "codex"
+) -> None:
+    _loaded(workflow)
+    workflow.fake("nproc", "#!/bin/bash\necho 4\n")
+    for number in range(21, 21 + backlog):
+        _draft(workflow, number, f"scripts/example-{number}.py", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+    assert [n for n in range(21, 21 + backlog) if workflow.is_running(f"codex-{n}")] == [21, 22, 23, 24]
+    for number in range(21, 25):
+        for name in (f"codex-{number}", f"ticket-{number}"):
+            assert "CPUQuota=400%" in (workflow.state / "args" / name).read_text().splitlines()
+    assert done.returncode == 0, done.stderr
+
+
+def test_two_ticks_share_one_batch_budget(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2, machine_starts_per_tick=2)
+    _loaded(workflow)
+    workflow.fake("nproc", "#!/bin/bash\necho 4\n")
+    for number in range(21, 27):
+        _draft(workflow, number, f"scripts/example-{number}.py", labels=("workflow",),
+               body=f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n")
+    # Pause the admitted tick in worktree preparation, so the other certainly overlaps it.
+    setup = workflow.bin / "worktree-setup"
+    original = workflow.state / "breaker-setup-original"
+    original.write_text(setup.read_text())
+    workflow.fake("worktree-setup", '#!/bin/bash\n'
+                  'touch "@STATE@/breaker-tick-entered"\n'
+                  'while [ ! -e "@STATE@/breaker-tick-release" ]; do /bin/sleep 0.02; done\n'
+                  'exec bash "@STATE@/breaker-setup-original" "$@"\n')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(workflow.run_script, "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+        try:
+            deadline = time.monotonic() + 20
+            while not (workflow.state / "breaker-tick-entered").exists():
+                assert not first.done(), "first tick exited before preparation"
+                assert time.monotonic() < deadline, "first tick did not reach preparation"
+                time.sleep(0.02)
+            second = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+            assert second.returncode == 0, second.stderr
+            assert "tick before this one is still running" in second.stdout
+        finally:
+            (workflow.state / "breaker-tick-release").touch()
+        done = first.result(timeout=60)
+    assert sum(workflow.is_running(f"codex-{n}") for n in range(21, 27)) == 2
+    assert done.returncode == 0, done.stderr
+
+
+def test_auto_batch_exhaustion_is_a_successful_tick(workflow: Workflow) -> None:
+    test_one_tick_launches_four_at_two_point_five_load_per_processor(workflow, 6, "auto")
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize(
+    ("limit", "reserve", "batch", "backlog", "review", "old_markers", "expected"),
+    [(8, 2, 4, 6, False, False, 4),
+     (3, 1, 4, 4, False, False, 2),
+     (1, 0, 4, 3, False, True, 1),
+     (2, 0, 4, 3, True, False, 1),
+     (8, 2, 0, 3, False, False, 0)],
+    ids=["batch", "reserve", "old-markers", "running-review", "zero-batch"],
+)
+def test_shadow_codex_admission_matches_real_launches(
+    workflow: Workflow, program: str, limit: int, reserve: int, batch: int,
+    backlog: int, review: bool, old_markers: bool, expected: int,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _loaded(workflow)
+    _settings(workflow, codex_workers=limit, codex_review_reserve=reserve,
+              machine_starts_per_tick=batch)
+    if review:
+        workflow.add_worktree(5, draft=False)
+        workflow.notes(5).mkdir(parents=True, exist_ok=True)
+        (workflow.notes(5) / "review-5.codex").touch()
+        workflow.running("review-5")
+        workflow.running("codex-5")
+    numbers = range(21, 21 + backlog)
+    for number in numbers:
+        if old_markers:
+            workflow.add_worktree(number)
+            workflow.notes(number).mkdir(parents=True, exist_ok=True)
+            (workflow.notes(number) / f"ticket-{number}.codex").touch()
+        else:
+            workflow.add_pull_request(number)
+        (workflow.state / f"body-{number}").write_text(
+            f"Change backend scripts.\n\n## Files\nscripts/example-{number}.py\n"
+        )
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert [n for n in numbers if f"ticket-{n} started" in _decisions(_shadow_log(workflow))] == list(numbers)[:expected]
+    assert not any(workflow.is_running(f"codex-{n}") for n in numbers)
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert [n for n in numbers if workflow.is_running(f"codex-{n}")] == list(numbers)[:expected]
+
+
+def test_shadow_claude_load_wait_does_not_hold_codex(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _loaded(workflow)
+    workflow.add_pull_request(7, draft=False)
+    _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert "ticket-8 started" in _decisions(_shadow_log(workflow))
+    assert not workflow.is_running("codex-8")
+
+
+def test_shadow_claude_restart_overrides_its_old_codex_marker(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    workflow.add_worktree(7)
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    (_notes(workflow) / "worker-program-7").write_text("claude\n")
+    workflow.add_pull_request(8)
+    (workflow.state / "body-8").write_text(
+        "Change backend scripts.\n\n## Files\nscripts/example-8.py\n"
+    )
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    decisions = _decisions(_shadow_log(workflow))
+    assert "ticket-7 started" in decisions
+    assert "ticket-8 started" in decisions
+    assert not workflow.is_running("codex-8")
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert workflow.is_running("ticket-7") and not workflow.is_running("codex-7")
+    assert workflow.is_running("codex-8")
+
+
+def _conflict_review_handback(workflow: Workflow) -> str:
+    from workflow.test_conflict_review import _codex_conflict
+
+    head, _ = _codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([
+        {"body": "<!-- workflow-review round=1 result=passed -->", "commit_id": head},
+    ]))
+    return head
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_shadow_codex_conflict_review_uses_reserve_without_worker_budget(
+    workflow: Workflow, worker: bool,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _conflict_review_handback(workflow)
+    _settings(workflow, codex_workers=3 if worker else 1, codex_review_reserve=1,
+              machine_starts_per_tick=1 if worker else 0)
+    if worker:
+        _draft(workflow, 8, "scripts/example.py", labels=("workflow",),
+               body="Change backend scripts.\n\n## Files\nscripts/example.py\n")
+    _loaded(workflow)
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert not workflow.is_running("codex-7")
+    assert not (_notes(workflow) / "review-7.conflict-reviewer").exists()
+    real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert workflow.is_running("codex-7")
+    assert "review-7 started" in _decisions(_shadow_log(workflow))
+    if worker:
+        assert "ticket-8 started" in _decisions(_shadow_log(workflow))
+        real_tick = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+        assert real_tick.returncode == 0, real_tick.stdout + real_tick.stderr
+        assert workflow.is_running("codex-8")
+
+
+@pytest.mark.parametrize("wait", ["count", "memory", "usual"])
+def test_shadow_codex_conflict_review_keeps_count_memory_and_usual_holds(
+    workflow: Workflow, wait: str,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    head = _conflict_review_handback(workflow)
+    _settings(workflow, codex_workers=0 if wait == "count" else 1,
+              codex_review_reserve=1, machine_starts_per_tick=0)
+    _loaded(workflow)
+    if wait == "memory":
+        workflow.pressure_file.write_text("some avg10=20.00 avg60=20.00 avg300=20.00 total=1\n")
+    elif wait == "usual":
+        (_notes(workflow) / "review-7.usual-reviewer").write_text(head + "\n")
+
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    decisions = _decisions(_shadow_log(workflow))
+    assert "review-7 started" not in decisions
+    reason = {"count": "Codex count full", "memory": "memory is short",
+              "usual": "the processors are overloaded"}[wait]
+    assert any(reason in line for line in decisions)
+    real = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert real.returncode == 75, real.stdout + real.stderr
+    assert reason in real.stdout + real.stderr
+
+
+def test_shadow_uses_the_codex_reserve_for_a_first_handback(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _conflict_review_handback(workflow)
+    scope = _notes(workflow) / "review-7.conflict.json"
+    scope.unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    _loaded(workflow)
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+
+    assert shadow.returncode == 0, shadow.stderr
+    assert not scope.exists()
+    assert "review-7 started" in _decisions(_shadow_log(workflow))
+    real = workflow.run_script("tick", env=env)
+    assert real.returncode == 0, real.stderr
+    assert workflow.is_running("codex-7")
+
+
+@pytest.mark.parametrize("handback", [False, True], ids=["review", "handback"])
+def test_a_codex_reviewer_wait_reaches_wake(workflow: Workflow, handback: bool) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _conflict_review_handback(workflow)
+    if not handback:
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    expected = _hold_machine_start(workflow, "count")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert not workflow.is_running("codex-7")
+    assert any(f"7 waits: the machine ({expected})" in message for message in workflow.sent())
+
+
+def test_shadow_auto_keeps_a_claude_conflict_review_local(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _program, _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+    from workflow.test_usage import _usage_answer
+
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _program(workflow, "claude")
+    _usage_answer(workflow, _ANSWER, "cache")
+    _loaded(workflow)
+    env = {"WORKFLOW_WORKER_PROGRAM": "auto"}
+
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+    real = workflow.run_script("tick", env=env)
+
+    assert shadow.returncode == real.returncode == 0, shadow.stderr + real.stderr
+    assert "the processors are overloaded" in real.stdout + real.stderr
+    assert any("the processors are overloaded" in line for line in _decisions(_shadow_log(workflow)))
+    assert not (_notes(workflow) / "cloud-7").exists()
+
+
+# A selected ticket started by another start: every outcome is reported as started elsewhere.
+
+
+def _fail_launch_confirmation(workflow: Workflow) -> None:
+    """The launch happens, then the process ends before it records the launch."""
+    workflow.fake(
+        "python3",
+        '#!/bin/bash\n'
+        'if [[ $2 == */ticket_starts.py && $3 == confirm-worker-launch ]]; then exit 42; fi\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+    )
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("selection", ["codex", "cloud"])
+def test_an_unconfirmed_manual_launch_is_reported_as_started_elsewhere(
+    workflow: Workflow, selection: str, program: str,
+) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    _usage_answer(workflow, _ANSWER, "cache")
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), selection)
+    assert _labelled(workflow) == ["21"]
+    mark = _notes(workflow) / f"{'machine' if selection == 'codex' else 'cloud'}-pick-21"
+    reservation = mark.read_text()
+    _fail_launch_confirmation(workflow)
+
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+
+    assert manual.returncode == 42, manual.stdout + manual.stderr
+    assert workflow.is_running("codex-21")
+    assert mark.read_text() == reservation
+    workflow.orchestrator("idle")
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": program})
+
+    assert done.returncode == 0, done.stderr
+    assert len(workflow.calls("tmux codex-21 new-session")) == 1
+    [check_in] = workflow.sent()
+    starts = check_in.partition("Ticket starts by the tick: ")[2]
+    # A cloud pick keeps no priority; a machine pick reports its own.
+    assert "21 started elsewhere" + (" (priority medium)" if reservation else "") in starts
+    assert "started 21 (priority medium)" not in starts
+    assert "in the cloud: 21" not in starts
+    assert not mark.exists()
+
+
+@pytest.mark.parametrize("starter", ["manual", "tick"])
+@pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
+def test_a_start_replaces_its_undelivered_launch_wait(
+    workflow: Workflow, reason: str, starter: str,
+) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    expected = _hold_machine_start(workflow, reason)
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    # No orchestrator yet: the wait stays queued for the next check-in.
+    held = workflow.run_script("tick", env={**_at(23), **program})
+    assert held.returncode == 0, held.stderr
+    assert not workflow.is_running("codex-21")
+    assert not workflow.sent()
+
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    workflow.pressure_file.write_text("some avg10=0 avg60=0 avg300=0 total=1\n")
+    if starter == "manual":
+        done = workflow.run("start", "worker", "21", "medium", "codex")
+        assert done.returncode == 0, done.stderr
+    workflow.orchestrator("idle")
+    retried = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert retried.returncode == 0, retried.stderr
+    assert workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    started = "21 started elsewhere" if starter == "manual" else "started 21"
+    assert f"{started} (priority medium)" in check_in
+    assert f"21 waits: the machine ({expected})" not in check_in
+
+
+# Every Codex review path leaves a place reserved for a selected worker.
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("path", ["direct", "review", "handback", "shadow"])
+def test_every_codex_review_path_honors_a_selected_workers_last_place(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    from workflow.test_conflict_review import _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    if path in ("direct", "review"):
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    # Keep the reservation pending even when the tick tries the selected draft first.
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path == "direct":
+            done = workflow.run("start", "review", "7", env={**env, "WORKFLOW_DEFER_START": "1"})
+            assert done.returncode == 75, done.stdout + done.stderr
+            assert "Codex count full (1/1)" in done.stderr
+        elif path == "shadow":
+            done = workflow.run_script("tick", "--shadow", env=env)
+            assert done.returncode == 0, done.stdout + done.stderr
+            decisions = _decisions(_shadow_log(workflow))
+            assert "review-7 started" not in decisions
+            assert any("Codex count full (1/1)" in line for line in decisions), decisions
+        else:
+            done = workflow.run_script("tick", env=env)
+            assert done.returncode == 0, done.stdout + done.stderr
+            assert "Codex count full (1/1)" in done.stdout + done.stderr
+        assert not workflow.is_running("codex-7")
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+    selected = workflow.run("start", "worker", "21", "medium", "codex",
+                            env={**env, "WORKFLOW_DEFER_START": "1"})
+    assert selected.returncode == 0, selected.stderr
+    assert workflow.is_running("codex-21")
+
+
+def test_a_confirmed_launch_keeps_its_starter_after_a_later_elsewhere_check(
+    workflow: Workflow,
+) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    # The tick confirmed its own launch; a later tick's check then found the worker started.
+    (notes / "machine-pick-21").write_text(
+        json.dumps({"lines": ["started 21 (priority medium)"]}) + "\n"
+    )
+    results = workflow.root / "worker-launches"
+    results.write_text("21\telsewhere\tcloud-21 is already recorded\n")
+
+    done = subprocess.run(
+        [sys.executable, "-B", str(workflow.script.parent / "ticket_starts.py"),
+         "worker-launches", str(workflow.repo), str(results)],
+        cwd=workflow.repo, env=workflow.env, capture_output=True, text=True, check=False,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    told = [line for event in sorted((notes / "ticket-starts.pending").glob("*.json"))
+            for line in json.loads(event.read_text())["lines"]]
+    assert told == ["started 21 (priority medium)"]
+    assert not (notes / "machine-pick-21").exists()
+
+
+@pytest.mark.parametrize("later", ["21 started elsewhere (start in progress)",
+                                   "21 started elsewhere (priority medium)",
+                                   "started 1 in the cloud: 21 (priority medium)",
+                                   "started 21 (priority medium)"])
+def test_only_a_completed_start_replaces_a_queued_wait(workflow: Workflow, later: str) -> None:
+    pending = _notes(workflow) / "ticket-starts.pending"
+    pending.mkdir(parents=True)
+    wait = "21 waits: the machine (memory is short)"
+    (pending / "1000-1.json").write_text(json.dumps({"lines": [wait]}) + "\n")
+    (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("wake", env=_at(23))
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert later in check_in
+    assert (wait in check_in) == later.endswith("(start in progress)")
+
+
+def test_a_pick_already_in_the_cloud_holds_no_codex_review_place(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    (notes / "cloud-21").write_text(json.dumps({
+        "url": _URL, "started_at": _start_now(), "status": "working",
+        "last_comment_id": 0, "last_comment_at": None, "life_at": _start_now(),
+    }) + "\n")
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_a_selected_worker_held_behind_a_memory_wait_names_its_wait(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    _loaded(workflow)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    expected = _hold_machine_start(workflow, "memory")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert not workflow.is_running("codex-21") and not workflow.is_running("codex-22")
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+    assert f"22 waits: the machine ({expected})" in check_in
+
+
+def test_a_running_selected_worker_names_no_memory_wait(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    _loaded(workflow)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    _fail_launch_confirmation(workflow)
+    manual = workflow.run("start", "worker", "22", "medium", "codex")
+    assert manual.returncode == 42, manual.stdout + manual.stderr
+    assert workflow.is_running("codex-22")
+    expected = _hold_machine_start(workflow, "memory")
+    workflow.orchestrator("idle")
+
+    # The manual start still holds its lock, so the tick cannot publish its launch yet.
+    with (_notes(workflow) / "start-22.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+    assert "22 waits:" not in check_in
+
+
+def test_a_pick_recorded_in_the_cloud_is_no_reservation_of_its_own(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    notes = _notes(workflow)
+    notes.mkdir(parents=True, exist_ok=True)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+        (notes / f"machine-pick-{number}").write_text("medium\n")
+    (notes / "cloud-21").write_text(json.dumps({
+        "url": _URL, "started_at": _start_now(), "status": "working",
+        "last_comment_id": 0, "last_comment_at": None, "life_at": _start_now(),
+    }) + "\n")
+
+    room = workflow.run("room", "codex", "--launch", "21")
+
+    assert room.returncode == 1, room.stdout + room.stderr
+    assert "Codex count full (1/1)" in room.stdout
+
+
+# Picks hold only the worker places they could launch into: a shrunk ceiling never lets
+# stranded picks take the places kept for reviews.
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("path", ["direct", "review", "handback", "shadow"])
+def test_every_codex_review_path_keeps_its_reserve_from_picks_stranded_by_a_shrunk_ceiling(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    from workflow.test_conflict_review import _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    if path in ("direct", "review"):
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    # The owner lowers the count: the only place left is the review's.
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    if path == "direct":
+        done = workflow.run("start", "review", "7", env={**env, "WORKFLOW_DEFER_START": "1"})
+        assert done.returncode == 0, done.stdout + done.stderr
+    elif path == "shadow":
+        done = workflow.run_script("tick", "--shadow", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        decisions = _decisions(_shadow_log(workflow))
+        assert any("review-7 started" in line for line in decisions), decisions
+    else:
+        done = workflow.run_script("tick", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+    if path != "shadow":
+        assert workflow.is_running("codex-7"), done.stdout + done.stderr
+        assert not workflow.is_running("codex-21")
+    if program == "codex":
+        # Auto may move the stranded pick to the cloud; Codex keeps it for the machine.
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+
+def test_stranded_picks_hold_only_the_worker_places_left(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    # Two picks, one worker place left: they hold it, and the review keeps its own place.
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    occupied = workflow.run("codex-worker-occupancy", "23")
+    assert occupied.returncode == 0, occupied.stderr
+    assert occupied.stdout.strip() == "1"
+    refused = workflow.run("room", "codex", "--worker", "23")
+    assert refused.returncode != 0
+    assert "Codex review reserve (1 places of 2)" in refused.stdout
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    # The running review does not shrink what the picks hold: no second review takes it.
+    room = workflow.run("room", "codex", "--review")
+    assert room.returncode != 0
+    assert "Codex count full (2/2)" in room.stdout
+
+
+def _running_codex_review(workflow: Workflow, number: int) -> None:
+    workflow.running(f"codex-{number}")
+    folder = workflow.repo / ".claude" / "worktrees" / f"ticket-{number}" / ".local" / "workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"review-{number}.codex").touch()
+
+
+def test_running_reviews_do_not_free_the_places_picks_hold(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    assert workflow.run("room", "codex", "--review").returncode == 0
+
+    # One review takes the reserve. The ceiling is unchanged, and the two picks keep their two
+    # places: no second review takes one, and the selected worker still launches.
+    _running_codex_review(workflow, 31)
+    room = workflow.run("room", "codex", "--review")
+    assert room.returncode != 0
+    assert "Codex count full (3/3)" in room.stdout
+    assert workflow.run("room", "codex", "--worker", "21").returncode == 0
+
+
+def test_the_pick_names_the_same_wait_as_the_session_for_stranded_picks(
+    workflow: Workflow,
+) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 23, "scripts/example-23.py")
+
+    printed = _pick(workflow, _start_now() + 600, "codex")
+
+    reason = "Codex review reserve (1 places of 2)"
+    assert f"23 waits: {reason}" in printed
+    assert reason in workflow.run("room", "codex", "--worker", "23").stdout
+    told = [line for event in sorted((notes / "ticket-starts.pending").glob("*.json"))
+            for line in json.loads(event.read_text())["lines"]]
+    assert f"23 waits: the machine ({reason})" in told
+    assert not any("Codex count full" in line for line in told), told
+
+
+@pytest.mark.parametrize("later", ["started 21 (priority medium)",
+                                   "21 started elsewhere (priority medium)",
+                                   "21 waits: the machine (memory is short)",
+                                   "started 2 in the cloud: 20 (priority low), 21 (priority medium)",
+                                   "21 started elsewhere (start in progress)"])
+def test_a_later_line_for_the_ticket_replaces_a_queued_start_in_progress(
+    workflow: Workflow, later: str,
+) -> None:
+    pending = _notes(workflow) / "ticket-starts.pending"
+    pending.mkdir(parents=True)
+    provisional = "21 started elsewhere (start in progress)"
+    other = "22 started elsewhere (start in progress)"
+    (pending / "1000-1.json").write_text(json.dumps({"lines": [provisional, other]}) + "\n")
+    (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("wake", env=_at(23))
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert check_in.count("21 started elsewhere (start in progress)") == int(later == provisional)
+    assert later in check_in
+    assert other in check_in

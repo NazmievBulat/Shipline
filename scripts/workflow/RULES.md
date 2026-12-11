@@ -483,11 +483,18 @@ limit shown, text already in the box) is logged once and never tried again in th
 Claude in the cloud first and on the machine only when the cloud is full. `claude`, `codex`
 and `cloud` keep their meaning. Under `auto` a draft goes:
 
-- with no screen changes (Codex's screen check), to Codex while fewer than `codex_workers` of
-  `shipline.json` (8 by default) Codex workers run, else to the cloud while it has room, else
-  it waits for the next tick;
+- with no screen changes (Codex's screen check), to Codex while a worker place remains within
+  `codex_workers` after accounting for `codex_review_reserve`, else to the cloud while it has
+  room, else it waits for the next tick;
 - with screen changes, to the cloud while it has room, else to local Claude within the
   machine's memory and load limits.
+
+Codex worker starts leave `codex_review_reserve` of the `codex_workers` places free for
+reviews (2 of 8 by default), counting running Codex reviews too. They use free memory and
+session count, without a load ceiling or time spacing. Every machine session, Claude and
+Codex alike, runs in its own scope with its existing memory limits and the CPU quota
+`session_cpu_percent` of `shipline.json` (400 by default, four processors); the command runs
+only after the scope confirms both limits. Cloud sessions' pacing is unchanged.
 
 An independent review starts in the cloud while it has room, else as local Claude. Ready pull
 requests come before drafts in a tick, so a review takes a free cloud place before a new build.
@@ -552,8 +559,8 @@ program alone; so is Codex's when either source names a reset more than 8 days a
 window has.
 
 - Claude tight, Codex not: a draft with no screen changes, and its fix round, goes to Codex
-  while fewer than `codex_workers` run, else it waits. Screen work waits for Claude: the screen
-  exclusions keep it there, and the next ticket's label goes only to one with no screen work.
+  while a worker place remains within `codex_workers` after allowing for `codex_review_reserve`.
+  Screen work waits for Claude, and the next ticket's label goes only to one with no screen work.
   An independent review, a hand-back's reviewer among them, waits for Claude too.
 - Codex tight, Claude not: a draft with no screen changes goes to Claude, the cloud first, as
   screen work does.
@@ -1211,8 +1218,12 @@ The orchestrator session does what needs judgment:
   (`hot_paths`) also waits while another ticket matching the same one runs, a pull request
   waiting in the merge train counting as running then, with or without a session; the wake
   says so as `<N> waits: hot path <path> with <M>`. It gets the label `workflow`,
-  and the worker starts as for any labelled draft. A start on the machine goes at most one a
-  tick, and only when memory and the load have been under the ceilings of `session start` for
+  and the worker starts as for any labelled draft. Codex starts on the machine use free memory
+  and `codex_workers`, leaving `codex_review_reserve` places for reviews, and go up to
+  `machine_starts_per_tick` a tick (4 by default), without load or time spacing. Selected
+  workers hold their places until they launch; the wake names count full, memory or reserve
+  when they wait. Local Claude goes at most one a tick, and only when memory and the load
+  have been under the ceilings of `session start` for
   10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
   the check-in rule below). A start that goes to the cloud (under `cloud`, or under `auto`
   while the cloud has room, by the same routing as the worker start) waits for none of the

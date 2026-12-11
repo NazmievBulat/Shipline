@@ -1791,7 +1791,7 @@ def test_a_session_on_a_prompt_the_limit_at_work_or_a_bridge_gets_no_reply(
         )
     elif case == "usage limit":
         workflow.screen(
-            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm\n" + _OWNER_BOX,
+            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm (UTC)\n" + _OWNER_BOX,
             "ticket-7",
         )
     elif case == "busy":
@@ -1950,7 +1950,8 @@ def test_tick_counts_unknown_main_once_per_tick(workflow: Workflow) -> None:
 
 
 @pytest.mark.parametrize(
-    "failure", ["launch", "setup", "configuration", "main", "poll", "limits", "priority"],
+    "failure",
+    ["launch", "setup", "setup-tempfail", "configuration", "main", "poll", "limits", "priority"],
 )
 def test_tick_alert_reports_the_failed_start_step_after_successful_output(
     workflow: Workflow, failure: str,
@@ -1977,12 +1978,13 @@ def test_tick_alert_reports_the_failed_start_step_after_successful_output(
             f'  echo "{error}" >&2\n  echo "launch details" >&2\n  exit 1\nfi\n'
             'exec "$(dirname "$0")/tmux-before-failure" "$@"\n',
         )
-    elif failure == "setup":
+    elif failure in {"setup", "setup-tempfail"}:
         error = "cannot install worktree dependencies"
+        status = 75 if failure == "setup-tempfail" else 19
         workflow.fake(
             "worktree-setup",
             f'#!/bin/bash\necho "setup progress"\necho "{error}" >&2\n'
-            'echo "setup details" >&2\nexit 19\n',
+            f'echo "setup details" >&2\nexit {status}\n',
         )
     elif failure == "configuration":
         error = "WORKFLOW_LOAD_PER_PROCESSOR is 'invalid', not a number above 0"
@@ -2004,7 +2006,7 @@ def test_tick_alert_reports_the_failed_start_step_after_successful_output(
     else:
         error = (
             "ticket-7 was not started: its scope does not hold its memory limits of "
-            "8 GB and 4 GB of swap (memory.max max, memory.swap.max max)"
+            "8 GB and 4 GB of swap and CPU quota of 400% (memory.max max, memory.swap.max max)"
         )
         (workflow.state / "limits-not-set-ticket-7").write_text(
             "memory.max max, memory.swap.max max\n"

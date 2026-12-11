@@ -42,6 +42,7 @@
   "cloud_sessions": 20,
   "cloud_starts_per_tick": 6,
   "cloud_wake_after_minutes": 45,
+  "codex_review_reserve": 2,
   "codex_workers": 8,
   "commands": {
     "advisory_watch": "tools/shipline/advisory-watch",
@@ -130,6 +131,7 @@
     },
     "workflow": "shipline"
   },
+  "machine_starts_per_tick": 4,
   "machines": [
     {
       "name": "this machine"
@@ -189,6 +191,7 @@
     "planner_label": "example-app-home-planner",
     "prefix": "example-app"
   },
+  "session_cpu_percent": 400,
   "session_prefix": "exampleapp",
   "state_folder": ".local/shipline",
   "ticket_repository": "example-org/example-tool",

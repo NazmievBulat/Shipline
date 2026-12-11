@@ -3,6 +3,7 @@
     conflict_review.py sentence <folder> <N>    the sentence the fresh reviewer starts with
     conflict_review.py reviewer <folder> <N>    its effort and model, `high opus` as usual
     conflict_review.py program <folder> <N>     its recorded program and explicit Codex model
+    conflict_review.py preview-program <folder> <N> [--cloud|head]  its program, without record writes
     conflict_review.py full-review <folder> <N> <head>    keep this head with Claude
     conflict_review.py request-panel <folder> <N> <full>    queue the kept head for the tick
     conflict_review.py run-panel <folder> <N> <head>    the tick's detached runner
@@ -23,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -79,24 +81,26 @@ class Scope:
         path = cls.path(folder, number)
         if not path.exists():
             return None
-        scope = cls(**json.loads(path.read_text()))
+        return cls(**json.loads(path.read_text())).checked()
+
+    def checked(self) -> Scope:
         if (
-            not isinstance(scope.head, str)
-            or not _SHA.fullmatch(scope.head)
-            or not isinstance(scope.main, str)
-            or not _SHA.fullmatch(scope.main)
-            or not isinstance(scope.files, list)
-            or not scope.files
+            not isinstance(self.head, str)
+            or not _SHA.fullmatch(self.head)
+            or not isinstance(self.main, str)
+            or not _SHA.fullmatch(self.main)
+            or not isinstance(self.files, list)
+            or not self.files
             or any(
                 not isinstance(file, str)
                 or not _PATH.fullmatch(file)
                 or file.startswith(("-", "/"))
                 or ".." in file.split("/")
-                for file in scope.files
+                for file in self.files
             )
         ):
             raise ValueError("invalid conflict review scope")
-        return scope
+        return self
 
     def automatic(self, root: Path) -> str:
         """The tree of the automatic merge, its conflicts written in it with their markers."""
@@ -206,16 +210,9 @@ class Scope:
         )
 
 
-def prepare(
-    folder: Path,
-    number: str,
-    root: Path,
-    request: dict[str, Any],
-    published_head: str,
-    reviews: list[dict[str, Any]],
-) -> None:
-    path = Scope.path(folder, number)
-    path.unlink(missing_ok=True)
+def _handback_scope(
+    root: Path, request: dict[str, Any], published_head: str, reviews: list[dict[str, Any]]
+) -> Scope | None:
     head = request.get("head", "")
     if (
         "non-mechanical conflict in " not in request.get("reason", "")
@@ -224,16 +221,24 @@ def prepare(
         # An unreadable worktree must not keep the reviewer from starting at all.
         or _git(root, "rev-parse", "HEAD", check=False).strip() != head
     ):
-        return
+        return None
     main = _git(root, "rev-parse", "--verify", "MERGE_HEAD", check=False).strip()
     files = _git(root, "diff", "--name-only", "--diff-filter=U", "-z", check=False).split("\0")
     files = sorted(filter(None, files))
-    if _SHA.fullmatch(main) and files:
-        write_json(path, asdict(Scope(head, main, files)))
-        try:
-            Scope.read(folder, number)
-        except ValueError:
-            path.unlink()  # Unusual path names use the full review sentence.
+    try:
+        return Scope(head, main, files).checked()
+    except ValueError:
+        return None  # Unusual path names use the full review sentence.
+
+
+def prepare(
+    folder: Path, number: str, root: Path, request: dict[str, Any], published_head: str,
+    reviews: list[dict[str, Any]],
+) -> None:
+    path = Scope.path(folder, number)
+    path.unlink(missing_ok=True)
+    if scope := _handback_scope(root, request, published_head, reviews):
+        write_json(path, asdict(scope))
 
 
 def _holds(folder: Path, number: str, scope: Scope) -> bool:
@@ -250,20 +255,26 @@ def _worktree(folder: Path, number: str) -> Path:
     return workflow_config.current().checkout_of(folder) / ".claude/worktrees" / f"ticket-{number}"
 
 
-def reviewer(folder: Path, number: str) -> tuple[str, str]:
-    """The effort and model of the fresh reviewer of pull request N, noted for the gate."""
+def _reviewer_choice(
+    folder: Path, number: str, handback: tuple[str, list[dict[str, Any]]] | None = None
+) -> tuple[tuple[str, str], str, Scope | None, bool]:
+    """Choose the next reviewer without changing the gate's records."""
     named = workflow_config.current().conflict_review
-    record = folder / f"review-{number}.conflict-reviewer"
     usual = folder / f"review-{number}.usual-reviewer"
     chosen, scope, program = USUAL, None, "claude"
+    clear_usual = False
     try:
         root = _worktree(folder, number)
         head = _git(root, "rev-parse", "HEAD").strip()
         # The gate sent this head to the usual reviewer: it stays there until the head moves.
-        if usual.exists() and usual.read_text().strip() != head:
-            usual.unlink()
-        if named is not None and not usual.exists():
-            scope = Scope.read(folder, number)
+        usual_holds = usual.exists() and usual.read_text().strip() == head
+        clear_usual = usual.exists() and not usual_holds
+        if named is not None and not usual_holds:
+            if handback is None:
+                scope = Scope.read(folder, number)
+            else:
+                request = json.loads((folder / f"merge-review-{number}").read_text())
+                scope = _handback_scope(root, request, *handback)
             if scope and _holds(folder, number, scope):
                 lines, outside = scope.size(root, head)
                 if not outside and (
@@ -274,6 +285,59 @@ def reviewer(folder: Path, number: str) -> tuple[str, str]:
     except ValueError, TypeError, OSError, subprocess.SubprocessError, CommandTimeout:
         # A conflict that cannot be measured gets the usual reviewer.
         chosen, program = USUAL, "claude"
+    return chosen, program, scope, clear_usual
+
+
+def preview_program(
+    folder: Path, number: str, handback: tuple[str, list[dict[str, Any]]] | None,
+    cloud: bool = False,
+) -> str:
+    if cloud:
+        try:
+            scope = Scope.read(folder, number)
+            if scope is None or not _holds(folder, number, scope):
+                return "cloud"
+        except (OSError, ValueError, TypeError, CommandTimeout):
+            return "cloud"
+    if workflow_config.current().conflict_review is None:
+        return "claude"
+    try:
+        original = _git(
+            _worktree(folder, number), "rev-parse", "--path-format=absolute", "--git-path", "objects"
+        ).strip()
+    except (OSError, ValueError, CommandTimeout):
+        return "claude"
+    # merge-tree writes a synthetic tree. The tree and subsequent reads use a private
+    # object store while retaining read access to the real commits and blobs.
+    tick_folder = os.environ.get("WORKFLOW_TRAIN_TICK")
+    with tempfile.TemporaryDirectory(prefix="shipline-review-", dir=tick_folder) as objects:
+        previous = {key: os.environ.get(key) for key in (
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        )}
+        alternates = [json.dumps(original, ensure_ascii=False)]
+        if earlier := previous["GIT_ALTERNATE_OBJECT_DIRECTORIES"]:
+            alternates.append(earlier)
+        try:
+            os.environ["GIT_OBJECT_DIRECTORY"] = objects
+            os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(alternates)
+            return _reviewer_choice(folder, number, handback)[1]
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+def reviewer(folder: Path, number: str) -> tuple[str, str]:
+    """The effort and model of the fresh reviewer of pull request N, noted for the gate."""
+    chosen, program, scope, clear_usual = _reviewer_choice(folder, number)
+    if clear_usual:
+        try:
+            (folder / f"review-{number}.usual-reviewer").unlink(missing_ok=True)
+        except OSError:
+            chosen, program = USUAL, "claude"
+    record = folder / f"review-{number}.conflict-reviewer"
     if (chosen == USUAL and program == "claude") or scope is None:
         record.unlink(missing_ok=True)
     else:
@@ -484,6 +548,10 @@ def main() -> None:
         sys.stdout.write(" ".join(reviewer(folder, number)) + "\n")
     elif action == "program":
         sys.stdout.write(program(folder, number) + "\n")
+    elif action == "preview-program":
+        option = sys.argv[4] if len(sys.argv) > 4 else ""
+        handback = (option, json.load(sys.stdin)) if option and option != "--cloud" else None
+        sys.stdout.write(preview_program(folder, number, handback, cloud=option == "--cloud") + "\n")
     elif action == "full-review":
         full_review(folder, number, sys.argv[4])
     elif action == "request-panel":

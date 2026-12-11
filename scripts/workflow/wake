@@ -504,12 +504,77 @@ start_files=()
 start_lines=()
 if [[ -d $starts ]]; then
   while IFS= read -r -d '' event; do
-    if lines=$(jq -er '.lines | map(strings) | select(length > 0) | join("; ")' "$event"); then
+    if lines=$(jq -er '.lines | map(strings) | select(length > 0) | join("\n")' "$event"); then
       start_files+=("$event")
-      start_lines+=("$lines")
+      while IFS= read -r line; do
+        # Older picks queued a start notice before launching the reserved worker.
+        if [[ $line =~ ^started\ ([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+          mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]}
+          retired=$main/$SHIPLINE_STATE_FOLDER/retired-machine-pick-${BASH_REMATCH[1]}
+          if [[ ( -f $mark && ! -s $mark ) || ( -f $retired && ! $event -nt $retired ) ]]; then
+            continue
+          fi
+        elif [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+          IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+          cloud_remaining=()
+          for cloud_ticket in "${cloud_selected[@]}"; do
+            cloud_ticket=${cloud_ticket# }
+            if [[ $cloud_ticket =~ ^([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+              mark=$main/$SHIPLINE_STATE_FOLDER/cloud-pick-${BASH_REMATCH[1]}
+              retired=$main/$SHIPLINE_STATE_FOLDER/retired-cloud-pick-${BASH_REMATCH[1]}
+              # A manual completion supersedes this pick even while its own notice is pending.
+              if [[ -s $mark || ( -f $retired && ! $event -nt $retired ) ]]; then
+                continue
+              fi
+            fi
+            cloud_remaining+=("$cloud_ticket")
+          done
+          ((${#cloud_remaining[@]})) || continue
+          if ((${#cloud_remaining[@]} != ${#cloud_selected[@]})); then
+            cloud_joined=$(printf '%s, ' "${cloud_remaining[@]}")
+            line="started ${#cloud_remaining[@]} in the cloud: ${cloud_joined%, }"
+          fi
+        fi
+        start_lines+=("$line")
+      done <<<"$lines"
     fi
   done < <(find "$starts" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
 fi
+# A ticket's start, by the tick, in the cloud or elsewhere, replaces the waits queued for it
+# before. A start still in progress replaces nothing: it may wait too. It is itself provisional:
+# any later line for the ticket, a start or a wait, says what became of it and replaces it.
+declare -A started_later=() told_later=()
+kept_lines=()
+for ((index = ${#start_lines[@]} - 1; index >= 0; index--)); do
+  line=${start_lines[index]}
+  if [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+    IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+    for cloud_ticket in "${cloud_selected[@]}"; do
+      if [[ ${cloud_ticket# } =~ ^([0-9]+)\ \(priority\  ]]; then
+        started_later[${BASH_REMATCH[1]}]=1
+        told_later[${BASH_REMATCH[1]}]=1
+      fi
+    done
+    kept_lines=("$line" "${kept_lines[@]}")
+    continue
+  fi
+  if [[ $line =~ ^([0-9]+)\ waits:\  && -n ${started_later[${BASH_REMATCH[1]}]:-} ]]; then
+    continue
+  fi
+  if [[ $line =~ ^([0-9]+)\ started\ elsewhere\ \(start\ in\ progress\)$ &&
+        -n ${told_later[${BASH_REMATCH[1]}]:-} ]]; then
+    continue
+  fi
+  if [[ $line =~ ^started\ ([0-9]+)\ \(priority\  ||
+        ( $line =~ ^([0-9]+)\ started\ elsewhere && $line != *'(start in progress)' ) ]]; then
+    started_later[${BASH_REMATCH[1]}]=1
+  fi
+  if [[ $line =~ ^started\ ([0-9]+)\ \(priority\  || $line =~ ^([0-9]+)\ (started\ elsewhere|waits:) ]]; then
+    told_later[${BASH_REMATCH[1]}]=1
+  fi
+  kept_lines=("$line" "${kept_lines[@]}")
+done
+start_lines=("${kept_lines[@]}")
 decision_held=()
 decision_events=()
 decision_cursor=""
@@ -1203,7 +1268,7 @@ if ((${#resent[@]} == 0 && ${#handback_files[@]} == 0 && ${#cloud_files[@]} == 0
     exit "$failed"
   fi
   if [[ -r $TOLD && $(<"$TOLD") == "$seen" ]] &&
-      ((${#start_files[@]} == 0 && ${#metrics_files[@]} == 0 && ${#balance_files[@]} == 0 &&
+      ((${#start_lines[@]} == 0 && ${#metrics_files[@]} == 0 && ${#balance_files[@]} == 0 &&
         ${#fast_lane_files[@]} == 0 &&
         ${#decision_events[@]} == 0 && ${#stalled_lines[@]} == 0)) && [[ -z $saved_line ]]; then
     log "  nothing changed since the last check-in; $name not told"
