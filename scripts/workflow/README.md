@@ -170,6 +170,9 @@ Independent reviewers stay local, except under `auto`.
 
 Under `auto`, a draft with no screen changes goes to Codex while worker places remain
 within `codex_workers` after allowing for `codex_review_reserve`, then to the cloud.
+A Codex worker the tick selects holds its place until it launches: no other start, worker
+or review, takes it. When another start launches a selected worker, the wake names it as
+started elsewhere, in place of any wait it named for that ticket before.
 Screen work goes to the cloud, then to local Claude within the memory and load limits.
 An independent review starts in the cloud while it has room, before any new build,
 and otherwise locally. The cloud's room is measured: its ceiling starts at

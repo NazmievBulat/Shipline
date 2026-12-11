@@ -718,6 +718,11 @@ def machine_pick_lock(notes: Path, number: str) -> AbstractContextManager[bool]:
     return start_lock(notes / f"start-{number}.lock")
 
 
+def launch_origin(mark: Path) -> Path:
+    """The note a start other than the tick leaves just before it launches a picked worker."""
+    return mark.with_name(f"launch-elsewhere-{mark.name.rpartition('-')[2]}")
+
+
 def confirm_worker_launch(mark: Path, number: str, contents: str, elsewhere: bool = False) -> str:
     started = f"started {number}"
     confirmed = contents.startswith("{")
@@ -742,6 +747,7 @@ def publish_worker_launch(
     notes: Path, mark: Path, number: str, contents: str, elsewhere: bool = False,
 ) -> None:
     line = confirm_worker_launch(mark, number, contents, elsewhere)
+    launch_origin(mark).unlink(missing_ok=True)
     if not line:
         mark.unlink(missing_ok=True)
         return
@@ -766,10 +772,10 @@ def worker_launches(notes: Path, results: Path) -> None:
         if len(fields) == 3 and re.fullmatch(r"[0-9]+", fields[0]):
             number, outcome, reason = fields
             outcomes[number] = outcome, reason
-    machine_marks = sorted(notes.glob("machine-pick-*"))
+    marks = sorted(notes.glob("machine-pick-*")) + sorted(notes.glob("cloud-pick-*"))
     # Recover a live launch or a confirmed notice left at its original path by a failed rename.
-    running = running_numbers("ticket") if machine_marks else set()
-    for mark in machine_marks + sorted(notes.glob("cloud-pick-*")):
+    running = running_numbers("ticket") if marks else set()
+    for mark in marks:
         kind = re.fullmatch(r"(machine|cloud)-pick-([0-9]+)", mark.name)
         if not kind:
             continue
@@ -783,12 +789,16 @@ def worker_launches(notes: Path, results: Path) -> None:
                 continue
             outcome, _ = outcomes.get(number, ("", ""))
             if not contents.startswith("{"):
-                if source == "cloud":
-                    continue  # Only manual completions add a launch record to a cloud pick.
                 if outcome != "started" and (
                     number not in running or number not in running_numbers("ticket", live=True)
                 ):
                     continue  # The native session may have ended before we obtained the lock.
+                # A live worker this tick did not launch, whose start ended before its launch
+                # record, was launched by the start that noted itself before launching.
+                if outcome != "started" and launch_origin(mark).is_file():
+                    outcome = "elsewhere"
+                if source == "cloud" and not outcome.startswith("elsewhere"):
+                    continue  # Only another start adds a machine launch to a cloud pick.
             publish_worker_launch(notes, mark, number, contents, outcome.startswith("elsewhere"))
             outcomes.pop(number, None)
     lines: dict[str, str] = {}
@@ -1048,12 +1058,14 @@ def pending_cloud_starts(
             if waiting:
                 pending += 1
             else:
+                launch_origin(mark).unlink(missing_ok=True)
                 mark.unlink(missing_ok=True)
     return pending
 
 
 def retire_machine_pick(mark: Path) -> None:
     """Keep a cutoff for older notices that reported an empty reservation as a start."""
+    launch_origin(mark).unlink(missing_ok=True)
     try:
         if mark.stat().st_size:
             mark.unlink()

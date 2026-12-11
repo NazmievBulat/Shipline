@@ -770,6 +770,18 @@ record_review_start() {
     "$main/$SHIPLINE_STATE_FOLDER/$name.lost-nudged-"*
 }
 
+# Who launches a selected worker, noted under its start lock just before the launch. A tick
+# that later finds the worker running without its launch record then knows whether another
+# start launched it.
+note_worker_origin() {
+  local number=$1 notes=$main/$SHIPLINE_STATE_FOLDER
+  if [[ -n ${WORKFLOW_TRAIN_TICK:-} ]]; then
+    rm -f -- "$notes/launch-elsewhere-$number"
+  elif [[ -f $notes/machine-pick-$number || -f $notes/cloud-pick-$number ]]; then
+    touch "$notes/launch-elsewhere-$number"
+  fi
+}
+
 record_worker_launch() {
   local number=$1
   local notes=$main/$SHIPLINE_STATE_FOLDER
@@ -909,6 +921,7 @@ cmd_start() {
     effort=$(bash "$script_dir/review-effort" "$number") || effort=high
     [[ $effort == medium ]] || effort=high
   fi
+  [[ $kind != worker ]] || note_worker_origin "$number"
   if [[ $model == codex ]]; then
     start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model"
     if [[ $kind == worker && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
@@ -963,9 +976,10 @@ codex_batch_full() {
   [[ ! $starts =~ ^[0-9]+$ ]] || ((starts >= SHIPLINE_MACHINE_STARTS_PER_TICK))
 }
 
-# Read the live count. For a named worker without a reservation, pending picks
-# hold places too. Reserved workers can use available worker places even after
-# the ceiling shrinks. Reviews and general room probes read only the live count.
+# Read the live count. For a review, or a named worker without a reservation,
+# pending picks hold places too: a place reserved for one ticket goes to no
+# other start. Reserved workers can use available worker places even after the
+# ceiling shrinks. General room probes read only the live count.
 codex_occupancy() (
   local kind=$1 number=${2:-} count=0 name ticket simulated mark
   local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
@@ -990,7 +1004,8 @@ codex_occupancy() (
     fi
   )
   local notes=$main/$SHIPLINE_STATE_FOLDER
-  if [[ $kind == worker && -n $number ]] && ! codex_pick_pending "$notes/machine-pick-$number"; then
+  if [[ $kind == review ]] ||
+      { [[ $kind == worker && -n $number ]] && ! codex_pick_pending "$notes/machine-pick-$number"; }; then
     shopt -s nullglob
     for mark in "$notes"/machine-pick-[0-9]*; do
       ticket=${mark##*-}

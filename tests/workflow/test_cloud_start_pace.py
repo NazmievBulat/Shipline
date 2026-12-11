@@ -1861,3 +1861,134 @@ def test_shadow_auto_keeps_a_claude_conflict_review_local(workflow: Workflow) ->
     assert "the processors are overloaded" in real.stdout + real.stderr
     assert any("the processors are overloaded" in line for line in _decisions(_shadow_log(workflow)))
     assert not (_notes(workflow) / "cloud-7").exists()
+
+
+# A selected ticket started by another start: every outcome is reported as started elsewhere.
+
+
+def _fail_launch_confirmation(workflow: Workflow) -> None:
+    """The launch happens, then the process ends before it records the launch."""
+    workflow.fake(
+        "python3",
+        '#!/bin/bash\n'
+        'if [[ $2 == */ticket_starts.py && $3 == confirm-worker-launch ]]; then exit 42; fi\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+    )
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("selection", ["codex", "cloud"])
+def test_an_unconfirmed_manual_launch_is_reported_as_started_elsewhere(
+    workflow: Workflow, selection: str, program: str,
+) -> None:
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    _usage_answer(workflow, _ANSWER, "cache")
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), selection)
+    assert _labelled(workflow) == ["21"]
+    mark = _notes(workflow) / f"{'machine' if selection == 'codex' else 'cloud'}-pick-21"
+    reservation = mark.read_text()
+    _fail_launch_confirmation(workflow)
+
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+
+    assert manual.returncode == 42, manual.stdout + manual.stderr
+    assert workflow.is_running("codex-21")
+    assert mark.read_text() == reservation
+    workflow.orchestrator("idle")
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": program})
+
+    assert done.returncode == 0, done.stderr
+    assert len(workflow.calls("tmux codex-21 new-session")) == 1
+    [check_in] = workflow.sent()
+    starts = check_in.partition("Ticket starts by the tick: ")[2]
+    # A cloud pick keeps no priority; a machine pick reports its own.
+    assert "21 started elsewhere" + (" (priority medium)" if reservation else "") in starts
+    assert "started 21 (priority medium)" not in starts
+    assert "in the cloud: 21" not in starts
+    assert not mark.exists()
+
+
+@pytest.mark.parametrize("starter", ["manual", "tick"])
+@pytest.mark.parametrize("reason", ["count", "reserve", "memory"])
+def test_a_start_replaces_its_undelivered_launch_wait(
+    workflow: Workflow, reason: str, starter: str,
+) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21"]
+    expected = _hold_machine_start(workflow, reason)
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    # No orchestrator yet: the wait stays queued for the next check-in.
+    held = workflow.run_script("tick", env={**_at(23), **program})
+    assert held.returncode == 0, held.stderr
+    assert not workflow.is_running("codex-21")
+    assert not workflow.sent()
+
+    _settings(workflow, codex_workers=4, codex_review_reserve=1)
+    workflow.pressure_file.write_text("some avg10=0 avg60=0 avg300=0 total=1\n")
+    if starter == "manual":
+        done = workflow.run("start", "worker", "21", "medium", "codex")
+        assert done.returncode == 0, done.stderr
+    workflow.orchestrator("idle")
+    retried = workflow.run_script("tick", env={**_at(23, 30), **program})
+
+    assert retried.returncode == 0, retried.stderr
+    assert workflow.is_running("codex-21")
+    [check_in] = workflow.sent()
+    started = "21 started elsewhere" if starter == "manual" else "started 21"
+    assert f"{started} (priority medium)" in check_in
+    assert f"21 waits: the machine ({expected})" not in check_in
+
+
+# Every Codex review path leaves a place reserved for a selected worker.
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("path", ["direct", "review", "handback", "shadow"])
+def test_every_codex_review_path_honors_a_selected_workers_last_place(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    from workflow.test_conflict_review import _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    if path in ("direct", "review"):
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    # Keep the reservation pending even when the tick tries the selected draft first.
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path == "direct":
+            done = workflow.run("start", "review", "7", env={**env, "WORKFLOW_DEFER_START": "1"})
+            assert done.returncode == 75, done.stdout + done.stderr
+            assert "Codex count full (1/1)" in done.stderr
+        elif path == "shadow":
+            done = workflow.run_script("tick", "--shadow", env=env)
+            assert done.returncode == 0, done.stdout + done.stderr
+            decisions = _decisions(_shadow_log(workflow))
+            assert "review-7 started" not in decisions
+            assert any("Codex count full (1/1)" in line for line in decisions), decisions
+        else:
+            done = workflow.run_script("tick", env=env)
+            assert done.returncode == 0, done.stdout + done.stderr
+            assert "Codex count full (1/1)" in done.stdout + done.stderr
+        assert not workflow.is_running("codex-7")
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+    selected = workflow.run("start", "worker", "21", "medium", "codex",
+                            env={**env, "WORKFLOW_DEFER_START": "1"})
+    assert selected.returncode == 0, selected.stderr
+    assert workflow.is_running("codex-21")
