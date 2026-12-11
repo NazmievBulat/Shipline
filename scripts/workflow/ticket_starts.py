@@ -901,20 +901,30 @@ class Queue:
     @property
     def codex_running(self) -> int:
         """The running Codex workers and reviews, counting each pair only once."""
+        return self._codex_sessions(("ticket", "review"))
+
+    @property
+    def codex_workers_running(self) -> int:
+        """The running Codex workers, as `session` counts them against selected workers."""
+        return self._codex_sessions(("ticket",))
+
+    def _codex_sessions(self, kinds: tuple[str, ...]) -> int:
         virtual: dict[str, str] = {}
         if os.environ.get("SHIPLINE_SHADOW") and (snapshot := os.environ.get("WORKFLOW_SESSION_SNAPSHOT")):
             try:
                 for line in Path(snapshot + ".shadow-starts").read_text().splitlines():
                     name, _, program = line.partition(" ")
                     if re.fullmatch(r"(?:ticket|review|cloud)-[0-9]+", name):
-                        virtual[name.rsplit("-", 1)[1]] = program
+                        kind, number = name.rsplit("-", 1)
+                        if kind in kinds or kind == "cloud":
+                            virtual[number] = program
             except FileNotFoundError:
                 pass
         return sum(
             virtual[number] == "codex" if number in virtual else any(
                 (self.main / ".claude/worktrees" / f"ticket-{number}" / CONFIG.state_folder
                  / f"{kind}-{number}.codex").exists()
-                for kind in ("ticket", "review")
+                for kind in kinds
             )
             for number in self.sessions
         )
@@ -1338,6 +1348,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
 
     routes = Routes(main, program, max(
         int(codex_running) if codex_running.isdigit() else 0, queue.codex_running
+    ))
+    # Earlier machine picks hold only the worker places that running workers leave, as `session`
+    # counts them: picks stranded by a lowered ceiling hold none of the places kept for reviews.
+    pending_machine = min(pending_machine, max(
+        0, CONFIG.codex_workers - CONFIG.codex_review_reserve - queue.codex_workers_running
     ))
     free, flying, ceiling = cloud_room(notes, open_pulls)
     # The cloud starts of earlier picks whose workers have not started yet hold their places.

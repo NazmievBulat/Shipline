@@ -2023,6 +2023,7 @@ def test_a_confirmed_launch_keeps_its_starter_after_a_later_elsewhere_check(
 
 @pytest.mark.parametrize("later", ["21 started elsewhere (start in progress)",
                                    "21 started elsewhere (priority medium)",
+                                   "started 1 in the cloud: 21 (priority medium)",
                                    "started 21 (priority medium)"])
 def test_only_a_completed_start_replaces_a_queued_wait(workflow: Workflow, later: str) -> None:
     pending = _notes(workflow) / "ticket-starts.pending"
@@ -2231,9 +2232,34 @@ def test_running_reviews_do_not_free_the_places_picks_hold(workflow: Workflow) -
     assert workflow.run("room", "codex", "--worker", "21").returncode == 0
 
 
+def test_the_pick_names_the_same_wait_as_the_session_for_stranded_picks(
+    workflow: Workflow,
+) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _backend(workflow, 23, "scripts/example-23.py")
+
+    printed = _pick(workflow, _start_now() + 600, "codex")
+
+    reason = "Codex review reserve (1 places of 2)"
+    assert f"23 waits: {reason}" in printed
+    assert reason in workflow.run("room", "codex", "--worker", "23").stdout
+    told = [line for event in sorted((notes / "ticket-starts.pending").glob("*.json"))
+            for line in json.loads(event.read_text())["lines"]]
+    assert f"23 waits: the machine ({reason})" in told
+    assert not any("Codex count full" in line for line in told), told
+
+
 @pytest.mark.parametrize("later", ["started 21 (priority medium)",
                                    "21 started elsewhere (priority medium)",
                                    "21 waits: the machine (memory is short)",
+                                   "started 2 in the cloud: 20 (priority low), 21 (priority medium)",
                                    "21 started elsewhere (start in progress)"])
 def test_a_later_line_for_the_ticket_replaces_a_queued_start_in_progress(
     workflow: Workflow, later: str,

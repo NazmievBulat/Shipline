@@ -540,13 +540,24 @@ if [[ -d $starts ]]; then
     fi
   done < <(find "$starts" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
 fi
-# A ticket's start, by the tick or elsewhere, replaces the waits queued for it before. A start
-# still in progress replaces nothing: it may wait too. It is itself provisional: any later line
-# for the ticket, a start or a wait, says what became of it and replaces it.
+# A ticket's start, by the tick, in the cloud or elsewhere, replaces the waits queued for it
+# before. A start still in progress replaces nothing: it may wait too. It is itself provisional:
+# any later line for the ticket, a start or a wait, says what became of it and replaces it.
 declare -A started_later=() told_later=()
 kept_lines=()
 for ((index = ${#start_lines[@]} - 1; index >= 0; index--)); do
   line=${start_lines[index]}
+  if [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+    IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+    for cloud_ticket in "${cloud_selected[@]}"; do
+      if [[ ${cloud_ticket# } =~ ^([0-9]+)\ \(priority\  ]]; then
+        started_later[${BASH_REMATCH[1]}]=1
+        told_later[${BASH_REMATCH[1]}]=1
+      fi
+    done
+    kept_lines=("$line" "${kept_lines[@]}")
+    continue
+  fi
   if [[ $line =~ ^([0-9]+)\ waits:\  && -n ${started_later[${BASH_REMATCH[1]}]:-} ]]; then
     continue
   fi
