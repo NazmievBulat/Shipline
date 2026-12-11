@@ -2199,13 +2199,36 @@ def test_stranded_picks_hold_only_the_worker_places_left(workflow: Workflow) -> 
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-7")
-    # The running review fills the worker places, so the picks could launch into none and hold
-    # none; another worker still waits for the reserve.
-    occupied = workflow.run("codex-worker-occupancy", "23")
-    assert occupied.returncode == 0, occupied.stderr
-    assert occupied.stdout.strip() == "1"
-    refused = workflow.run("room", "codex", "--worker", "23")
-    assert "Codex review reserve (1 places of 2)" in refused.stdout
+    # The running review does not shrink what the picks hold: no second review takes it.
+    room = workflow.run("room", "codex", "--review")
+    assert room.returncode != 0
+    assert "Codex count full (2/2)" in room.stdout
+
+
+def _running_codex_review(workflow: Workflow, number: int) -> None:
+    workflow.running(f"codex-{number}")
+    folder = workflow.repo / ".claude" / "worktrees" / f"ticket-{number}" / ".local" / "workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"review-{number}.codex").touch()
+
+
+def test_running_reviews_do_not_free_the_places_picks_hold(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    assert workflow.run("room", "codex", "--review").returncode == 0
+
+    # One review takes the reserve. The ceiling is unchanged, and the two picks keep their two
+    # places: no second review takes one, and the selected worker still launches.
+    _running_codex_review(workflow, 31)
+    room = workflow.run("room", "codex", "--review")
+    assert room.returncode != 0
+    assert "Codex count full (3/3)" in room.stdout
+    assert workflow.run("room", "codex", "--worker", "21").returncode == 0
 
 
 @pytest.mark.parametrize("later", ["started 21 (priority medium)",
