@@ -978,11 +978,13 @@ codex_batch_full() {
 
 # Read the live count. For a review, or a named worker without a reservation,
 # pending picks hold places too: a place reserved for one ticket goes to no
-# other start, and a pick already recorded in the cloud reserves nothing. Reserved
-# workers can use available worker places even after the ceiling shrinks. General
-# room probes read only the live count.
+# other start, and a pick already recorded in the cloud reserves nothing. Picks
+# hold only the worker places left, as they could launch into no others: after
+# the ceiling shrinks, stranded picks never take the places kept for reviews.
+# Reserved workers can use available worker places even after the ceiling
+# shrinks. General room probes read only the live count.
 codex_occupancy() (
-  local kind=$1 number=${2:-} count=0 name ticket simulated mark
+  local kind=$1 number=${2:-} count=0 held=0 name ticket simulated mark
   local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
   local -A running=()
   while read -r name; do
@@ -1014,10 +1016,12 @@ codex_occupancy() (
       # A pick already recorded in the cloud holds no place on the machine.
       [[ ${mark##*/} == "machine-pick-$ticket" && $ticket =~ ^[0-9]+$ &&
          $ticket != "$number" && -z ${running[$ticket]:-} && ! -e $notes/cloud-$ticket ]] || continue
-      ! codex_pick_pending "$mark" || count=$((count + 1))
+      ! codex_pick_pending "$mark" || held=$((held + 1))
     done
+    local places=$((SHIPLINE_CODEX_WORKERS - SHIPLINE_CODEX_REVIEW_RESERVE - count))
+    ((held <= places)) || held=$((places > 0 ? places : 0))
   fi
-  printf '%s\n' "$count"
+  printf '%s\n' "$((count + held))"
 )
 
 codex_pick_pending() {

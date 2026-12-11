@@ -2124,3 +2124,109 @@ def test_a_pick_recorded_in_the_cloud_is_no_reservation_of_its_own(workflow: Wor
 
     assert room.returncode == 1, room.stdout + room.stderr
     assert "Codex count full (1/1)" in room.stdout
+
+
+# Picks hold only the worker places they could launch into: a shrunk ceiling never lets
+# stranded picks take the places kept for reviews.
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("path", ["direct", "review", "handback", "shadow"])
+def test_every_codex_review_path_keeps_its_reserve_from_picks_stranded_by_a_shrunk_ceiling(
+    workflow: Workflow, path: str, program: str,
+) -> None:
+    from workflow.test_conflict_review import _resolve
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    if path in ("direct", "review"):
+        workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+        (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    # The owner lowers the count: the only place left is the review's.
+    _settings(workflow, codex_workers=1, codex_review_reserve=1)
+    env = {"WORKFLOW_WORKER_PROGRAM": program}
+
+    if path == "direct":
+        done = workflow.run("start", "review", "7", env={**env, "WORKFLOW_DEFER_START": "1"})
+        assert done.returncode == 0, done.stdout + done.stderr
+    elif path == "shadow":
+        done = workflow.run_script("tick", "--shadow", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        decisions = _decisions(_shadow_log(workflow))
+        assert any("review-7 started" in line for line in decisions), decisions
+    else:
+        done = workflow.run_script("tick", env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+    if path != "shadow":
+        assert workflow.is_running("codex-7"), done.stdout + done.stderr
+        assert not workflow.is_running("codex-21")
+    if program == "codex":
+        # Auto may move the stranded pick to the cloud; Codex keeps it for the machine.
+        assert (notes / "machine-pick-21").read_text() == "medium\n"
+
+
+def test_stranded_picks_hold_only_the_worker_places_left(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=3, codex_review_reserve=1)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").is_file() and (notes / "machine-pick-22").is_file()
+    # Two picks, one worker place left: they hold it, and the review keeps its own place.
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    occupied = workflow.run("codex-worker-occupancy", "23")
+    assert occupied.returncode == 0, occupied.stderr
+    assert occupied.stdout.strip() == "1"
+    refused = workflow.run("room", "codex", "--worker", "23")
+    assert refused.returncode != 0
+    assert "Codex review reserve (1 places of 2)" in refused.stdout
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    # The running review fills the worker places, so the picks could launch into none and hold
+    # none; another worker still waits for the reserve.
+    occupied = workflow.run("codex-worker-occupancy", "23")
+    assert occupied.returncode == 0, occupied.stderr
+    assert occupied.stdout.strip() == "1"
+    refused = workflow.run("room", "codex", "--worker", "23")
+    assert "Codex review reserve (1 places of 2)" in refused.stdout
+
+
+@pytest.mark.parametrize("later", ["started 21 (priority medium)",
+                                   "21 started elsewhere (priority medium)",
+                                   "21 waits: the machine (memory is short)",
+                                   "21 started elsewhere (start in progress)"])
+def test_a_later_line_for_the_ticket_replaces_a_queued_start_in_progress(
+    workflow: Workflow, later: str,
+) -> None:
+    pending = _notes(workflow) / "ticket-starts.pending"
+    pending.mkdir(parents=True)
+    provisional = "21 started elsewhere (start in progress)"
+    other = "22 started elsewhere (start in progress)"
+    (pending / "1000-1.json").write_text(json.dumps({"lines": [provisional, other]}) + "\n")
+    (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("wake", env=_at(23))
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert check_in.count("21 started elsewhere (start in progress)") == int(later == provisional)
+    assert later in check_in
+    assert other in check_in
