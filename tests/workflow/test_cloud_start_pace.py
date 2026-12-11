@@ -2081,3 +2081,46 @@ def test_a_selected_worker_held_behind_a_memory_wait_names_its_wait(workflow: Wo
     [check_in] = workflow.sent()
     assert f"21 waits: the machine ({expected})" in check_in
     assert f"22 waits: the machine ({expected})" in check_in
+
+
+def test_a_running_selected_worker_names_no_memory_wait(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    _loaded(workflow)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    _fail_launch_confirmation(workflow)
+    manual = workflow.run("start", "worker", "22", "medium", "codex")
+    assert manual.returncode == 42, manual.stdout + manual.stderr
+    assert workflow.is_running("codex-22")
+    expected = _hold_machine_start(workflow, "memory")
+    workflow.orchestrator("idle")
+
+    # The manual start still holds its lock, so the tick cannot publish its launch yet.
+    with (_notes(workflow) / "start-22.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+    assert "22 waits:" not in check_in
+
+
+def test_a_pick_recorded_in_the_cloud_is_no_reservation_of_its_own(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    notes = _notes(workflow)
+    notes.mkdir(parents=True, exist_ok=True)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+        (notes / f"machine-pick-{number}").write_text("medium\n")
+    (notes / "cloud-21").write_text(json.dumps({
+        "url": _URL, "started_at": _start_now(), "status": "working",
+        "last_comment_id": 0, "last_comment_at": None, "life_at": _start_now(),
+    }) + "\n")
+
+    room = workflow.run("room", "codex", "--launch", "21")
+
+    assert room.returncode == 1, room.stdout + room.stderr
+    assert "Codex count full (1/1)" in room.stdout

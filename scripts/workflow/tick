@@ -2332,7 +2332,8 @@ machine_pick_pending() {
 # A memory wait holds the later local starts. A held worker the pick selected names it too.
 memory_held() {
   ((local_starts_held)) || return 1
-  if ((shadow == 0)) && machine_pick_pending "$1"; then
+  if ((shadow == 0)) && machine_pick_pending "$1" &&
+      ! grep -qE "^(ticket|audit|review|codex)-$1 " <<<"$running"; then
     printf '%s\twait\t%s\n' "$1" "memory is short" >>"$worker_launches" || tick_failed
   fi
   return 0

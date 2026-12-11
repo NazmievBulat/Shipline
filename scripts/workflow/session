@@ -978,8 +978,9 @@ codex_batch_full() {
 
 # Read the live count. For a review, or a named worker without a reservation,
 # pending picks hold places too: a place reserved for one ticket goes to no
-# other start. Reserved workers can use available worker places even after the
-# ceiling shrinks. General room probes read only the live count.
+# other start, and a pick already recorded in the cloud reserves nothing. Reserved
+# workers can use available worker places even after the ceiling shrinks. General
+# room probes read only the live count.
 codex_occupancy() (
   local kind=$1 number=${2:-} count=0 name ticket simulated mark
   local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
@@ -1005,7 +1006,8 @@ codex_occupancy() (
   )
   local notes=$main/$SHIPLINE_STATE_FOLDER
   if [[ $kind == review ]] ||
-      { [[ $kind == worker && -n $number ]] && ! codex_pick_pending "$notes/machine-pick-$number"; }; then
+      { [[ $kind == worker && -n $number ]] &&
+        { [[ -e $notes/cloud-$number ]] || ! codex_pick_pending "$notes/machine-pick-$number"; }; }; then
     shopt -s nullglob
     for mark in "$notes"/machine-pick-[0-9]*; do
       ticket=${mark##*-}
