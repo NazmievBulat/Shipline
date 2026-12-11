@@ -540,7 +540,8 @@ if [[ -d $starts ]]; then
     fi
   done < <(find "$starts" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
 fi
-# A ticket's start, by the tick or elsewhere, replaces the waits queued for it before.
+# A ticket's start, by the tick or elsewhere, replaces the waits queued for it before. A start
+# still in progress replaces nothing: it may wait too.
 declare -A started_later=()
 kept_lines=()
 for ((index = ${#start_lines[@]} - 1; index >= 0; index--)); do
@@ -548,7 +549,8 @@ for ((index = ${#start_lines[@]} - 1; index >= 0; index--)); do
   if [[ $line =~ ^([0-9]+)\ waits:\  && -n ${started_later[${BASH_REMATCH[1]}]:-} ]]; then
     continue
   fi
-  if [[ $line =~ ^started\ ([0-9]+)\ \(priority\  || $line =~ ^([0-9]+)\ started\ elsewhere ]]; then
+  if [[ $line =~ ^started\ ([0-9]+)\ \(priority\  ||
+        ( $line =~ ^([0-9]+)\ started\ elsewhere && $line != *'(start in progress)' ) ]]; then
     started_later[${BASH_REMATCH[1]}]=1
   fi
   kept_lines=("$line" "${kept_lines[@]}")

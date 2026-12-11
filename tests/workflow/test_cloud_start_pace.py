@@ -1992,3 +1992,92 @@ def test_every_codex_review_path_honors_a_selected_workers_last_place(
                             env={**env, "WORKFLOW_DEFER_START": "1"})
     assert selected.returncode == 0, selected.stderr
     assert workflow.is_running("codex-21")
+
+
+def test_a_confirmed_launch_keeps_its_starter_after_a_later_elsewhere_check(
+    workflow: Workflow,
+) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    # The tick confirmed its own launch; a later tick's check then found the worker started.
+    (notes / "machine-pick-21").write_text(
+        json.dumps({"lines": ["started 21 (priority medium)"]}) + "\n"
+    )
+    results = workflow.root / "worker-launches"
+    results.write_text("21\telsewhere\tcloud-21 is already recorded\n")
+
+    done = subprocess.run(
+        [sys.executable, "-B", str(workflow.script.parent / "ticket_starts.py"),
+         "worker-launches", str(workflow.repo), str(results)],
+        cwd=workflow.repo, env=workflow.env, capture_output=True, text=True, check=False,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    told = [line for event in sorted((notes / "ticket-starts.pending").glob("*.json"))
+            for line in json.loads(event.read_text())["lines"]]
+    assert told == ["started 21 (priority medium)"]
+    assert not (notes / "machine-pick-21").exists()
+
+
+@pytest.mark.parametrize("later", ["21 started elsewhere (start in progress)",
+                                   "21 started elsewhere (priority medium)",
+                                   "started 21 (priority medium)"])
+def test_only_a_completed_start_replaces_a_queued_wait(workflow: Workflow, later: str) -> None:
+    pending = _notes(workflow) / "ticket-starts.pending"
+    pending.mkdir(parents=True)
+    wait = "21 waits: the machine (memory is short)"
+    (pending / "1000-1.json").write_text(json.dumps({"lines": [wait]}) + "\n")
+    (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("wake", env=_at(23))
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = workflow.sent()
+    assert later in check_in
+    assert (wait in check_in) == later.endswith("(start in progress)")
+
+
+def test_a_pick_already_in_the_cloud_holds_no_codex_review_place(workflow: Workflow) -> None:
+    from workflow.test_conflict_review import _resolve
+
+    _usage_answer(workflow, _ANSWER, "cache")
+    _conflict_review_handback(workflow)
+    workflow.set_pull_request(7, "OPEN", _resolve(workflow))
+    (_notes(workflow) / "merge-review-7").unlink()
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    assert (notes / "machine-pick-21").read_text() == "medium\n"
+    (notes / "cloud-21").write_text(json.dumps({
+        "url": _URL, "started_at": _start_now(), "status": "working",
+        "last_comment_id": 0, "last_comment_at": None, "life_at": _start_now(),
+    }) + "\n")
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_a_selected_worker_held_behind_a_memory_wait_names_its_wait(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    _loaded(workflow)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+    expected = _hold_machine_start(workflow, "memory")
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert not workflow.is_running("codex-21") and not workflow.is_running("codex-22")
+    [check_in] = workflow.sent()
+    assert f"21 waits: the machine ({expected})" in check_in
+    assert f"22 waits: the machine ({expected})" in check_in

@@ -732,7 +732,8 @@ def confirm_worker_launch(mark: Path, number: str, contents: str, elsewhere: boo
         line, = json.loads(contents)["lines"]
     else:
         line = ""
-    if elsewhere and (not line or line.startswith(started + " ")):
+    # A confirmed launch already names its starter; a later check cannot change it.
+    if elsewhere and not confirmed and (not line or line.startswith(started + " ")):
         line = f"{number} started elsewhere{line.removeprefix(started)}"
         confirmed = False
     if line and not confirmed:

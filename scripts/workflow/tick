@@ -2329,6 +2329,14 @@ machine_pick_pending() {
   contents=$(<"$mark") || return 1
   [[ $contents != '{'* ]]
 }
+# A memory wait holds the later local starts. A held worker the pick selected names it too.
+memory_held() {
+  ((local_starts_held)) || return 1
+  if ((shadow == 0)) && machine_pick_pending "$1"; then
+    printf '%s\twait\t%s\n' "$1" "memory is short" >>"$worker_launches" || tick_failed
+  fi
+  return 0
+}
 picked_drafts=() other_drafts=()
 while read -r number draft base; do
   [[ $number =~ ^[0-9]+$ && $draft == true ]] || continue
@@ -2369,7 +2377,8 @@ while read -r number draft base; do
       git_step python3 -B "$here/merge_driver.py" --wait-hand-back "$number" 9>&- || tick_failed
     fi
     # Under `auto` the route below says whether the start is local.
-    { [[ $draft == true ]] && cloud_candidate "$number"; } || auto_candidate "$number" || continue
+    { [[ $draft == true ]] && cloud_candidate "$number"; } || auto_candidate "$number" ||
+      { memory_held "$number"; continue; }
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
     { [[ $draft == true ]] || auto_candidate "$number"; } &&
@@ -2425,13 +2434,13 @@ while read -r number draft base; do
         session start worker "$number" medium cloud
         ;;
       codex)
-        ((local_starts_held == 0)) || continue
+        ! memory_held "$number" || continue
         paced_if_picked "$number" codex || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number" medium codex
         ;;
       claude)
-        ((local_starts_held == 0)) || continue
+        ! memory_held "$number" || continue
         paced_if_picked "$number" auto || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number"
@@ -2453,12 +2462,12 @@ while read -r number draft base; do
       python3 -B "$here/cloud_workers.py" allowed "$main" || continue
       session start worker "$number" medium cloud
     elif codex_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
-      ((local_starts_held == 0)) || continue
+      ! memory_held "$number" || continue
       paced_if_picked "$number" codex || continue
       session start worker "$number" medium codex
     else
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] || continue
-      ((local_starts_held == 0)) || continue
+      ! memory_held "$number" || continue
       paced_if_picked "$number" || continue
       session start worker "$number"
     fi

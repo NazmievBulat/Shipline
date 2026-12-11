@@ -1009,8 +1009,9 @@ codex_occupancy() (
     shopt -s nullglob
     for mark in "$notes"/machine-pick-[0-9]*; do
       ticket=${mark##*-}
+      # A pick already recorded in the cloud holds no place on the machine.
       [[ ${mark##*/} == "machine-pick-$ticket" && $ticket =~ ^[0-9]+$ &&
-         $ticket != "$number" && -z ${running[$ticket]:-} ]] || continue
+         $ticket != "$number" && -z ${running[$ticket]:-} && ! -e $notes/cloud-$ticket ]] || continue
       ! codex_pick_pending "$mark" || count=$((count + 1))
     done
   fi
