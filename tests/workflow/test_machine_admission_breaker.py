@@ -367,3 +367,155 @@ def test_cpu_quota_edges_reach_both_scopes(workflow: Workflow, percent: int) -> 
     assert done.returncode == 0, done.stderr
     for name in ("codex-21", "ticket-21"):
         assert f"CPUQuota={percent}%" in (workflow.state / "args" / name).read_text().splitlines()
+
+
+def test_unreserved_label_does_not_take_a_selected_workers_place(workflow: Workflow) -> None:
+    settings(workflow, codex_workers=2, codex_review_reserve=1)
+    high_load(workflow)
+    ticket(workflow, 22)
+    pick(workflow)
+    assert labelled(workflow) == ["22"]
+    assert (notes(workflow) / "machine-pick-22").exists()
+    ticket(workflow, 21, labelled=True)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    launched = [number for number in (21, 22) if workflow.is_running(f"codex-{number}")]
+    assert launched == [22], "the unreserved label took the selected worker's only place"
+
+
+def test_tick_defers_a_selected_worker_while_its_manual_start_is_in_progress(
+    workflow: Workflow,
+) -> None:
+    high_load(workflow)
+    ticket(workflow, 21)
+    pick(workflow)
+    assert labelled(workflow) == ["21"]
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    ready = workflow.state / "manual-start-in-setup"
+    release = workflow.state / "release-manual-start"
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'touch "@STATE@/manual-start-in-setup"\n'
+        'while [ ! -e "@STATE@/release-manual-start" ]; do /bin/sleep 0.02; done\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        manual = pool.submit(workflow.run, "start", "worker", "21", "medium", "codex")
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                assert not manual.done(), "manual start exited before setup"
+                assert time.monotonic() < deadline, "manual start did not reach setup"
+                time.sleep(0.02)
+            tick = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+            assert not workflow.is_running("codex-21")
+            assert (notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+        finally:
+            release.touch()
+        done = manual.result(timeout=20)
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert tick.returncode == 0, tick.stderr
+
+
+def test_memory_crossing_the_line_mid_batch_defers_the_next_pick(workflow: Workflow) -> None:
+    high_load(workflow)
+    for number in (21, 22):
+        ticket(workflow, number)
+    workflow.pressure_file.write_text("some avg10=0 avg60=9.999 avg300=0 total=1\n")
+    pick(workflow)
+    assert labelled(workflow) == ["21", "22"]
+    original = workflow.state / "original-tmux"
+    original.write_text((workflow.bin / "tmux").read_text())
+    workflow.fake(
+        "tmux",
+        '#!/bin/bash\n'
+        'bash "@STATE@/original-tmux" "$@" || exit $?\n'
+        'if [[ $2 == ticket-21 && $3 == new-session ]]; then\n'
+        '  echo "some avg10=0 avg60=10.001 avg300=0 total=1" > "@STATE@/../proc/pressure/memory"\n'
+        'fi\n',
+    )
+    workflow.orchestrator("idle")
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+    assert any("22 waits: the machine (memory is short)" in message for message in workflow.sent())
+
+
+def test_lost_label_reply_keeps_the_selected_place_for_the_next_tick(workflow: Workflow) -> None:
+    settings(workflow, codex_workers=2, codex_review_reserve=1)
+    high_load(workflow)
+    for number in (21, 22):
+        ticket(workflow, number)
+    original = workflow.state / "original-gh"
+    original.write_text((workflow.bin / "gh").read_text())
+    workflow.fake(
+        "gh",
+        '#!/bin/bash\n'
+        'if [[ $1 == api && $2 == -X && $3 == POST && $4 == */issues/21/labels ]]; then\n'
+        '  bash "@STATE@/original-gh" "$@" >/dev/null || exit $?\n'
+        '  exit 1\n'
+        'fi\n'
+        'exec bash "@STATE@/original-gh" "$@"\n',
+    )
+
+    program = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+    failed = workflow.run_script("tick", env=program)
+    assert failed.returncode != 0
+    assert "cannot add the label workflow to 21" in failed.stderr
+    assert labelled(workflow) == ["21"]
+    assert (notes(workflow) / "machine-pick-21").exists()
+    assert not workflow.is_running("codex-21")
+
+    done = workflow.run_script("tick", env=program)
+
+    assert done.returncode == 0, done.stderr
+    assert labelled(workflow) == ["21"]
+    assert workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-22")
+
+
+def test_bridge_scope_refusal_leaves_the_ticks_only_launch_for_the_next_worker(
+    workflow: Workflow,
+) -> None:
+    settings(workflow, codex_workers=2, codex_review_reserve=1, machine_starts_per_tick=1)
+    high_load(workflow)
+    for number in (21, 22):
+        ticket(workflow, number, labelled=True)
+    (workflow.state / "limits-not-set-ticket-21").write_text(
+        "memory.max 8589934592, memory.swap.max 4294967296, cpu.max max 100000\n"
+    )
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode != 0
+    assert "cpu.max max 100000" in done.stderr
+    assert (workflow.state / "args/codex-21").exists(), "the native start never reached its scope"
+    assert not workflow.is_running("codex-21")
+    assert not workflow.is_running("ticket-21")
+    assert workflow.is_running("codex-22")
+    assert workflow.is_running("ticket-22")
+
+
+@pytest.mark.parametrize("key,value", [("session_cpu_percent", 0), ("machine_starts_per_tick", 1001)])
+def test_invalid_machine_settings_stop_a_tick_before_it_launches(
+    workflow: Workflow, key: str, value: int
+) -> None:
+    high_load(workflow)
+    ticket(workflow, 21, labelled=True)
+    settings(workflow, **{key: value})
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode != 0
+    assert key in done.stderr
+    assert not workflow.is_running("codex-21")
