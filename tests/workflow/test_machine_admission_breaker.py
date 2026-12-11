@@ -519,3 +519,98 @@ def test_invalid_machine_settings_stop_a_tick_before_it_launches(
     assert done.returncode != 0
     assert key in done.stderr
     assert not workflow.is_running("codex-21")
+
+
+def test_manual_worker_cannot_take_the_last_selected_place(workflow: Workflow) -> None:
+    settings(workflow, codex_workers=2, codex_review_reserve=1)
+    high_load(workflow)
+    ticket(workflow, 21)
+    pick(workflow)
+    assert labelled(workflow) == ["21"]
+    assert (notes(workflow) / "machine-pick-21").is_file()
+    ticket(workflow, 22, labelled=True)
+
+    unreserved = start(workflow, 22)
+    selected = start(workflow, 21)
+
+    launched = [number for number in (21, 22) if workflow.is_running(f"codex-{number}")]
+    assert launched == [21], "the direct start took the selected worker's last place"
+    assert unreserved.returncode == 75, unreserved.stderr
+    assert selected.returncode == 0, selected.stderr
+
+
+def test_a_selected_worker_retries_after_the_bridge_fails(workflow: Workflow) -> None:
+    settings(workflow, codex_workers=3, codex_review_reserve=1, machine_starts_per_tick=2)
+    high_load(workflow)
+    for number in (21, 22):
+        ticket(workflow, number)
+    pick(workflow)
+    assert labelled(workflow) == ["21", "22"]
+    ticket(workflow, 23, labelled=True)
+    bridge_failure = workflow.state / "limits-not-set-ticket-21"
+    bridge_failure.write_text("cpu.max max 100000\n")
+    workflow.orchestrator("idle")
+    env = {**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    failed = workflow.run_script("tick", env=env)
+
+    assert failed.returncode != 0
+    assert "cpu.max max 100000" in failed.stderr
+    assert not workflow.is_running("codex-21")
+    assert workflow.is_running("codex-22")
+    assert not workflow.is_running("codex-23")
+    assert (notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+    assert not any("started 21 (priority medium)" in message for message in workflow.sent())
+    bridge_failure.unlink()
+
+    retried = workflow.run_script("tick", env={**env, **_at(23, 30)})
+
+    assert retried.returncode == 0, retried.stderr
+    assert workflow.is_running("codex-21")
+    assert not workflow.is_running("codex-23")
+    assert sum(message.count("started 21 (priority medium)") for message in workflow.sent()) == 1
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_tick_accepts_a_selected_worker_that_finishes_manual_start_mid_tick(
+    workflow: Workflow, program: str,
+) -> None:
+    settings(workflow, codex_workers=5, codex_review_reserve=1, machine_starts_per_tick=3)
+    high_load(workflow)
+    _usage_answer(workflow, _ANSWER, "cache")
+    for number in (21, 22, 23):
+        ticket(workflow, number)
+    pick(workflow)
+    assert labelled(workflow) == ["21", "22", "23"]
+    original = workflow.state / "original-worktree-setup"
+    original.write_text((workflow.bin / "worktree-setup").read_text())
+    ready = workflow.state / "first-ticket-in-setup"
+    release = workflow.state / "release-first-ticket"
+    workflow.fake(
+        "worktree-setup",
+        '#!/bin/bash\n'
+        'if [[ $PWD == */ticket-21 ]]; then\n'
+        '  touch "@STATE@/first-ticket-in-setup"\n'
+        '  while [[ ! -e "@STATE@/release-first-ticket" ]]; do /bin/sleep 0.02; done\n'
+        'fi\n'
+        'exec bash "@STATE@/original-worktree-setup" "$@"\n',
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tick = pool.submit(workflow.run_script, "tick", env={"WORKFLOW_WORKER_PROGRAM": program})
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                assert not tick.done(), "the tick exited before starting the first ticket"
+                assert time.monotonic() < deadline, "the first ticket did not reach setup"
+                time.sleep(0.02)
+            manual = workflow.run("start", "worker", "22", "medium", "codex")
+            assert manual.returncode == 0, manual.stderr
+            assert workflow.is_running("codex-22")
+        finally:
+            release.touch()
+        done = tick.result(timeout=60)
+
+    for number in (21, 22, 23):
+        assert workflow.is_running(f"codex-{number}")
+    assert done.returncode == 0, done.stderr
