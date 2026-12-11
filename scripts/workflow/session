@@ -499,7 +499,13 @@ setup_worktree() {
   # explicit paths and a relative XDG_CONFIG_HOME normalized before changing directory.
   program=$(env "${session_config[@]}" python3 -B "$script_dir/workflow_config.py" worktree-setup)
   if [[ -x $program ]]; then
-    (cd "$worktree" && workflow_step "$program" "$@") >&2
+    local status=0
+    (cd "$worktree" && workflow_step "$program" "$@") >&2 || status=$?
+    # A setup hook can return EX_TEMPFAIL. The tick uses 75 for deferred admission.
+    if [[ ${WORKFLOW_DEFER_START:-0} == 1 && $status == 75 ]]; then
+      return 1
+    fi
+    return "$status"
   elif jq -e 'has("worktree_setup")' <<<"$SHIPLINE_CONFIG_JSON" >/dev/null; then
     message="worktree setup $SHIPLINE_WORKTREE_SETUP is not executable; setup skipped"
     echo "$message" >&2
@@ -1084,7 +1090,8 @@ limits_missing() {
 # The sentence a start refused for its limits ends with.
 refuse_limits() {
   echo "$1 was not started: its scope does not hold its memory limits of" \
-    "$(size_of "$memory_bytes") and $(size_of "$swap_bytes") of swap ($2)" >&2
+    "$(size_of "$memory_bytes") and $(size_of "$swap_bytes") of swap and CPU quota of" \
+    "$SHIPLINE_SESSION_CPU_PERCENT% ($2)" >&2
 }
 
 # Waits for the session's scope to note that it holds the limits (IN_SCOPE). A session whose

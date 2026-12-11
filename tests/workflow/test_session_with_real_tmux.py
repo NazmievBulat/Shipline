@@ -532,7 +532,7 @@ def test_a_session_whose_scope_does_not_hold_its_limits_is_refused(each_tmux: Wo
     assert done.returncode != 0
     assert done.stderr.splitlines()[-1] == (
         "ticket-7 was not started: its scope does not hold its memory limits of 8 GB and 4 GB of "
-        "swap (memory.max missing, memory.swap.max missing, cpu.max missing missing)"
+        "swap and CPU quota of 400% (memory.max missing, memory.swap.max missing, cpu.max missing missing)"
     )
     assert "started" not in done.stdout
     assert not (each_tmux.state / "claude-ran").exists()
