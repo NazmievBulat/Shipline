@@ -772,7 +772,9 @@ record_review_start() {
 
 record_worker_launch() {
   local number=$1
-  [[ -f $main/$SHIPLINE_STATE_FOLDER/machine-pick-$number ]] || return 0
+  local notes=$main/$SHIPLINE_STATE_FOLDER
+  [[ -f $notes/machine-pick-$number ||
+     ( -z ${WORKFLOW_TRAIN_TICK:-} && -f $notes/cloud-pick-$number ) ]] || return 0
   local -a args=(confirm-worker-launch "$main" "$number")
   [[ -n ${WORKFLOW_TRAIN_TICK:-} ]] || args+=(--elsewhere)
   python3 -B "$script_dir/ticket_starts.py" "${args[@]}"
@@ -882,7 +884,7 @@ cmd_start() {
     return
   fi
   if [[ $model == cloud ]]; then
-    start_cloud_worker "$number" "$effort" || return $?
+    start_cloud_worker "$number" "$effort"
     record_worker_launch "$number"
     return
   fi

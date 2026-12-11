@@ -3,7 +3,7 @@
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
     ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
                                                start the next tickets when they may start
-    ticket_starts.py machine-holds <main> [program [auto [N]]]
+    ticket_starts.py machine-holds <main> [program [N]]
                                                why a start on the machine waits now, if it does
     ticket_starts.py confirm-worker-launch <main> <N> [--elsewhere]  save a worker's launch
     ticket_starts.py worker-launches <main> <results>  record picked workers' launch outcomes
@@ -467,13 +467,17 @@ def labels_of(pull: dict[str, Any]) -> set[str]:
     return {label.get("name") for label in pull.get("labels") or []}
 
 
-def running_numbers(kinds: str = "ticket|audit|review|codex") -> set[str]:
+def running_numbers(kinds: str = "ticket|audit|review|codex", *, live: bool = False) -> set[str]:
+    env = os.environ.copy()
+    if live:
+        env.pop("WORKFLOW_SESSION_SNAPSHOT", None)
     done = subprocess.run(
         ["bash", str(here / "session"), "list"],
         capture_output=True,
         text=True,
         check=False,
         timeout=GIT_SECONDS,
+        env=env,
     )
     return set(re.findall(rf"^(?:{kinds})-([0-9]+)\s", done.stdout, re.M))
 
@@ -727,6 +731,9 @@ def confirm_worker_launch(mark: Path, number: str, contents: str, elsewhere: boo
         line = f"{number} started elsewhere{line.removeprefix(started)}"
         confirmed = False
     if line and not confirmed:
+        if not contents and mark.name == f"machine-pick-{number}":
+            # Replacing an empty legacy mark must still hide its old selection notice.
+            mark.with_name(f"retired-{mark.name}").touch(mode=0o600)
         write_hold_note(mark, {"lines": [line]})
     return line
 
@@ -740,6 +747,8 @@ def publish_worker_launch(
         return
     pending = notes / "ticket-starts.pending"
     pending.mkdir(exist_ok=True)
+    if mark.name == f"cloud-pick-{number}":
+        mark.with_name(f"retired-{mark.name}").touch(mode=0o600)
     # Queue the notice and retire the reservation in a single rename.
     mark.replace(pending / f"{now()}-{os.getpid()}-start-{number}.json")
     log_starts([line])
@@ -757,12 +766,14 @@ def worker_launches(notes: Path, results: Path) -> None:
         if len(fields) == 3 and re.fullmatch(r"[0-9]+", fields[0]):
             number, outcome, reason = fields
             outcomes[number] = outcome, reason
-    marks = {mark.name.removeprefix("machine-pick-"): mark for mark in notes.glob("machine-pick-*")}
+    machine_marks = sorted(notes.glob("machine-pick-*"))
     # Recover a live launch or a confirmed notice left at its original path by a failed rename.
-    running = running_numbers("ticket") if marks else set()
-    for number, mark in sorted(marks.items()):
-        if not re.fullmatch(r"[0-9]+", number):
+    running = running_numbers("ticket") if machine_marks else set()
+    for mark in machine_marks + sorted(notes.glob("cloud-pick-*")):
+        kind = re.fullmatch(r"(machine|cloud)-pick-([0-9]+)", mark.name)
+        if not kind:
             continue
+        source, number = kind.groups()
         with machine_pick_lock(notes, number) as available:
             if not available:
                 continue
@@ -771,9 +782,15 @@ def worker_launches(notes: Path, results: Path) -> None:
             except FileNotFoundError:
                 continue
             outcome, _ = outcomes.get(number, ("", ""))
-            if number in running or outcome == "started" or contents.startswith("{"):
-                publish_worker_launch(notes, mark, number, contents, outcome.startswith("elsewhere"))
-                outcomes.pop(number, None)
+            if not contents.startswith("{"):
+                if source == "cloud":
+                    continue  # Only manual completions add a launch record to a cloud pick.
+                if outcome != "started" and (
+                    number not in running or number not in running_numbers("ticket", live=True)
+                ):
+                    continue  # The native session may have ended before we obtained the lock.
+            publish_worker_launch(notes, mark, number, contents, outcome.startswith("elsewhere"))
+            outcomes.pop(number, None)
     lines: dict[str, str] = {}
     for number, (outcome, reason) in outcomes.items():
         if outcome == "wait":
@@ -1008,18 +1025,30 @@ def pending_cloud_starts(
     pending = 0
     for mark in notes.glob("cloud-pick-*"):
         number = mark.name.removeprefix("cloud-pick-")
+        if not re.fullmatch(r"[0-9]+", number):
+            mark.unlink(missing_ok=True)
+            continue
         pull = pulls.get(number)
-        if (
-            number.isdigit()
-            and pull is not None
+        waiting = (
+            pull is not None
             and pull.get("isDraft")
             and LABEL in labels_of(pull)
             and number not in sessions
             and not (notes / f"cloud-{number}").exists()
-        ):
-            pending += 1
-        else:
-            mark.unlink(missing_ok=True)
+        )
+        with machine_pick_lock(notes, number) as available:
+            if not available:
+                pending += int(bool(waiting))
+                continue
+            try:
+                if mark.read_text().startswith("{"):
+                    continue  # Publication still owes this manual start's check-in.
+            except FileNotFoundError:
+                continue
+            if waiting:
+                pending += 1
+            else:
+                mark.unlink(missing_ok=True)
     return pending
 
 
@@ -1409,10 +1438,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 wait = codex_wait(occupied, number)
                 if wait is None and codex_selected >= CONFIG.machine_starts_per_tick:
                     wait = f"{CONFIG.machine_starts_per_tick} machine starts a tick at most"
-                if wait is None and not automatic:
-                    wait = usage_now()
                 if wait is not None:
-                    unread = unread or wait == USAGE_UNREAD
                     print(f"{number} waits: {wait}")
                     lines.setdefault("codex", f"{number} waits: the machine ({wait})")
                     continue
@@ -1504,20 +1530,17 @@ def started_lines(local: str | None, cloud: list[str]) -> list[str]:
     return lines
 
 
-def machine_holds(main: Path, program: str = "", automatic: str = "", number: str = "") -> int:
+def machine_holds(main: Path, program: str = "", number: str = "") -> int:
     """For the tick: 0 when a start on the machine may go now by the pick's pacing, else 1 with
     the reason printed. A start the pick sent to the cloud that would go to the machine after
     all asks it, so it starts only as the pick's own start on the machine would."""
     notes = main / CONFIG.state_folder
     notes.mkdir(parents=True, exist_ok=True)
-    # Under `auto` the tick's route has judged both allowances already.
-    usage = program != "auto" and automatic != "auto"
     if program == "codex":
         reason = codex_wait(0, number)
-        if reason is None and usage:
-            reason = usage_wait(now())
     else:
-        reason = machine_wait(notes, usage=usage)
+        # Under `auto` the tick's route has judged both allowances already.
+        reason = machine_wait(notes, usage=program != "auto")
     if reason is None:
         return 0
     print(reason)
@@ -1549,7 +1572,7 @@ if __name__ == "__main__":
             sys.exit(files_of(Path(sys.argv[2]), sys.argv[3]))
         if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "pick":
             sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
-        if len(sys.argv) in (3, 4, 5, 6) and sys.argv[1] == "machine-holds":
+        if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "machine-holds":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "worker-launches":
             worker_launches(Path(sys.argv[2]) / CONFIG.state_folder, Path(sys.argv[3]))
@@ -1560,9 +1583,13 @@ if __name__ == "__main__":
             and (len(sys.argv) == 4 or sys.argv[4] == "--elsewhere")
         ):
             number = sys.argv[3]
-            mark = Path(sys.argv[2]) / CONFIG.state_folder / f"machine-pick-{number}"
+            notes = Path(sys.argv[2]) / CONFIG.state_folder
+            elsewhere = len(sys.argv) == 5
+            mark = notes / f"machine-pick-{number}"
+            if elsewhere and not mark.is_file():
+                mark = notes / f"cloud-pick-{number}"
             if mark.is_file():
-                confirm_worker_launch(mark, number, mark.read_text().strip(), len(sys.argv) == 5)
+                confirm_worker_launch(mark, number, mark.read_text().strip(), elsewhere)
             sys.exit(0)
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))

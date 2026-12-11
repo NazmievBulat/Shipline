@@ -514,6 +514,26 @@ if [[ -d $starts ]]; then
           if [[ ( -f $mark && ! -s $mark ) || ( -f $retired && ! $event -nt $retired ) ]]; then
             continue
           fi
+        elif [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+          IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+          cloud_remaining=()
+          for cloud_ticket in "${cloud_selected[@]}"; do
+            cloud_ticket=${cloud_ticket# }
+            if [[ $cloud_ticket =~ ^([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+              mark=$main/$SHIPLINE_STATE_FOLDER/cloud-pick-${BASH_REMATCH[1]}
+              retired=$main/$SHIPLINE_STATE_FOLDER/retired-cloud-pick-${BASH_REMATCH[1]}
+              # A manual completion supersedes this pick even while its own notice is pending.
+              if [[ -s $mark || ( -f $retired && ! $event -nt $retired ) ]]; then
+                continue
+              fi
+            fi
+            cloud_remaining+=("$cloud_ticket")
+          done
+          ((${#cloud_remaining[@]})) || continue
+          if ((${#cloud_remaining[@]} != ${#cloud_selected[@]})); then
+            cloud_joined=$(printf '%s, ' "${cloud_remaining[@]}")
+            line="started ${#cloud_remaining[@]} in the cloud: ${cloud_joined%, }"
+          fi
         fi
         start_lines+=("$line")
       done <<<"$lines"
