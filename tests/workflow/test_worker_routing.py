@@ -82,7 +82,9 @@ def test_manual_codex_and_tick_cannot_start_two_workers(workflow: Workflow, firs
     )
 
     assert done.returncode == 0, done.stderr
-    assert (workflow.state / "contender.status").read_text().strip() != "0"
+    # A competing tick defers the start and succeeds. A competing manual start is refused.
+    contender_status = int((workflow.state / "contender.status").read_text())
+    assert (contender_status == 0) is (first == "manual")
     assert (
         "another start for pull request 7 is under way"
         in (workflow.state / "contender.err").read_text()
