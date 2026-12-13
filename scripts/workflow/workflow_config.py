@@ -80,7 +80,7 @@ _REPOSITORY = re.compile(r"(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+")
 _WORD = r"(?!refs/)[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\.lock)(?<!\.)"
 _SCRATCH_PREFIX = re.compile(rf"(?!.*\.\.){_WORD}(?:/{_WORD})*[-/]")
 # A sampled check keeps its actual shard number without looking like a whole-job part.
-SAMPLED_SHARD_SUFFIX = re.compile(r" \(shard [0-9]+ of [0-9]+\)\Z")
+SAMPLED_SHARD_SUFFIX = re.compile(r" \(sampled shard [0-9]+ of [0-9]+\)\Z")
 # What `ssh` reads as a destination and nothing else: `user@host`, a name or an address, never a
 # word that starts with a dash, which it would read as one of its own options.
 _ADDRESS = re.compile(r"(?!-)[A-Za-z0-9_.@:\[\]-]+")

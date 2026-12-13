@@ -191,7 +191,7 @@ def test_sampled_shard_jobs_keep_explicit_settings_and_supply_defaults(tmp_path:
     ({" ": {}}, "must use a base job name"),
     ({"Sweeps\nsecond line": {}}, "must use a base job name"),
     ({"Sweeps (4 of 9)": {}}, "must use a base job name"),
-    ({"Sweeps (shard 4 of 9)": {}}, "must use a base job name"),
+    ({"Sweeps (sampled shard 4 of 9)": {}}, "must use a base job name"),
     ({"Sweeps": 2}, "sampled_shards.Sweeps must be an object"),
     ({"Sweeps": {"count": 2}}, "unknown key sampled_shards.Sweeps.count"),
     ({"Sweeps": {"pull_request": 0}}, "pull_request must be a positive whole number"),

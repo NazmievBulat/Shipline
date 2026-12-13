@@ -161,7 +161,7 @@ def test_shard_notes_and_job_names_do_not_give_the_gate_false_whole_proof(
         merge, notes, numbers, whole = json.loads(sys.argv[2])
         g.api = lambda *args, **kwargs: notes
         ok = {"status": "completed", "conclusion": "success"}
-        label = "" if whole else "shard "
+        label = "" if whole else "sampled shard "
         raw = [{"id": 1, "name": "CI: what to run", **ok},
                {"id": 2, "name": "CI result", **ok},
                *({"id": 10 + number, "name": f"sweeps ({label}{number} of 9)", **ok}
@@ -366,6 +366,17 @@ def test_a_job_in_parts_passed_once_every_part_passed(workflow: Workflow) -> Non
     )
 
     assert done.stdout == "['CI result', 'CI: server tests']\n", done.stderr
+
+
+def test_only_explicitly_sampled_check_names_are_excluded_from_proof(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"name": "sweeps (sampled shard 1 of 2)", **ok},
+                 {"name": "other tests (shard 1 of 2)", **ok}]
+        print(sorted(p.passed_jobs(parts)))
+    """)
+
+    assert done.stdout == "['other tests (shard 1 of 2)']\n", done.stderr
 
 
 # What GitHub holds for a squash on main and the runs its proof names: the pull request's CI

@@ -416,7 +416,7 @@ After the existing selection decides the job is needed, call
 `shipline ci-tests-for-changes --sampled-shards 'CI: sweeps' 9` in the planner, with the
 tested commit checked out. The step hands CI `shards`, a JSON list of the original 1-based
 shard numbers, and `sampled`, a JSON boolean. Use `shards` as the matrix's shard axis and pass
-the original total to the test command. Name a sampled check `CI: sweeps (shard 4 of 9)`.
+the original total to the test command. Name a sampled check `CI: sweeps (sampled shard 4 of 9)`.
 For a full run, use the ordinary `CI: sweeps (4 of 9)` names. Keep the CI result check for
 branch protection so it can report the result of whichever shards the planner scheduled.
 Main's `ci_proof.py inherited` leaves configured sampled jobs for main to run. If the gate
