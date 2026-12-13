@@ -108,6 +108,12 @@ as unnecessary only with a corresponding notice on that run's tested tree. A mis
 without evidence cannot complete the matrix proof. A skipped job supplies no passing check
 for fixing main or inheriting a result. Main and manual workflows run every configured row.
 
+Keep the existing suite annotations in the planner alongside the matrix. For example, use
+`ci_proof.py notes --whole server_tests` when CI runs the whole server suite, including on
+the gate's scratch runs. Use `--none server_tests` when the change needs no server tests.
+When CI narrows the tests inside a job or shard, record that suite's actual selection with
+the existing `--selected` form.
+
 ## Backtest before enabling selection
 
 Fetch main and run the comparison with the proposed config before changing CI. Keep the
@@ -131,9 +137,9 @@ spec or a package's Go test file identifies the test. CI can alternatively add a
 titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts"}`. For Go use the same package
 argument returned in `tests`. A check with the exact name of a configured job or shard is
-also evidence for the job matrix. For a job that narrows tests within a row, record the
-failing test identifier as well. The backtest cannot infer which commit caused a failure
-just from a check result, so it includes failures on the replayed main commits.
+also evidence for the job matrix. Record failing test identifiers for jobs with Go or
+TypeScript inputs and for any job that narrows tests within a row. Check results identify
+the main commit they ran on, so the backtest includes all failures on the replayed main commits.
 
 Misses print first. Exit status `1` means at least one miss, `2` means the history or
 some failure evidence could not be verified, and `0` means no known failure was missed.

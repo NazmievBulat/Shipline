@@ -21,15 +21,16 @@ class Unavailable(Exception):
 
 def run(root: Path, *args: str, env: dict[str, str] | None = None, data: str | None = None,
         timeout: int = READ_SECONDS) -> str:
+    program = Path(args[0]).name
     try:
         done = subprocess.run(args, cwd=root, env=env, input=data, stdin=None if data is not None
                               else subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        raise Unavailable(f"{args[0]} is unavailable or did not finish") from None
+        raise Unavailable(f"{program} is unavailable or did not finish") from None
     if done.returncode:
         # Tool diagnostics can include local paths, private dependency URLs and credentials.
-        raise Unavailable(f"{args[0]} {args[1]} exited {done.returncode}")
+        raise Unavailable(f"{program} {args[1]} exited {done.returncode}")
     return done.stdout
 
 
@@ -52,7 +53,8 @@ def tracked(root: Path) -> set[str]:
 
 
 def relative(path: str) -> bool:
-    return bool(path and path.isprintable() and not path.startswith("/")
+    # Selected paths are passed as positional arguments to repository runners.
+    return bool(path and path.isprintable() and not path.startswith(("/", "-"))
                 and "\\" not in path and ".." not in PurePosixPath(path).parts
                 and PurePosixPath(path).as_posix() == path)
 

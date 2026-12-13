@@ -66,10 +66,10 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
 
 def _failures(config: workflow_config.Config, sha: str, selection: Selection,
               suites: dict[str, Answer], plan: dict | None, api, branches: dict[int, str | None]):
-    names = set()
+    jobs = {}
     skipped = set()
     if plan is not None:
-        names = {part.name for part in job_parts(config.jobs)}
+        jobs = {part.name: part for part in job_parts(config.jobs)}
         skipped = {part["name"] for part in plan["skipped"]}
     checks = api(f"{config.api}/commits/{sha}/check-runs?filter=all&per_page=100", "check_runs")
     for check in checks:
@@ -94,7 +94,7 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
         if not identified or None in identified:
             # If the matrix alone controls a static job, a job-level failure is itself
             # evidence. A separate file selector needs the failed test's identity.
-            if name in names and not failure_notes:
+            if name in jobs and not (jobs[name].inputs.keys() & {"go", "ts"}) and not failure_notes:
                 if name not in skipped:
                     yield "HIT", f"{name} was included in the job matrix"
             else:
@@ -176,7 +176,8 @@ def run(config: workflow_config.Config, pulls: list[tuple[int, str, str]], api=c
                     whole = "the merge diff does not establish all pull request paths"
             with tempfile.TemporaryDirectory(prefix="shipline-backtest-") as folder:
                 checkout, inventory = _snapshot(root, merged, Path(folder).resolve())
-                selection = Selection(checkout, config, changed, whole, inventory=inventory)
+                selection = Selection(checkout, config, changed, whole,
+                                      inventory=inventory, live_checkout=root)
                 suites = {kind: selection.suite(kind) for kind in SELECTORS if getattr(config, kind)}
                 plan = selection.jobs() if config.jobs else None
                 counts = [

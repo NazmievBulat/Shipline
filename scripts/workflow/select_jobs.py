@@ -59,12 +59,14 @@ def job_parts(jobs: dict) -> list[JobPart]:
 
 class Selection:
     def __init__(self, root: Path, config: workflow_config.Config, changed: set[str],
-                 whole: str | None = None, *, inventory: set[str] | None = None):
+                 whole: str | None = None, *, inventory: set[str] | None = None,
+                 live_checkout: Path | None = None):
         self.root = root
         self.config = config
         self.changed = changed
         self.whole = whole
         self.inventory = inventory
+        self.live_checkout = live_checkout or root
 
     @cached_property
     def files(self) -> set[str]:
@@ -89,7 +91,8 @@ class Selection:
     @cached_property
     def ts_graph(self) -> tuple[Graph, set[str]] | str:
         try:
-            return select_ts.graph(self.root, self.config.ts, self.files)
+            return select_ts.graph(self.root, self.config.ts, self.files,
+                                   (self.config.main, self.live_checkout))
         except Unavailable as error:
             return str(error)
 
@@ -210,7 +213,10 @@ class Selection:
             for path in sorted(self.changed):
                 if reason := self.whole_for("data", path):
                     return full(reason)
-                sources = {path} | self.data_readers.get(path, set())
+                readers = self.data_readers.get(path)
+                if readers is not None and not readers:
+                    return full(f"unmapped data input: {path}")
+                sources = {path} | (readers or set())
                 impacts = self._job_impacts(path, sources, kinds)
                 direct = set()
                 for part in parts:

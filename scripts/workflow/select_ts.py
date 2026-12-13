@@ -29,7 +29,14 @@ def setup(path: str, config: dict) -> bool:
     )
 
 
-def compiler() -> Path:
+def _trusted(path: Path, checkouts: tuple[Path, ...], tool: str) -> Path:
+    resolved = path.resolve()
+    if any(resolved.is_relative_to(checkout) for checkout in checkouts):
+        raise Unavailable(f"the {tool} is inside the checkout")
+    return resolved
+
+
+def compiler(checkouts: tuple[Path, ...]) -> Path:
     if named := os.getenv("SHIPLINE_TYPESCRIPT"):
         path = Path(named)
     elif tsc := shutil.which("tsc"):
@@ -38,16 +45,22 @@ def compiler() -> Path:
         raise Unavailable("the TypeScript compiler is unavailable")
     if not path.is_absolute() or not path.is_file():
         raise Unavailable("the TypeScript compiler must be an installed absolute entry point")
-    return path.resolve()
+    return _trusted(path, checkouts, "TypeScript compiler")
 
 
-def graph(root: Path, config: dict, files: set[str]) -> tuple[Graph, set[str]]:
+def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]) -> tuple[Graph, set[str]]:
     tsconfig = inside(root, config["tsconfig"])
     for folder in config["roots"]:
         if not inside(root, folder).is_dir():
             raise Unavailable("a TypeScript root is missing")
     selected = tests(config, files)
-    raw = run(root, "node", "-e", _READ_IMPORTS, str(compiler()), str(tsconfig),
+    checkouts = (root, *(checkout.resolve() for checkout in checkouts))
+    entry = compiler(checkouts)
+    node = shutil.which("node")
+    if not node:
+        raise Unavailable("Node.js is unavailable")
+    raw = run(root, str(_trusted(Path(node), checkouts, "Node.js executable")),
+              "-e", _READ_IMPORTS, str(entry), str(tsconfig),
               data=json.dumps({"files": sorted(files), "roots": config["roots"], "tests": sorted(selected)}),
               timeout=GRAPH_SECONDS, env={**os.environ, "NODE_OPTIONS": "", "NODE_PATH": ""})
     try:
@@ -75,6 +88,7 @@ const tests = new Set(input.tests);
 const imports = new Map();
 const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
+const declaration = /\.d\.[cm]?ts$/;
 
 function relative(name) {
   const file = path.relative(root, name);
@@ -110,14 +124,14 @@ function compileConfig() {
   return parsed.options;
 }
 
-function inspect(file, options, resolutionCache, pending) {
+function inspect(file, options, resolutionCache, runtime, runtimeCache, pending) {
   const dependencies = new Set();
   imports.set(file, dependencies);
   if (!extension.test(file)) return;
   const absolute = path.join(root, file);
   const source = ts.createSourceFile(absolute, checkedRead(absolute), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error("a TypeScript source did not parse");
-  if (!tests.has(file) && (!ts.isExternalModule(source) || /\.d\.[cm]?ts$/.test(file))) {
+  if (!tests.has(file) && (!ts.isExternalModule(source) || declaration.test(file))) {
     setup.add(file);
   }
   function add(name) {
@@ -131,7 +145,18 @@ function inspect(file, options, resolutionCache, pending) {
     dependencies.add(imported);
     if (!imports.has(imported)) pending.add(imported);
   }
-  function resolve(specifier) {
+  function addModule(module) {
+    const resolved = module.resolvedFileName;
+    const original = module.originalPath || resolved;
+    const installed = original.split(path.sep).includes("node_modules") &&
+      resolved.split(path.sep).includes("node_modules");
+    if (!module.isExternalLibraryImport || files.has(relative(resolved)) || !installed) {
+      add(resolved);
+      return true;
+    }
+    return false;
+  }
+  function resolve(specifier, typeOnly = false) {
     if (!specifier || !ts.isStringLiteralLike(specifier)) {
       throw new Error("a TypeScript import is computed at runtime");
     }
@@ -143,13 +168,17 @@ function inspect(file, options, resolutionCache, pending) {
                                           undefined, mode).resolvedModule;
       if (!module) continue;
       resolved = true;
-      const original = module.originalPath || module.resolvedFileName;
-      if (!module.isExternalLibraryImport || files.has(relative(module.resolvedFileName))) {
-        add(module.resolvedFileName);
-      } else if (!original.split(path.sep).includes("node_modules")) {
-        throw new Error("a TypeScript dependency is outside its project");
-      } else if (module.originalPath && !module.resolvedFileName.split(path.sep).includes("node_modules")) {
-        add(module.resolvedFileName);
+      const local = addModule(module);
+      if (!typeOnly && declaration.test(module.resolvedFileName)) {
+        // TypeScript can type-check an explicit .js import using a .d.ts. Follow
+        // the executable implementation too, since tests load that at runtime.
+        const implementation = ts.resolveModuleName(name, absolute, runtime, ts.sys,
+                                                     runtimeCache, undefined, mode).resolvedModule;
+        if (implementation && !declaration.test(implementation.resolvedFileName)) {
+          addModule(implementation);
+        } else if (local && !isBuiltin(name)) {
+          throw new Error("a TypeScript runtime dependency could not be resolved");
+        }
       }
     }
     if (!resolved && !isBuiltin(name)) {
@@ -161,11 +190,11 @@ function inspect(file, options, resolutionCache, pending) {
   }
   function visit(node) {
     if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
-      resolve(node.moduleSpecifier);
+      resolve(node.moduleSpecifier, node.isTypeOnly || node.importClause?.isTypeOnly);
     } else if (ts.isExternalModuleReference(node)) {
       resolve(node.expression);
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
-      resolve(node.argument.literal);
+      resolve(node.argument.literal, true);
     } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
                (ts.isIdentifier(node.expression) && node.expression.text === "require") ||
                (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression) &&
@@ -180,12 +209,14 @@ function inspect(file, options, resolutionCache, pending) {
 try {
   const options = compileConfig();
   const resolutionCache = ts.createModuleResolutionCache(root, file => file, options);
+  const runtime = {...options, noDtsResolution: true};
+  const runtimeCache = ts.createModuleResolutionCache(root, file => file, runtime);
   const pending = new Set(input.files.filter(file => (extension.test(file) || tests.has(file)) &&
     input.roots.some(folder => folder === "." || file.startsWith(folder + "/"))));
   while (pending.size) {
     const file = pending.values().next().value;
     pending.delete(file);
-    inspect(file, options, resolutionCache, pending);
+    inspect(file, options, resolutionCache, runtime, runtimeCache, pending);
   }
   const edges = Object.fromEntries([...imports].map(([file, dependencies]) => [file, [...dependencies]]));
   console.log(JSON.stringify({imports: edges, setup: [...setup]}));

@@ -214,8 +214,15 @@ def matrix_unproven(
     notes = job_notes(planners[0])
 
     def sha(title: str) -> str | None:
-        values = [note.get("message", "").strip() for note in notes if note.get("title") == title]
-        return values[0] if len(values) == 1 and re.fullmatch(r"[0-9a-f]{40}", values[0]) else None
+        values = set()
+        for note in notes:
+            if note.get("title") != title:
+                continue
+            message = note.get("message")
+            if not isinstance(message, str) or not re.fullmatch(r"[0-9a-f]{40}", message.strip()):
+                return None
+            values.add(message.strip())
+        return values.pop() if len(values) == 1 else None
 
     merge, noted_tree = sha(NOTES.merge_tested), sha(NOTES.files_tested)
     if not merge or not noted_tree or (tree is not None and tree != noted_tree):
