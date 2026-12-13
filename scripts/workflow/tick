@@ -2387,10 +2387,16 @@ while read -r number draft base; do
     ((started == 0)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
-    head=$(gh pr view "$number" --json state,headRefName,headRefOid \
+    current=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
-    [[ $head == 'OPEN '* ]] || continue
-    review_route "$number" "${head##* }" || { tick_failed; continue; }
+    read -r pull_state branch head <<<"$current"
+    [[ $pull_state != CLOSED && $pull_state != MERGED ]] || continue
+    if [[ $pull_state != OPEN || -z $branch || ! $head =~ ^[0-9a-f]{40}$ ]]; then
+      echo "cannot read the published head of pull request $number; the next tick tries again" >&2
+      tick_failed
+      continue
+    fi
+    review_route "$number" "$head" || { tick_failed; continue; }
     if [[ $route == wait ]]; then
       auto_wait "$number"
       continue
@@ -2402,7 +2408,7 @@ while read -r number draft base; do
     if [[ $base == main ]]; then
       ((shadow)) || rm -f "$mark" || { tick_failed; continue; }
     else
-      [[ ! -r $mark || $(<"$mark") != "${head##* }" ]] || continue
+      [[ ! -r $mark || $(<"$mark") != "$head" ]] || continue
     fi
     # Published independent rounds survive session restarts. Only the owner's allowance
     # for the exact next round may exceed the two-round limit.
@@ -2419,13 +2425,13 @@ while read -r number draft base; do
       continue
     fi
     read -r round sent_back <<<"$history"
-    branch=${head#* }
     if ((shadow)); then
       python3 -B "$here/reviewer_start.py" --shadow "$main/$SHIPLINE_STATE_FOLDER" "$number" \
-        "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" 9>&- &&
+        "$head" "$((round + 1))" "$sent_back" "$branch" 9>&- &&
         shadow_start review "$number" "$reviewer"
     else
-      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" "$reviewer" 9>&-
+      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" \
+        "$head" "$((round + 1))" "$sent_back" "$branch" "$reviewer" 9>&-
     fi
     started=$?
     ((started == 0 || started == 2 || started == 75)) || tick_failed

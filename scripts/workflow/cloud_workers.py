@@ -1373,7 +1373,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
     pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
     failed = 0
-    if program != "auto":
+    if program != "auto" and config.review_program != "auto":
         # Only `auto` measures the cloud's room. A cloud reviewer it started still has its round
         # noted and ends, and a ceiling it kept is no longer shown.
         for path in _records(notes):
@@ -1431,6 +1431,8 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             _write(path, record)
             if _review_done(notes, path, record, pull):
                 continue
+            if program != "auto" and _role(record) == "worker":
+                continue
             # Reports the poll could not read yet may be the life or the change looked for.
             if pull is None or path.with_suffix(".unread").exists():
                 continue
@@ -1454,7 +1456,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             print(f"{path.name}: cannot move it: {error}", file=sys.stderr)
             failed = 1
     state["in_flight"] = _flights_now(notes, pulls)
-    state["program"] = program
+    state["program"] = "auto"
     notes.mkdir(parents=True, exist_ok=True)
     _write(notes / CEILING, state)
     return failed

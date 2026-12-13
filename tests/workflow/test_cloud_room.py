@@ -1012,7 +1012,10 @@ def test_review_program_does_not_start_a_codex_reviewer_on_a_draft(workflow: Wor
     assert not workflow.is_running("codex-7")
 
 
-def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(workflow: Workflow) -> None:
+@pytest.mark.parametrize("retryable", [False, True])
+def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(
+    workflow: Workflow, retryable: bool,
+) -> None:
     workflow.add_pull_request(7, draft=False)
     env = _auto(workflow)
     config = workflow.repo / "shipline.json"
@@ -1022,12 +1025,27 @@ def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(workflow: Workflo
     folder.mkdir(parents=True, exist_ok=True)
     hand_back = folder / "merge-review-7"
     hand_back.write_text(json.dumps({"reason": "checks failed"}))
+    if retryable:
+        _refused(workflow, 7, "review")
 
     done = workflow.run_script("tick", env=env)
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-7")
     assert not hand_back.exists()
+
+
+def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = {**_auto(workflow), "WORKFLOW_WORKER_PROGRAM": "claude"}
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+
+    first = workflow.run_script("tick", env=env)
+    later = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(_NOW + 180)})
+
+    assert first.returncode == later.returncode == 0, first.stderr + later.stderr
+    assert "cloud-places  1 in flight, ceiling 20" in workflow.run("list", env=env).stdout
 
 
 def test_auto_gives_work_without_screen_changes_to_codex(workflow: Workflow) -> None:

@@ -210,7 +210,8 @@ def start(
             reason = (done.stderr or done.stdout).strip()
             # Setup can print before the resource check. Its progress is not a wait cause.
             deferred = re.compile(
-                    r".*(memory is short|the processors are overloaded:.*|Codex count full .*|another Codex start is under way)"
+                r".*(memory is short|the processors are overloaded:.*|Codex count full .*"
+                r"|another Codex start is under way)"
                 r"; the next tick tries this start again"
             )
             reason = next(
