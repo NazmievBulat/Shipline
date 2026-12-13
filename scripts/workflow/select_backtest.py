@@ -92,9 +92,10 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
                          or note.get("title") == "Shipline failing test"]
         identified = {_test_evidence(note, selection) for note in failure_notes}
         if not identified or None in identified:
-            # If the matrix alone controls a static job, a job-level failure is itself
-            # evidence. A separate file selector needs the failed test's identity.
-            if name in jobs and not (jobs[name].inputs.keys() & {"go", "ts"}) and not failure_notes:
+            # The matrix identifies a build without a test ID. A test job can
+            # narrow its files independently, including when it has path inputs.
+            if (name in jobs and "image" in jobs[name].detail
+                    and not (jobs[name].inputs.keys() & {"go", "ts"}) and not failure_notes):
                 if name not in skipped:
                     yield "HIT", f"{name} was included in the job matrix"
             else:

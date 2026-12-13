@@ -136,10 +136,10 @@ failed attempts that later passed on retry. A failing annotation naming a TypeSc
 spec or a package's Go test file identifies the test. CI can alternatively add an annotation
 titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts"}`. For Go use the same package
-argument returned in `tests`. A check with the exact name of a configured job or shard is
-also evidence for the job matrix. Record failing test identifiers for jobs with Go or
-TypeScript inputs and for any job that narrows tests within a row. Check results identify
-the main commit they ran on, so the backtest includes all failures on the replayed main commits.
+argument returned in `tests`. The exact check name identifies an omitted matrix row or
+a selected image build. Record failing test identifiers for test jobs, including rows
+selected by path. Check results identify the main commit they ran on, so the backtest
+includes all failures on the replayed main commits.
 
 Misses print first. Exit status `1` means at least one miss, `2` means the history or
 some failure evidence could not be verified, and `0` means no known failure was missed.

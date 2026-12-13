@@ -1068,8 +1068,10 @@ def selection_repo(workflow: Workflow) -> Workflow:
         "web/src/reader.ts": 'export {value} from "@/value"; export const data = "one.json";',
         "web/src/runtime.d.ts": "export declare const data: string;",
         "web/src/runtime.js": 'export const data = "runtime";',
+        "web/src/implementation.ts": "export const value = 1;",
+        "web/src/implementation.js": "export const value = 2;",
         "web/specs/reader.spec.ts": 'import "../src/reader";',
-        "web/specs/other.spec.ts": 'import "../src/runtime.js";',
+        "web/specs/other.spec.ts": 'import "../src/runtime.js"; import "../src/implementation.js";',
         "web/setup.ts": "export {};",
         "data/one.json": "{}",
         "data/two.json": "{}",
@@ -1128,7 +1130,8 @@ def selection_repo(workflow: Workflow) -> Workflow:
             "web/src/reader.ts": ["web/src/value.ts"],
             "web/specs/reader.spec.ts": ["web/src/reader.ts"],
             "web/src/runtime.js": [],
-            "web/specs/other.spec.ts": ["web/src/runtime.js"],
+            "web/src/implementation.js": [],
+            "web/specs/other.spec.ts": ["web/src/runtime.js", "web/src/implementation.js"],
         }
         workflow.fake("node", "#!/bin/sh\ncat >/dev/null\ncat <<'GRAPH'\n"
                       + json.dumps({"imports": edges, "setup": []}) + "\nGRAPH\n")
@@ -1159,6 +1162,9 @@ def test_selection_ts_aliases_and_data_readers(selection_repo: Workflow) -> None
     assert _selection(selection_repo, "ts", "data/two.json")["tests"] == ["web/specs/other.spec.ts"]
     assert _selection(selection_repo, "ts", "data/schema.json")["whole"]
     assert _selection(selection_repo, "ts", "web/src/runtime.js")["tests"] == ["web/specs/other.spec.ts"]
+    assert _selection(selection_repo, "ts", "web/src/implementation.js")["tests"] == [
+        "web/specs/other.spec.ts"
+    ]
 
 
 def test_selection_whole_for_main_manual_and_unmapped(selection_repo: Workflow) -> None:
@@ -1239,8 +1245,11 @@ def test_selection_backtest_prints_a_miss_first(selection_repo: Workflow) -> Non
     assert "jobs 2 of 7" in done.stdout
 
 
-@pytest.mark.parametrize("identified", [True, False], ids=["identified", "unidentified"])
-def test_selection_backtest_eight_merges(selection_repo: Workflow, identified: bool) -> None:
+@pytest.mark.parametrize(("identified", "paths_only"), [(True, False), (False, False), (False, True)],
+                         ids=["identified", "unidentified", "unidentified-path-job"])
+def test_selection_backtest_eight_merges(
+    selection_repo: Workflow, identified: bool, paths_only: bool
+) -> None:
     paths = ("server/leaf/leaf.go", "server/shared/shared.go", "web/src/value.ts", "data/one.json",
              "data/two.json", "web/setup.ts", "image/Dockerfile", "data/schema.json")
     pulls = []
@@ -1250,6 +1259,12 @@ def test_selection_backtest_eight_merges(selection_repo: Workflow, identified: b
         selection_repo.git("commit", "--quiet", "-am", f"Change {number}")
         commit = selection_repo.git("rev-parse", "HEAD")
         pulls.append((number, commit, commit))
+
+    if paths_only:
+        config = selection_repo.repo / "shipline.json"
+        given = json.loads(config.read_text())
+        given["jobs"]["CI: server tests"] = {"paths": ["server/**"]}
+        config.write_text(json.dumps(given))
 
     done = _python(selection_repo, """\
         import json

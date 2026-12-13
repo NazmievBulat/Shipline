@@ -89,6 +89,7 @@ const imports = new Map();
 const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
 const declaration = /\.d\.[cm]?ts$/;
+const runtimeExtensions = {".ts": [".js"], ".tsx": [".js", ".jsx"], ".mts": [".mjs"], ".cts": [".cjs"]};
 
 function relative(name) {
   const file = path.relative(root, name);
@@ -156,6 +157,14 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
     }
     return false;
   }
+  function addRuntimeSiblings(name) {
+    const extension = path.extname(name);
+    if (declaration.test(name)) return;
+    for (const extensionForRuntime of runtimeExtensions[extension] || []) {
+      const candidate = name.slice(0, -extension.length) + extensionForRuntime;
+      if (files.has(relative(candidate))) add(candidate);
+    }
+  }
   function resolve(specifier, typeOnly = false) {
     if (!specifier || !ts.isStringLiteralLike(specifier)) {
       throw new Error("a TypeScript import is computed at runtime");
@@ -169,14 +178,16 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       if (!module) continue;
       resolved = true;
       const local = addModule(module);
-      if (!typeOnly && declaration.test(module.resolvedFileName)) {
-        // TypeScript can type-check an explicit .js import using a .d.ts. Follow
-        // the executable implementation too, since tests load that at runtime.
+      const typed = module.resolvedFileName;
+      if (!typeOnly && runtimeExtensions[path.extname(typed)]) {
+        // An explicit .js import can type-check against .ts or .d.ts while
+        // executing JavaScript. Keep both edges for tracked implementations.
+        if (local) addRuntimeSiblings(typed);
         const implementation = ts.resolveModuleName(name, absolute, runtime, ts.sys,
                                                      runtimeCache, undefined, mode).resolvedModule;
         if (implementation && !declaration.test(implementation.resolvedFileName)) {
-          addModule(implementation);
-        } else if (local && !isBuiltin(name)) {
+          if (addModule(implementation)) addRuntimeSiblings(implementation.resolvedFileName);
+        } else if (local && declaration.test(typed) && !isBuiltin(name)) {
           throw new Error("a TypeScript runtime dependency could not be resolved");
         }
       }
