@@ -1056,6 +1056,7 @@ def selection_repo(workflow: Workflow) -> Workflow:
 
     install_shipline(workflow)
     files = {
+        ".gitattributes": "web/** export-ignore\n",
         "server/go.mod": "module example-app\n\ngo 1.22\n",
         "server/shared/shared.go": "package shared\nconst Value = 1\n",
         "server/leaf/leaf.go": 'package leaf\nimport "example-app/shared"\nvar Value = shared.Value\n',
@@ -1301,6 +1302,25 @@ def test_selection_jobs_writes_github_matrix_and_notices(selection_repo: Workflo
 
     output.unlink()
     done = selection_repo.shipline("select", "jobs", "HEAD^2", "--github", env=env)
+    assert done.returncode == 0, done.stderr
+    assert len(json.loads(output.read_text().removeprefix("matrix="))["include"]) == 7
+    assert all(note["title"] != "Shipline job skipped" for note in annotations(done.stdout))
+
+    output.unlink()
+    done = _python(selection_repo, """\
+        import os
+        from pathlib import Path
+        from select_jobs import Selection, main
+
+        original = Selection.jobs
+        def changed_checkout(self):
+            answer = original(self)
+            Path("web/setup.ts").write_text("export const changed = true")
+            return answer
+        Selection.jobs = changed_checkout
+        os.environ.update(GITHUB_EVENT_NAME="pull_request", GITHUB_OUTPUT=sys.argv[2])
+        sys.exit(main(["jobs", "HEAD^1", "--github"]))
+        """, str(output))
     assert done.returncode == 0, done.stderr
     assert len(json.loads(output.read_text().removeprefix("matrix="))["include"]) == 7
     assert all(note["title"] != "Shipline job skipped" for note in annotations(done.stdout))

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Built-in test and CI job selection.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+exec python3 -B "$here/select_jobs.py" "$@"

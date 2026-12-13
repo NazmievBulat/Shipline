@@ -37,8 +37,12 @@ def git(root: Path, *args: str) -> str:
     return run(root, "git", *args)
 
 
+def commit(root: Path, ref: str) -> str:
+    return git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
+
+
 def diff(root: Path, base: str, head: str | None = None) -> set[str]:
-    base = git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    base = commit(root, base)
     return set(git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z",
                    base, *([head] if head else []), "--").split("\0")) - {""}
 

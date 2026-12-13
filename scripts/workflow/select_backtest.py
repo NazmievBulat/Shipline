@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import re
-import tarfile
+import subprocess
 import tempfile
 from pathlib import Path
 
 import ci_proof
 import workflow_config
 from select_jobs import SELECTORS, Selection, job_parts
-from selection import Answer, Unavailable, diff, git, relative
+from selection import GRAPH_SECONDS, Answer, Unavailable, diff, git, relative
 
 FAILED = {"failure", "timed_out", "action_required", "startup_failure"}
 
@@ -110,7 +110,7 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
 
 def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
     """Read Git objects without running checkout filters, worktree hooks or symlinks."""
-    checkout, archive = folder / "tree", folder / "snapshot.tar"
+    checkout = folder / "tree"
     checkout.mkdir()
     objects = {}
     paths = set()
@@ -122,26 +122,33 @@ def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
         paths.add(name)
         if mode in ("100644", "100755"):
             objects[name] = oid
-    git(root, "archive", "--format=tar", "--output=" + str(archive), commit)
     try:
-        with tarfile.open(archive) as source:
-            for member in source:
-                if not member.isfile() or member.name not in objects:
-                    continue
-                with source.extractfile(member) as blob:
-                    target = checkout / member.name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    digest = hashlib.sha1(f"blob {member.size}\0".encode(), usedforsecurity=False)
-                    with target.open("xb") as copied:
-                        for chunk in iter(lambda: blob.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                            copied.write(chunk)
-                    if digest.hexdigest() != objects.pop(member.name):
-                        raise Unavailable("a historical file was transformed by git archive")
-    except (tarfile.TarError, OSError):
+        with tempfile.TemporaryFile(dir=folder) as blobs:
+            subprocess.run(
+                ["git", "cat-file", "--batch"], cwd=root,
+                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                input="".join(oid + "\n" for oid in objects.values()).encode(),
+                stdout=blobs, stderr=subprocess.DEVNULL, timeout=GRAPH_SECONDS, check=True,
+            )
+            blobs.seek(0)
+            for name, oid in objects.items():
+                header = blobs.readline().split()
+                if len(header) != 3 or header[:2] != [oid.encode(), b"blob"] or not header[2].isdigit():
+                    raise Unavailable("a historical blob is unavailable")
+                target = checkout / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as copied:
+                    remaining = int(header[2])
+                    while remaining:
+                        chunk = blobs.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise Unavailable("a historical blob was incomplete")
+                        copied.write(chunk)
+                        remaining -= len(chunk)
+                if blobs.read(1) != b"\n":
+                    raise Unavailable("a historical blob was incomplete")
+    except (OSError, subprocess.SubprocessError):
         raise Unavailable("a historical tree could not be copied") from None
-    if objects:
-        raise Unavailable("git archive omitted files from the historical tree")
     return checkout, paths
 
 

@@ -16,7 +16,7 @@ import select_data
 import select_go
 import select_ts
 import workflow_config
-from selection import Answer, Graph, Unavailable, diff, git, matches, relative, tracked, under
+from selection import Answer, Graph, Unavailable, commit, diff, git, matches, relative, tracked, under
 
 SKIP_NOTE = "Shipline job skipped"
 SELECTORS = ("go", "ts", "data")
@@ -266,8 +266,8 @@ def _files(path: Path) -> set[str]:
     return set(listing.split("\0") if "\0" in listing else listing.splitlines()) - {""}
 
 
-def _github(config: workflow_config.Config, answer: dict, output: str) -> None:
-    for note in ci_proof.notes({}, config):
+def _github(config: workflow_config.Config, answer: dict, output: str, merge: str | None) -> None:
+    for note in ci_proof.notes({}, config, commit=merge):
         print(note)
     for skipped in answer["skipped"]:
         print(ci_proof.notice(SKIP_NOTE, json.dumps(skipped)))
@@ -308,25 +308,31 @@ def main(argv: list[str]) -> int:
             return select_backtest.main(root, config, args.merged)
         whole = _whole(root, args.base)
         changed = set()
+        merge = None
         if not whole:
             try:
-                actual = diff(root, args.base)
+                base = commit(root, args.base)
+                if output:
+                    lineage = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+                    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or len(lineage) != 3
+                            or lineage[1] != base or diff(root, lineage[0])):
+                        raise Unavailable("the GitHub run could not establish its checked-out pull request merge")
+                    merge = lineage[0]
+                actual = diff(root, base, merge)
                 changed = _files(args.files_from) if args.files_from else actual
                 if any(not relative(path) for path in actual | changed):
                     whole = "a changed filename cannot be represented safely"
-                if output:
-                    base = git(root, "rev-parse", "--verify", "--end-of-options",
-                               f"{args.base}^{{commit}}").strip()
-                    lineage = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
-                    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or len(lineage) != 3
-                            or lineage[1] != base or changed != actual or diff(root, "HEAD")):
-                        whole = "the GitHub run could not establish its checked-out pull request merge"
+                if output and changed != actual:
+                    whole = "the supplied file list differs from the tested merge"
             except (OSError, UnicodeError, Unavailable) as error:
                 whole = str(error) if isinstance(error, Unavailable) else "the changed file list could not be read"
         selection = Selection(root, config, changed, whole)
         answer = selection.jobs() if args.selector == "jobs" else selection.suite(args.selector).json()
         if output:
-            _github(config, answer, output)
+            if merge and (commit(root, "HEAD") != merge or diff(root, merge)):
+                answer = Selection(root, config, set(), "the checkout changed during selection").jobs()
+                merge = None
+            _github(config, answer, output, merge)
         else:
             print(json.dumps(answer))
         return 0
