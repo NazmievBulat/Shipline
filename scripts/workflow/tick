@@ -2327,7 +2327,13 @@ machine_pick_pending() {
   local mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 contents
   [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 && -f $mark ]] || return 1
   contents=$(<"$mark") || return 1
-  [[ $contents != '{'* ]]
+  [[ $contents != '{'* ]] || return 1
+  [[ ${2:-} != codex || ( $contents != released && $contents != released$'\n'* ) ]]
+}
+# Preserve the pick's launch notice when the resolved route gives up its Codex place.
+release_codex_place() {
+  ((shadow == 0)) && machine_pick_pending "$1" codex || return 0
+  python3 -B "$here/ticket_starts.py" release-codex-place "$main" "$1" 9>&- 8>&-
 }
 # A memory wait holds the later local starts. A held worker the pick selected names it too.
 memory_held() {
@@ -2341,7 +2347,7 @@ memory_held() {
 picked_drafts=() other_drafts=()
 while read -r number draft base; do
   [[ $number =~ ^[0-9]+$ && $draft == true ]] || continue
-  if machine_pick_pending "$number" &&
+  if machine_pick_pending "$number" codex &&
       ! grep -qE "^(ticket|audit|review|codex)-$number " <<<"$running"; then
     picked_drafts+=("$number $draft $base")
   else
@@ -2432,6 +2438,7 @@ while read -r number draft base; do
     auto_route "$number" worker || { tick_failed; continue; }
     case $route in
       cloud)
+        release_codex_place "$number" || { tick_failed; continue; }
         session start worker "$number" medium cloud
         ;;
       codex)
@@ -2441,6 +2448,7 @@ while read -r number draft base; do
         session start worker "$number" medium codex
         ;;
       claude)
+        release_codex_place "$number" || { tick_failed; continue; }
         ! memory_held "$number" || continue
         paced_if_picked "$number" auto || continue
         release_refused "$number" || { tick_failed; continue; }
@@ -2460,6 +2468,7 @@ while read -r number draft base; do
     # A reservation, a recorded program or a fix-round marker holds even after the default
     # changes. Both alternative programs share the conservative screen routing.
     if cloud_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
+      release_codex_place "$number" || { tick_failed; continue; }
       python3 -B "$here/cloud_workers.py" allowed "$main" || continue
       session start worker "$number" medium cloud
     elif codex_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
@@ -2468,6 +2477,7 @@ while read -r number draft base; do
       session start worker "$number" medium codex
     else
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] || continue
+      release_codex_place "$number" || { tick_failed; continue; }
       ! memory_held "$number" || continue
       paced_if_picked "$number" || continue
       session start worker "$number"

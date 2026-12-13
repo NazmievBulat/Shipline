@@ -507,6 +507,12 @@ if [[ -d $starts ]]; then
     if lines=$(jq -er '.lines | map(strings) | select(length > 0) | join("\n")' "$event"); then
       start_files+=("$event")
       while IFS= read -r line; do
+        if [[ $line =~ ^([0-9]+)\ started\ elsewhere\ \(start\ in\ progress\)$ ]]; then
+          lock=$main/$SHIPLINE_STATE_FOLDER/start-${BASH_REMATCH[1]}.lock
+          # A competing start can end without leaving a start or wait that replaces its notice.
+          flock --shared --nonblock --conflict-exit-code 75 5 2>/dev/null 5<"$lock"
+          (($? == 75)) || continue
+        fi
         # Older picks queued a start notice before launching the reserved worker.
         if [[ $line =~ ^started\ ([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
           mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]}

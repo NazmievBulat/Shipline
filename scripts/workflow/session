@@ -1028,8 +1028,15 @@ codex_occupancy() (
 )
 
 codex_pick_pending() {
-  local contents
-  [[ -f $1 ]] && contents=$(<"$1") && [[ $contents != '{'* ]]
+  local contents recorded record=${1%/*}/worker-program-${1##*-}
+  [[ -f $1 ]] && contents=$(<"$1") &&
+    [[ $contents != '{'* && $contents != released && $contents != released$'\n'* ]] || return 1
+  # An explicit reroute frees the place even before a tick processes the pick.
+  if { recorded=$(<"$record"); } 2>/dev/null &&
+      [[ $recorded =~ ^[[:space:]]*(claude|cloud)[[:space:]]*$ ]]; then
+    return 1
+  fi
+  return 0
 }
 
 # Why a start would wait now, in `reason`; fails when it would not.

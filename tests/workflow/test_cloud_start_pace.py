@@ -2033,7 +2033,9 @@ def test_only_a_completed_start_replaces_a_queued_wait(workflow: Workflow, later
     (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
     workflow.orchestrator("idle")
 
-    done = workflow.run_script("wake", env=_at(23))
+    with (pending.parent / "start-21.lock").open("a") as starting:
+        fcntl.flock(starting, fcntl.LOCK_EX)
+        done = workflow.run_script("wake", env=_at(23))
 
     assert done.returncode == 0, done.stderr
     [check_in] = workflow.sent()
@@ -2272,10 +2274,91 @@ def test_a_later_line_for_the_ticket_replaces_a_queued_start_in_progress(
     (pending / "2000-1.json").write_text(json.dumps({"lines": [later]}) + "\n")
     workflow.orchestrator("idle")
 
-    done = workflow.run_script("wake", env=_at(23))
+    with (pending.parent / "start-21.lock").open("a") as first, \
+         (pending.parent / "start-22.lock").open("a") as second:
+        fcntl.flock(first, fcntl.LOCK_EX)
+        fcntl.flock(second, fcntl.LOCK_EX)
+        done = workflow.run_script("wake", env=_at(23))
 
     assert done.returncode == 0, done.stderr
     [check_in] = workflow.sent()
     assert check_in.count("21 started elsewhere (start in progress)") == int(later == provisional)
     assert later in check_in
     assert other in check_in
+
+
+@pytest.mark.parametrize("program", ["codex", "auto"])
+@pytest.mark.parametrize("reserve", [0, 1])
+def test_memory_is_reported_before_the_codex_count_limit(
+    workflow: Workflow, program: str, reserve: int,
+) -> None:
+    _settings(workflow, codex_workers=1 + reserve, codex_review_reserve=reserve)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    assert workflow.run("start", "worker", "21", "medium", "codex").returncode == 0
+    _backend(workflow, 22, "scripts/example-22.py")
+    _in_flight(workflow, 5, _start_now())
+    _settings(workflow, cloud_sessions=1)
+    workflow.pressure_file.write_text("some avg60=10.001 total=1\n")
+
+    printed = _pick(workflow, _start_now(), program)
+
+    assert _labelled(workflow) == []
+    assert "22 waits: memory is short" in printed
+    assert "22 waits: the machine (memory is short)" in _told(workflow)
+
+
+@pytest.mark.parametrize("override", ["claude", "cloud"])
+def test_an_explicit_reroute_releases_a_pick_before_the_next_tick(
+    workflow: Workflow, override: str,
+) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    (notes / "worker-program-21").write_text(f" {override} \n")
+
+    worker = workflow.run("room", "codex", "--worker", "22")
+    review = workflow.run("room", "codex", "--review")
+
+    assert worker.returncode == 0, worker.stdout
+    assert review.returncode == 0, review.stdout
+    _backend(workflow, 22, "scripts/example-22.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22"]
+
+
+def test_a_pick_rerouted_to_screen_work_releases_its_codex_place(workflow: Workflow) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    (workflow.state / "body-21").write_text("Build the settings screen.\n\n## Files\nweb/settings.html\n")
+    _backend(workflow, 22, "scripts/example-22.py")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    assert "processors are overloaded" in done.stderr
+    assert _labelled(workflow) == ["21", "22"]
+
+
+def test_wake_clears_a_provisional_notice_after_the_start_lock_is_released(
+    workflow: Workflow,
+) -> None:
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    notes = _notes(workflow)
+    provisional = "21 started elsewhere (start in progress)"
+    with (notes / "start-21.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    assert provisional in _told(workflow)
+
+    workflow.orchestrator("idle")
+    done = workflow.run_script("wake", env=_at(23, 15))
+
+    assert done.returncode == 0, done.stderr
+    assert all(provisional not in message for message in workflow.sent())

@@ -6,6 +6,7 @@
     ticket_starts.py machine-holds <main> [program [N]]
                                                why a start on the machine waits now, if it does
     ticket_starts.py confirm-worker-launch <main> <N> [--elsewhere]  save a worker's launch
+    ticket_starts.py release-codex-place <main> <N>  release the place of a rerouted pick
     ticket_starts.py worker-launches <main> <results>  record picked workers' launch outcomes
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
@@ -42,7 +43,8 @@ worker program; Codex's screen check, kept in `route-N` per head and description
 
 - Codex starts on the machine use free memory and `codex_workers`, leaving
   `codex_review_reserve` places free for reviews. Up to `machine_starts_per_tick` a pick,
-  without load or time spacing. Selected workers hold their places until they launch.
+  without load or time spacing. Selected workers hold their places until they launch or
+  are routed to another program.
 - Local Claude waits until memory and load have been under the ceilings of `session start`
   for 10 minutes, nothing started in the last 5 and the usage window allows starts. One a pick.
 - A start that goes to the cloud (`cloud`, or `auto` while the cloud has room) waits for none
@@ -128,6 +130,7 @@ ROUTE_SECONDS = 60
 # The checks of one pick together, under the lock of `decide`: none starts after this long.
 ROUTE_PICK_SECONDS = 90
 PROGRAMS = ("auto", "claude", "cloud", "codex")
+RELEASED_PICK = "released"
 
 CONFIG = workflow_config.current()
 LABEL = CONFIG.labels.workflow
@@ -608,6 +611,10 @@ def usage_wait(moment: int) -> str | None:
 
 
 def write_hold_note(path: Path, value: dict[str, Any]) -> None:
+    write_private_note(path, json.dumps(value) + "\n")
+
+
+def write_private_note(path: Path, contents: str) -> None:
     """Publish a private, complete record, as the room sampler does."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
@@ -615,7 +622,7 @@ def write_hold_note(path: Path, value: dict[str, Any]) -> None:
     ) as out:
         temporary = Path(out.name)
         try:
-            out.write(json.dumps(value) + "\n")
+            out.write(contents)
             out.close()
             temporary.replace(path)
         finally:
@@ -725,6 +732,9 @@ def launch_origin(mark: Path) -> Path:
 
 def confirm_worker_launch(mark: Path, number: str, contents: str, elsewhere: bool = False) -> str:
     started = f"started {number}"
+    header, _, priority_name = contents.partition("\n")
+    if header == RELEASED_PICK:
+        contents = priority_name
     confirmed = contents.startswith("{")
     if contents in priority.PRIORITIES:
         line = f"{started} (priority {contents})"
@@ -1087,6 +1097,24 @@ def retire_machine_pick(mark: Path) -> None:
         pass
 
 
+def release_codex_place(notes: Path, number: str) -> None:
+    """Keep the pick's launch notice but give up the place when the tick routes it away."""
+    mark = notes / f"machine-pick-{number}"
+    with machine_pick_lock(notes, number) as available:
+        if not available:
+            return
+        try:
+            contents = mark.read_text()
+        except FileNotFoundError:
+            return
+        if contents.startswith(("{", RELEASED_PICK + "\n")):
+            return
+        if not contents:
+            # A legacy empty pick may already have an undelivered selection notice.
+            mark.with_name(f"retired-{mark.name}").touch(mode=0o600)
+        write_private_note(mark, RELEASED_PICK + "\n" + contents)
+
+
 def pending_machine_starts(
     notes: Path, pulls: dict[str, dict[str, Any]], sessions: set[str]
 ) -> int:
@@ -1103,18 +1131,18 @@ def pending_machine_starts(
             and not (notes / f"cloud-{number}").exists()
         )
         with machine_pick_lock(notes, number) as available:
-            if not available:
-                pending += int(bool(waiting))
-                continue
             try:
-                confirmed = mark.read_text().startswith("{")
+                contents = mark.read_text()
             except FileNotFoundError:
                 continue
-            if confirmed:
+            if contents.startswith("{"):
                 continue  # Only publication retires the worker's launch notice.
             if waiting:
-                pending += 1
-            else:
+                if not contents.startswith(RELEASED_PICK + "\n") and recorded_program(notes, number) not in (
+                    "claude", "cloud"
+                ):
+                    pending += 1
+            elif available:
                 retire_machine_pick(mark)
     return pending
 
@@ -1129,8 +1157,6 @@ def codex_count_wait(count: int) -> str | None:
 
 
 def codex_wait(count: int, number: str = "") -> str | None:
-    if reason := codex_count_wait(count):
-        return reason
     command = ["bash", str(here / "session"), "room", "codex"]
     if number:
         command.extend(("--worker", number))
@@ -1138,7 +1164,10 @@ def codex_wait(count: int, number: str = "") -> str | None:
         command,
         capture_output=True, text=True, check=False, timeout=GIT_SECONDS,
     )
-    return (room.stdout.strip() or "Codex room could not be read") if room.returncode else None
+    if room.returncode:
+        return room.stdout.strip() or "Codex room could not be read"
+    # The caller may have counted starts that the room probe cannot yet see.
+    return codex_count_wait(count)
 
 
 def recorded_program(notes: Path, number: str) -> str | None:
@@ -1409,7 +1438,10 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 break
             if where == "wait":
                 wait = routes.auto_wait(pull, free - len(cloud))
-                print(f"{number} waits: {wait}")
+                admission_wait = None
+                if wait.startswith(CODEX_FULL) and codex_count_wait(occupied):
+                    admission_wait = codex_wait(occupied, number)
+                print(f"{number} waits: {admission_wait or wait}")
                 if wait in (BOTH_TIGHT, USAGE_UNREAD):
                     held_auto = True
                     unread = unread or wait == USAGE_UNREAD
@@ -1418,9 +1450,8 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                         told = BOTH_TIGHT if wait == BOTH_TIGHT else MACHINE_WAIT
                         lines["next"] = f"{number} waits: {told}"
                 elif len(lines) < TOLD_WAITS and not local_decided:
-                    count_wait = codex_count_wait(occupied) if wait.startswith(CODEX_FULL) else None
                     lines[number] = (
-                        f"{number} waits: the machine ({count_wait})" if count_wait
+                        f"{number} waits: the machine ({admission_wait})" if admission_wait
                         else f"{number} waits: {wait}"
                     )
                 continue
@@ -1485,7 +1516,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                         lines.setdefault("codex", f"{number} waits: the machine ({wait})")
                         continue
                     retire_machine_pick(mark)
-                    mark.write_text(f"{name}\n")
+                    write_private_note(mark, f"{name}\n")
                 if not add_label(number):
                     print(f"cannot add the label {LABEL} to {number}; the next tick tries again", file=sys.stderr)
                     tell(notes, lines, started_lines(local, cloud))
@@ -1604,6 +1635,9 @@ if __name__ == "__main__":
             sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "worker-launches":
             worker_launches(Path(sys.argv[2]) / CONFIG.state_folder, Path(sys.argv[3]))
+            sys.exit(0)
+        if len(sys.argv) == 4 and sys.argv[1] == "release-codex-place" and re.fullmatch(r"[0-9]+", sys.argv[3]):
+            release_codex_place(Path(sys.argv[2]) / CONFIG.state_folder, sys.argv[3])
             sys.exit(0)
         if (
             len(sys.argv) in (4, 5) and sys.argv[1] == "confirm-worker-launch"
