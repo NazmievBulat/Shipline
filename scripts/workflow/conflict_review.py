@@ -305,10 +305,19 @@ def preview_program(
     try:
         # A content merge may select a locally configured command through .gitattributes.
         # Shadow may measure built-in merges only, even with its separate object store.
-        drivers = run("git", "-C", str(root), "config", "--get-regexp",
+        drivers = run("git", "-C", str(root), "config", "--name-only", "--get-regexp",
                       r"^merge\..*\.driver$", timeout=GIT_READ_TIMEOUT)
         if drivers.returncode != 1:
             return "claude"
+        renormalize = run("git", "-C", str(root), "config", "--type=bool", "--get",
+                          "merge.renormalize", timeout=GIT_READ_TIMEOUT)
+        if renormalize.returncode not in (0, 1):
+            return "claude"
+        if renormalize.stdout.strip() == "true":
+            filters = run("git", "-C", str(root), "config", "--name-only", "--get-regexp",
+                          r"^filter\..*\.(clean|smudge|process)$", timeout=GIT_READ_TIMEOUT)
+            if filters.returncode != 1:
+                return "claude"
         original = _git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
     except (OSError, ValueError, CommandTimeout):
         return "claude"

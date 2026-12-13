@@ -497,9 +497,9 @@ def train_numbers(notes: Path) -> set[str]:
 
 def observe_room(notes: Path) -> tuple[int, int] | None:
     """One resource observation, serialized with the sampler and the pick's other looks."""
-    with start_lock(notes / "room.lock") as available:
-        if not available:
-            return None
+    descriptor = os.open(notes / "room.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         record = notes / "room"
         try:
             room = subprocess.run(
@@ -815,6 +815,7 @@ def worker_launches(notes: Path, results: Path) -> None:
             outcomes.pop(number, None)
     lines: dict[str, str] = {}
     completed: set[str] = set()
+    review_starts: set[str] = set()
     for number, (outcome, reason) in outcomes.items():
         if outcome == "wait":
             lines[number] = f"{number} waits: the machine ({reason})"
@@ -822,15 +823,17 @@ def worker_launches(notes: Path, results: Path) -> None:
             lines[number] = f"{number} started elsewhere (start in progress)"
         elif outcome == "elsewhere":
             lines[number] = f"{number} started elsewhere"
-        elif outcome in ("worker-started", "review-started"):
+        elif outcome == "worker-started":
             completed.add(number)
+        elif outcome == "review-started":
+            review_starts.add(number)
     # A successful tick start clears any older admission wait that wake has yet to deliver.
     started = []
+    if review_starts:
+        # Review dispatch can succeed without a launch, for instance on a held round.
+        completed.update(review_starts & running_numbers("review", live=True))
     if completed:
-        running = running_numbers("ticket|review", live=True)
-        started = [f"started {number}" for number in sorted(
-            completed & running & pending_machine_waits(notes), key=int
-        )]
+        started = [f"started {number}" for number in sorted(completed & pending_machine_waits(notes), key=int)]
     status = "machine-launch-status.json"
     if lines or started:
         tell(notes, lines, started, status)
@@ -1372,16 +1375,20 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
     queue = Queue.read(main, open_pulls)
     pending = pending_cloud_starts(notes, open_pulls, queue.sessions)
     pending_machine = pending_machine_starts(notes, open_pulls, queue.sessions)
-    # Measured every pick, so the minutes of room are counted even while nothing waits.
+    # The tick samples Claude room in the background. If this pick may select Codex,
+    # leave the synchronous Claude check to the point where an actual Claude draft needs it.
+    codex_possible = program in ("codex", "auto") or any(
+        recorded_program(notes, str(pull["number"])) in ("codex", "auto")
+        or (notes / f"codex-built-{pull['number']}").exists()
+        for pull in queue.candidates
+    )
+    machine: str | None = None
     machine_error: OSError | subprocess.SubprocessError | None = None
-    try:
-        # The usage window is asked only of a start that is not `auto`'s: the usage switch
-        # takes its place under `auto`.
-        machine = machine_wait(notes, usage=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        # A look that failed or hung holds no start that goes to the cloud: only a start on the
-        # machine looks again, and the pick still fails at its end, as before.
-        machine, machine_error = None, error
+    if not codex_possible:
+        try:
+            machine = machine_wait(notes, usage=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            machine_error = error
     if machine_error is not None and (queue.held_all or queue.unclear or not queue.candidates):
         raise machine_error
 
@@ -1562,15 +1569,18 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             if local_decided:
                 continue
             local_decided = True
+            if machine is None and machine_error is None:
+                # The routing and file checks may have taken minutes. Check Claude's room
+                # just before selecting it while leaving other programs eligible.
+                try:
+                    machine = machine_wait(notes, usage=False)
+                except (OSError, subprocess.SubprocessError) as error:
+                    machine_error = error
             if machine_error is not None:
                 # The machine could not be looked at: its start waits, later cloud starts still
                 # go, and the pick fails at its end, as before.
                 print(f"{number} waits: the machine could not be looked at")
                 continue
-            if machine is None:
-                # Finding the files may have taken minutes of fetches and model calls: the machine
-                # is looked at again just before the start.
-                machine = machine_wait(notes, usage=False)
             if machine is None and not automatic:
                 machine = usage_now()
             if machine is not None:

@@ -1674,10 +1674,20 @@ def test_reviewer_program_preview_leaves_git_objects_untouched(workflow: Workflo
     assert sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file()) == before
 
 
-def test_reviewer_program_preview_does_not_run_external_merge_drivers(workflow: Workflow) -> None:
+@pytest.mark.parametrize("command_kind", ["driver", "filter"])
+def test_reviewer_program_preview_does_not_run_external_merge_drivers(
+    workflow: Workflow, command_kind: str,
+) -> None:
     _codex_conflict(workflow)
-    workflow.git("config", "merge.default", "probe")
-    workflow.git("config", "merge.probe.driver", "touch preview-driver-ran; exit 1")
+    if command_kind == "driver":
+        workflow.git("config", "merge.default", "probe")
+        workflow.git("config", "merge.probe.driver", "touch preview-driver-ran; exit 1")
+    else:
+        attributes = workflow.root / "attributes"
+        attributes.write_text("* filter=probe\n")
+        workflow.git("config", "core.attributesfile", str(attributes))
+        workflow.git("config", "merge.renormalize", "true")
+        workflow.git("config", "filter.probe.clean", "touch preview-driver-ran; cat")
 
     preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
 

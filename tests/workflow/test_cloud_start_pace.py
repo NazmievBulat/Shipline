@@ -2541,3 +2541,71 @@ def test_a_codex_pick_need_not_wait_for_claude_room_history(workflow: Workflow) 
         )
     assert done.returncode == 0, done.stderr
     assert _labelled(workflow) == ["21"]
+
+
+@pytest.mark.parametrize("program", ["codex", "auto", "recorded"])
+def test_a_codex_pick_skips_the_synchronous_claude_probe(workflow: Workflow, program: str) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    if program == "recorded":
+        (_notes(workflow) / "worker-program-21").write_text("codex\n")
+    workflow.fake("bash", '#!/bin/sh\n'
+                  'if [ "$#" = 2 ] && [ "$2" = room ]; then touch "@STATE@/legacy-room"; exit 1; fi\n'
+                  'exec /bin/bash "$@"\n')
+
+    _pick(workflow, _start_now(), "claude" if program == "recorded" else program)
+
+    assert _labelled(workflow) == ["21"]
+    assert not (workflow.state / "legacy-room").exists()
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_a_completed_worker_clears_a_wait_without_a_live_local_pane(
+    workflow: Workflow, cloud: bool,
+) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    workflow.list_pull_request(21, draft=True)
+    _hold_machine_start(workflow, "count")
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+    first = workflow.run_script("tick", env={**_at(23), **env})
+    assert first.returncode == 0, first.stderr
+    wait = "21 waits: the machine (Codex count full (0/0))"
+    assert wait in _told(workflow)
+    if cloud:
+        (_notes(workflow) / "worker-program-21").write_text("cloud\n")
+        done = workflow.run_script("tick", env={**_at(23, 6), **env})
+        assert (_notes(workflow) / "cloud-21").is_file()
+    else:
+        results = workflow.root / "worker-launches"
+        results.write_text("21\tworker-started\t\n")
+        done = workflow.run_python("ticket_starts.py", "worker-launches", str(workflow.repo), str(results))
+    assert done.returncode == 0, done.stderr
+    workflow.orchestrator("idle")
+    assert workflow.run_script("wake", env=_at(23, 12)).returncode == 0
+    assert all(wait not in message for message in workflow.sent())
+
+
+def test_wake_holds_the_delivery_lock_before_rewriting_a_mixed_event(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    notes = _notes(workflow)
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir()
+    provisional = "21 started elsewhere (start in progress)"
+    retained = "22 waits: the machine (memory is short)"
+    event = pending / "1000-1.json"
+    event.write_text(json.dumps({"lines": [provisional, retained]}))
+    workflow.fake("flock", '#!/bin/bash\n'
+                  'if [[ $1 == --timeout && ${!#} == 6 ]]; then touch "@STATE@/delivery-lock-attempt"; fi\n'
+                  'exec /usr/bin/flock "$@"\n')
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with (notes / "wake-phone.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            wake = pool.submit(workflow.run_script, "wake", env=_at(23))
+            deadline = time.monotonic() + 15
+            while not (workflow.state / "delivery-lock-attempt").exists():
+                assert not wake.done() and time.monotonic() < deadline
+                time.sleep(0.02)
+            assert json.loads(event.read_text())["lines"] == [provisional, retained]
+        done = wake.result(timeout=20)
+    assert done.returncode == 0, done.stderr
+    assert any(retained in message and provisional not in message for message in workflow.sent())
