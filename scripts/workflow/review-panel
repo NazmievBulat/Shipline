@@ -132,6 +132,12 @@ if [[ $codex_resolved == true ]]; then
   [[ -f $main/$SHIPLINE_STATE_FOLDER/review-$number.conflict.json ]] || fallback 'missing conflict scope'
   # Explicit tool arguments cannot let a resolver review its own resolution.
 elif [[ $codex_reviewer == true ]]; then
+  node "$here/codex-eligible.mjs" "$number" --review "$head"
+  case $? in
+    0) ;;
+    1) fallback 'the published diff no longer qualifies for Codex' ;;
+    *) exit 3 ;;
+  esac
   full_review=false  # An ordinary Codex reviewer always reviews the whole diff.
 elif [[ -r $main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer &&
         $(cat "$main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer") == "$head" ]]; then
@@ -257,25 +263,20 @@ for who in "${reviewers[@]}"; do
 done
 exec 8>&-
 for pid in "${pids[@]}"; do wait "$pid" || true; done
-if [[ $codex_resolved == true ]]; then
+if [[ $codex_reviewer == true ]]; then
   [[ $pending_review == false ]] || exit 3
   for who in claude cursor; do
-    if [[ ! -f $root/$who.md || -e $root/$who.md.pending ]] ||
-        [[ $(tail -n 1 "$root/$who.md") != 'exit 0' ]]; then
+    if [[ ! -f $root/$who.md || -e $root/$who.md.pending ]] || {
+        [[ $codex_resolved == true ]] && [[ $(tail -n 1 "$root/$who.md") != 'exit 0' ]];
+    }; then
       echo "panel failed: $who did not complete successfully for $head" >&2
       exit 1
     fi
   done
-  printf '%s\n' "$head" >"$root/panel.complete.pending" &&
-    mv "$root/panel.complete.pending" "$root/panel.complete" || exit 1
-fi
-if [[ $codex_reviewer == true && $codex_resolved == false ]]; then
-  [[ $pending_review == false ]] || exit 3
-  for who in claude cursor; do
-    [[ -f $root/$who.md && ! -e $root/$who.md.pending ]] || exit 1
-  done
-  printf '%s\n' "$head" >"$root/ordinary.complete.pending" &&
-    mv "$root/ordinary.complete.pending" "$root/ordinary.complete" || exit 1
+  receipt=ordinary.complete
+  [[ $codex_resolved == false ]] || receipt=panel.complete
+  printf '%s\n' "$head" >"$root/$receipt.pending" &&
+    mv "$root/$receipt.pending" "$root/$receipt" || exit 1
 fi
 completed="cursor.md and codex.md"
 [[ $codex_reviewer == false ]] || completed="claude.md and cursor.md"

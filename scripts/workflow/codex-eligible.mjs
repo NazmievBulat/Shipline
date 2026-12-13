@@ -20,6 +20,7 @@ function onlyRouteList(text) {
   )
 }
 let read
+let reviewBefore
 function ticket() {
   const fields = "title,body,baseRefName,headRefOid" + (review ? ",state,isDraft" : "")
   read ??= JSON.parse(gh("pr", "view", number, "--json", fields))
@@ -28,20 +29,33 @@ function ticket() {
 function reviewable(pull) {
   return pull.state === "OPEN" && pull.isDraft === false && pull.headRefOid === expectedHead
 }
+function confirmReviewHead() {
+  read = undefined
+  const after = ticket()
+  if (!reviewable(after) || reviewBefore.baseRefName !== after.baseRefName) process.exit(3)
+}
 // The orchestrator writes this line on a bug fix whose task invents no new UI. It is read only
 // for a ticket the change alone gives Claude, so a backend ticket needs no description.
 function toClaude() {
-  if (review) process.exit(1)
+  if (review) {
+    confirmReviewHead()
+    process.exit(1)
+  }
   const marked = /^[ \t]*Worker: Codex \(a bug fix with no new UI\)[ \t]*$/m
   process.exit(marked.test(ticket().body ?? "") ? 0 : 1)
 }
 try {
-  const before = review ? ticket() : null
-  if (before && !reviewable(before)) process.exit(1)
+  if (review) {
+    reviewBefore = ticket()
+    if (!reviewable(reviewBefore)) process.exit(3)
+  }
   const patch = gh("pr", "diff", number, "--color", "never")
   if (patch.trim()) {
     const files = patch.split(/(?=^diff --git )/m).filter((file) => file.startsWith("diff --git "))
-    if (!files.length) toClaude()
+    if (!files.length) {
+      if (review) process.exit(3)
+      toClaude()
+    }
     for (const file of files) {
       const header = file.split("\n", 1)[0]
       if (!/(?:a|b)\/(?:web|ui)\//.test(header)) continue
@@ -100,13 +114,9 @@ try {
     if (!exceptions && !/\b(backend|security|scripts?|workflow|api|database)\b/i.test(text))
       toClaude()
   }
-  if (before) {
-    read = undefined
-    const after = ticket()
-    if (!reviewable(after) || before.baseRefName !== after.baseRefName) process.exit(1)
-  }
+  if (review) confirmReviewHead()
   process.exit(0)
 } catch (error) {
   process.stderr.write(`Codex routing: ${error.message}\n`)
-  process.exit(1)
+  process.exit(review ? 3 : 1)
 }

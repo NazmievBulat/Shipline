@@ -1,16 +1,74 @@
 """Start reviewers without losing local work or repeating an unchanged refusal."""
 
 import json
+import os
 import re
 import sys
+import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 import merge_gate as gate
 from merge_handoff import write_json
 
 _ROUND = re.compile(r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->")
+_HEAD = re.compile(r"[0-9a-f]{40}")
+
+
+def queue_round(
+    folder: Path, number: str, round_number: int, program: str, review_id: int | None = None,
+) -> None:
+    if not number.isdecimal() or round_number < 1:
+        raise ValueError("invalid published review round")
+    event = f"review-round-{number}-{round_number}.json"
+    pending = folder / "review-rounds.pending" / event
+    if not pending.exists() and not (folder / "review-rounds.sent" / event).exists():
+        write_json(pending, {"line": f"review-{number} round {round_number}: {program}",
+                             "review_id": review_id})
+
+
+def _published_round(review: dict) -> int:
+    if review.get("state") != "PENDING" and (found := _ROUND.match(review.get("body") or "")):
+        return int(found[1])
+    return 0
+
+
+def record_run(folder: Path, number: str, round_number: str, head: str, program: str) -> None:
+    """Keep who was about to start, before even a fast reviewer can publish a round."""
+    if (not number.isdecimal() or (round_number and not round_number.isdecimal()) or not _HEAD.fullmatch(head)
+            or program not in {"Claude", "Codex"}):
+        raise ValueError("invalid review start")
+    if not round_number:
+        try:
+            history = gate.api(f"{gate.API}/pulls/{number}/reviews")
+        except (gate.Refused, gate.Waiting, OSError, ValueError):
+            return  # A manual review can still start if GitHub cannot list its rounds yet.
+        round_number = str(max(map(_published_round, history), default=0) + 1)
+    path = folder / "review-runs" / f"{number}-{round_number}.json"
+    runs = json.loads(path.read_text()) if path.exists() else []
+    at = int(os.environ.get("WORKFLOW_NOW") or time.time())
+    write_json(path, [*runs, {"program": program, "head": head, "at": at}])
+
+
+def _publisher(folder: Path, runs: list[dict], review: dict) -> str | None:
+    try:
+        submitted = datetime.fromisoformat(review["submitted_at"]).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return None
+    head = review.get("commit_id") or ""
+    if review.get("state") == "PENDING" or not isinstance(head, str) or not _HEAD.fullmatch(head):
+        return None
+    for run in reversed(runs):
+        if submitted < run["at"]:
+            continue
+        if head == run["head"] or gate.command(
+            "git", "-C", str(gate.CONFIG.checkout_of(folder)), "merge-base", "--is-ancestor",
+            run["head"], head, check=False,
+        ).returncode == 0:
+            return run["program"]
+    return None
 
 
 def report_rounds(folder: Path, snapshot: Path) -> int:
@@ -22,7 +80,7 @@ def report_rounds(folder: Path, snapshot: Path) -> int:
         if match is None:
             continue
         number, round_number = match.groups()
-        program = json.loads(path.read_text())
+        runs = json.loads(path.read_text())
         try:
             reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
         except (gate.Refused, gate.Waiting, OSError, ValueError):
@@ -30,21 +88,17 @@ def report_rounds(folder: Path, snapshot: Path) -> int:
                   file=sys.stderr)
             failed = True
             continue
-        if any(
-            review.get("state") != "PENDING"
-            and (found := _ROUND.match(review.get("body") or ""))
-            and int(found[1]) == int(round_number)
-            for review in reviews
-        ):
-            event = f"review-round-{path.name}"
-            pending = folder / "review-rounds.pending" / event
-            if not pending.exists() and not (folder / "review-rounds.sent" / event).exists():
-                write_json(pending, {
-                    "line": f"review-{number} round {round_number}: {program}",
-                })
-            path.unlink()
-        elif number not in active:
-            path.unlink()  # The pull request closed without a new round.
+        for review in reviews:
+            if _published_round(review) == int(round_number) and (program := _publisher(folder, runs, review)):
+                queue_round(folder, number, int(round_number), program)
+                path.unlink()
+                break
+        else:
+            if number not in active:
+                state = gate.command("gh", "pr", "view", number, "--json", "state,headRefName,headRefOid",
+                                     "--jq", r'"\(.state) \(.headRefName) \(.headRefOid)"', check=False)
+                if state.returncode == 0 and state.stdout.partition(" ")[0] in {"CLOSED", "MERGED"}:
+                    path.unlink()
     return int(failed)
 
 
@@ -184,9 +238,9 @@ def start(
     else:
         _clear(folder, refused)
     words = (program,) if program in {"cloud", "codex"} else ()
-    expected = ("env", f"SHIPLINE_REVIEW_HEAD={head}") if program == "codex" else ()
     done = gate.command(
-        *expected, "bash", str(gate.HERE / "session"),
+        "env", f"SHIPLINE_REVIEW_HEAD={head}", f"SHIPLINE_REVIEW_ROUND={next_round}",
+        "bash", str(gate.HERE / "session"),
         "start", "review", number, *words, check=False,
     )
     if done.returncode == 0:
@@ -194,12 +248,6 @@ def start(
         started = f"review-{number} started"
         for line in done.stdout.splitlines():
             if line == started or line.startswith(started + ":"):
-                if gate.CONFIG.review_program == "auto":
-                    if (worktree / gate.CONFIG.state_folder / f"review-{number}.codex").exists():
-                        used = "Codex"
-                    else:
-                        used = "Claude (cloud)" if "in the cloud as" in line else "Claude"
-                    write_json(folder / "review-runs" / f"{number}-{next_round}.json", used)
                 print(started, flush=True)
                 break
         return 0
@@ -262,6 +310,12 @@ def would_start(
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--codex-published":
+        queue_round(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), "Codex", int(sys.argv[5]))
+        sys.exit(0)
+    if sys.argv[1] == "--record-round":
+        record_run(Path(sys.argv[2]), *sys.argv[3:])
+        sys.exit(0)
     if sys.argv[1] == "--report-rounds":
         sys.exit(report_rounds(Path(sys.argv[2]), Path(sys.argv[3])))
     if sys.argv[1] == "--shadow":

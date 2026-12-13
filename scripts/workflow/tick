@@ -486,10 +486,11 @@ shadow_start() {
     ! shadow_alive "$other-$number" || return 1
   done
   local room_args=()
-  [[ $kind != review || $program != codex ]] || room_args=(codex --review)
+  [[ $program != codex || $SHIPLINE_REVIEW_PROGRAM != auto ]] || room_args=(codex "--$kind")
   if [[ $program != cloud ]] && ! room=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} \
       bash "$here/session" room "${room_args[@]}" 2>&1 9>&-); then
     shadow_note "$room; the next tick tries this start again"
+    [[ $room != 'Codex '* ]] || touch "$WORKFLOW_SESSION_SNAPSHOT.codex-wait"
     return 75
   fi
   shadow_note "$name started"
@@ -510,7 +511,7 @@ shadow_hand_back() {
   grep -qE "^$number false " <<<"$pulls" || return 0
   pull=$(python3 "$here/tick_snapshot.py" view "$snapshot" "$number" 9>&-) || return 1
   reviews=$(gh api --paginate "repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews" 9>&-) || return 1
-  history=$(jq -scr '[.[][] | (.body // "") |
+  history=$(jq -scr '[.[][] | select(.state != "PENDING") | (.body // "") |
     capture("^<!-- workflow-review round=(?<round>[0-9]+)( result=(?<result>sent-back|passed))? -->")? |
     {round: (.round | tonumber), result: (.result // "sent-back")}] |
     [(map(.round) | max // 0), (map(select(.result == "sent-back")) | length)] | @tsv' <<<"$reviews") ||
@@ -2170,20 +2171,48 @@ auto_route() {
 }
 
 review_route() {
-  local number=$1 head=$2
+  local number=$1 head=$2 worktree=$main/.claude/worktrees/ticket-$1 local_head room
   route=claude
   if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number"; then
     auto_route "$number" review || return 1
   fi
-  if [[ $SHIPLINE_REVIEW_PROGRAM == auto && $route != cloud ]] && ((codex_tight == 0)) &&
-      jq -e --arg number "$number" '.[ $number ] | .mergeable != "CONFLICTING" and
+  [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || return 0
+  if [[ -d $worktree ]] && local_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null 9>&-) &&
+      [[ $local_head != "$head" ]] && git -C "$worktree" merge-base --is-ancestor "$head" "$local_head" 9>&- 2>/dev/null; then
+    route=claude
+    ((claude_tight == 0)) || route=wait
+    return 0
+  fi
+  [[ $route != cloud ]] && ((codex_tight == 0)) || return 0
+  if ((claude_tight == 0)); then
+    room=$(python3 -B "$here/cloud_workers.py" room "$main" "$snapshot" 9>&-) || return 1
+    [[ $room == 0 ]] || return 0
+  fi
+  if jq -e --arg number "$number" '.[ $number ] | .mergeable != "CONFLICTING" and
         .mergeStateStatus != "DIRTY"' "$snapshot" >/dev/null &&
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer ||
          $(<"$main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer") != "$head" ]] &&
       node "$here/codex-eligible.mjs" "$number" --review "$head" 9>&-; then
-    route=codex
+    eligible=1
+    room=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} bash "$here/session" room codex --review 9>&- 8>&-) || true
+    [[ $room == 'Codex count full '* ]] || route=codex
   fi
   return 0
+}
+
+# A Codex count or launch-lock wait holds Codex alone. Other local starts can still use the
+# machine. A worker's routing and the next pick both see the same occupancy as admission.
+start_outcome() {
+  started=$1
+  if ((started == 75)) && [[ -e $WORKFLOW_SESSION_SNAPSHOT.codex-wait ]]; then
+    started=2
+  fi
+}
+
+refresh_codex_worker_count() {
+  [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || return 0
+  codex_running=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} \
+    bash "$here/session" codex-worker-occupancy 9>&- 8>&-)
 }
 
 # Why ticket N waits under `auto` when its route says wait.
@@ -2274,6 +2303,7 @@ if [[ $program == auto || $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
 fi
 while read -r number draft base; do
   ((started != 75)) || local_starts_held=1
+  rm -f "$WORKFLOW_SESSION_SNAPSHOT.codex-wait"
   [[ $number =~ ^[0-9]+$ ]] || continue
   ! grep -qxF "$number" <<<"$unfinished" || continue
   if ((local_starts_held)); then
@@ -2314,8 +2344,8 @@ while read -r number draft base; do
     else
       git_step python3 -B "$here/merge_driver.py" --start-hand-back "$number" "$reviewer" 9>&-
     fi
-    started=$?
-    ((started == 0 || started == 75)) || tick_failed
+    start_outcome "$?"
+    ((started == 0 || started == 2 || started == 75)) || tick_failed
     continue
   fi
   [[ ! -e $main/$SHIPLINE_STATE_FOLDER/merge-wanted-$number &&
@@ -2340,7 +2370,7 @@ while read -r number draft base; do
     # cloud goes to the machine. Codex and local Claude keep their memory and load limits. A
     # tight program gets no new work, and a fix round keeps its builder's program unless it is
     # tight; the usage switch has judged Claude's usage for the cloud too.
-    auto_route "$number" worker || { tick_failed; continue; }
+    refresh_codex_worker_count && auto_route "$number" worker || { tick_failed; continue; }
     case $route in
       cloud)
         session start worker "$number" medium cloud
@@ -2362,8 +2392,8 @@ while read -r number draft base; do
         continue
         ;;
     esac
-    started=$?
-    ((started == 0)) || tick_failed
+    start_outcome "$?"
+    ((started == 0 || started == 2)) || tick_failed
     ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
@@ -2383,8 +2413,8 @@ while read -r number draft base; do
       paced_if_picked "$number" || continue
       session start worker "$number"
     fi
-    started=$?
-    ((started == 0)) || tick_failed
+    start_outcome "$?"
+    ((started == 0 || started == 2)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     current=$(gh pr view "$number" --json state,headRefName,headRefOid \
@@ -2417,7 +2447,7 @@ while read -r number draft base; do
       tick_failed
       continue
     fi
-    if ! history=$(jq -scr '[.[][] | (.body // "") |
+    if ! history=$(jq -scr '[.[][] | select(.state != "PENDING") | (.body // "") |
       capture("^<!-- workflow-review round=(?<round>[0-9]+)( result=(?<result>sent-back|passed))? -->")? |
       {round: (.round | tonumber), result: (.result // "sent-back")}] |
       [(map(.round) | max // 0), (map(select(.result == "sent-back")) | length)] | @tsv' <<<"$reviews"); then
@@ -2433,7 +2463,7 @@ while read -r number draft base; do
       git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" \
         "$head" "$((round + 1))" "$sent_back" "$branch" "$reviewer" 9>&-
     fi
-    started=$?
+    start_outcome "$?"
     ((started == 0 || started == 2 || started == 75)) || tick_failed
   fi
 done <<<"$start_order"
@@ -2464,6 +2494,7 @@ if ((shadow == 0)); then
         grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
       read_switch
     fi
+    refresh_codex_worker_count || tick_failed
     SHIPLINE_SWITCH=${switch:-} git_step python3 -B "$here/ticket_starts.py" pick "$main" \
       "$snapshot" "$program" "$codex_running" 9>&- || tick_failed
   fi

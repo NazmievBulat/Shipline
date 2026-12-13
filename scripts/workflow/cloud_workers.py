@@ -1191,7 +1191,7 @@ def _rounds(number: str) -> list[tuple[int, str]]:
         if not isinstance(page, list):
             raise ValueError("GitHub returned invalid reviews")
         for review in page:
-            body = review.get("body") if isinstance(review, dict) else None
+            body = review.get("body") if isinstance(review, dict) and review.get("state") != "PENDING" else None
             if isinstance(body, str) and (found := ROUND.match(body)):
                 rounds.append((int(found[1]), found[2] or "sent-back"))
     return rounds
@@ -1354,7 +1354,7 @@ def _review_done(
 
 
 def _note_round(
-    record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
+    notes: Path, record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
 ) -> bool:
     """Notes a reviewer's round published since its start, once; whether it was noted."""
     if _role(record) != "review" or not in_flight(record, pull):
@@ -1362,7 +1362,11 @@ def _note_round(
     before = int(str(record.get("round_before") or 0))
     newer = [found for found in _rounds(number) if found[0] > before]
     if newer:
-        record.update(round_at=now, round_result=max(newer)[1])
+        from reviewer_start import queue_round
+
+        round_number, result = max(newer)
+        queue_round(notes, number, round_number, "Claude (cloud)")
+        record.update(round_at=now, round_result=result)
     return bool(newer)
 
 
@@ -1380,7 +1384,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             try:
                 record = json.loads(path.read_text())
                 pull = pulls.get(path.name.removeprefix("cloud-"))
-                if _note_round(record, path.name.removeprefix("cloud-"), pull, now):
+                if _note_round(notes, record, path.name.removeprefix("cloud-"), pull, now):
                     _write(path, record)
                 _review_done(notes, path, record, pull)
             except Limited:
@@ -1399,7 +1403,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             record = json.loads(path.read_text())
             pull = pulls.get(number)
             note_life(record, pull, now)
-            _note_round(record, number, pull, now)
+            _note_round(notes, record, number, pull, now)
             _write(path, record)
             looked.append((path, record, pull))
         except Limited:

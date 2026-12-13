@@ -1288,7 +1288,36 @@ def test_ordinary_codex_reviewer_requests_the_panel_by_its_usual_command(workflo
     assert not (reports / "codex.md").exists()
 
 
-@pytest.mark.parametrize("result", ["passed", "sent-back", "approve", "other", "conflict"])
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_ordinary_codex_panel_returns_a_new_screen_head_to_claude(
+    workflow: Workflow, unreadable: bool,
+) -> None:
+    _ordinary_codex_review(workflow)
+    head = workflow.push_from_elsewhere(7)
+    worktree = workflow.worktree(7)
+    workflow.git("fetch", "origin", workflow.branch(7), cwd=worktree)
+    workflow.git("merge", "--ff-only", "FETCH_HEAD", cwd=worktree)
+    if unreadable:
+        (workflow.state / "fail-diff-7").touch()
+    else:
+        (workflow.state / "diff-7").write_text(
+            "diff --git a/ui/page.tsx b/ui/page.tsx\n--- a/ui/page.tsx\n+++ b/ui/page.tsx\n"
+            "@@ -1 +1 @@\n-<button>Old</button>\n+<button>New</button>\n"
+        )
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+
+    done = workflow.run_script("review-panel", "7", "--head", head)
+
+    assert done.returncode == (3 if unreadable else 2), done.stdout + done.stderr
+    fallback = _folder(workflow) / "review-7.usual-reviewer"
+    if unreadable:
+        assert not fallback.exists()
+    else:
+        assert fallback.read_text().strip() == head
+
+
+@pytest.mark.parametrize("result", ["passed", "sent-back", "approve", "other", "conflict", "old-fallback"])
 def test_ordinary_codex_reviewer_publishes_only_its_own_comment_round(
     workflow: Workflow, result: str,
 ) -> None:
@@ -1298,6 +1327,8 @@ def test_ordinary_codex_reviewer_publishes_only_its_own_comment_round(
     for who in ("claude", "cursor"):
         (reports / f"{who}.md").write_text(f"{who} report\nexit 0\n")
     (reports / "ordinary.complete").write_text(head + "\n")
+    if result == "old-fallback":
+        (_folder(workflow) / "review-7.usual-reviewer").write_text("a" * 40 + "\n")
     body = f"<!-- workflow-review round=1 result={result if result == 'sent-back' else 'passed'} -->\n"
     if result == "conflict":
         body += f"<!-- workflow-conflict extends={head} -->\n"
@@ -1306,14 +1337,82 @@ def test_ordinary_codex_reviewer_publishes_only_its_own_comment_round(
                                    "event": "APPROVE" if result == "approve" else "COMMENT"}))
     env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
     number = 8 if result == "other" else 7
-    workflow.fake("gh", '#!/bin/bash\necho allowed\n')
+    workflow.fake("gh", f'''#!/bin/bash
+case "$1 $2" in
+  "api --paginate") echo '[]' ;;
+  "pr view") echo '{{"state":"OPEN","isDraft":false,"headRefOid":"{head}"}}' ;;
+  "api -X") echo allowed ;;
+  *) exit 1 ;;
+esac
+''')
     shim = Path(env["PATH"].split(":")[0]) / "gh"
     done = subprocess.run(
         ["bash", str(shim), "api", "-X", "POST", f"repos/example-org/example-app/pulls/{number}/reviews",
          "--input", payload.name], cwd=workflow.worktree(7), env=env,
         text=True, capture_output=True, check=False,
     )
-    assert (done.returncode == 0) == (result in {"passed", "sent-back"}), done.stdout + done.stderr
+    assert (done.returncode == 0) == (result in {"passed", "sent-back", "old-fallback"}), (
+        done.stdout + done.stderr
+    )
+
+
+@pytest.mark.parametrize("pushed_while_reviewing", [False, True])
+def test_ordinary_codex_send_back_checks_the_published_head(
+    workflow: Workflow, pushed_while_reviewing: bool,
+) -> None:
+    head = _ordinary_codex_review(workflow)
+    reports = _folder(workflow) / "reviews/7" / head
+    reports.mkdir(parents=True)
+    for who in ("claude", "cursor"):
+        (reports / f"{who}.md").write_text(f"{who} report\nexit 0\n")
+    (reports / "ordinary.complete").write_text(head + "\n")
+    payload = workflow.root / "round.json"
+    payload.write_text(json.dumps({"commit_id": head, "event": "COMMENT",
+                                   "body": "<!-- workflow-review round=1 result=sent-back -->"}))
+    workflow.fake("gh-before-review", (workflow.bin / "gh").read_text())
+    workflow.fake("gh", '''#!/bin/bash
+if [[ "$1 $2 $3" == 'api -X POST' && $4 == repos/example-org/example-app/pulls/7/reviews ]]; then
+  [[ $5 == --input && $6 == - ]] || exit 1
+  jq -s . >"@STATE@/reviews-7.json"
+  jq -c '.[0] + {id: 42, state: "COMMENTED"}' "@STATE@/reviews-7.json"
+elif [[ "$1 $2 $4 $5" == 'pr view --json state,isDraft,headRefOid' ]]; then
+  read -r state _ head <"@STATE@/pr/$3"
+  jq -n --arg state "$state" --arg head "$head" --argjson draft "$(cat "@STATE@/draft/$3")" \\
+    '{state: $state, isDraft: $draft, headRefOid: $head}'
+elif [[ "$*" == 'pr ready 7 --undo --repo example-org/example-app' ]]; then
+  printf 'true\\n' >"@STATE@/draft/7"
+  printf 'true workflow\\n' >"@STATE@/listing/7"
+else
+  exec "$(dirname "$0")/gh-before-review" "$@"
+fi
+''')
+    env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
+    shim = Path(env["PATH"].split(":")[0]) / "gh"
+    submitted = subprocess.run(["bash", str(shim), "api", "-X", "POST",
+                                "repos/example-org/example-app/pulls/7/reviews", "--input", str(payload)],
+                               cwd=workflow.worktree(7), env=env, text=True, capture_output=True,
+                               check=False)
+    assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+    published = _folder(workflow) / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(published.read_text())["review_id"] == 42
+    if pushed_while_reviewing:
+        workflow.push_from_elsewhere(7)
+
+    done = subprocess.run(["bash", str(shim), "pr", "ready", "7", "--undo"],
+                          cwd=workflow.worktree(7), env=env, text=True,
+                          capture_output=True, check=False)
+
+    assert (done.returncode == 0) is not pushed_while_reviewing, done.stdout + done.stderr
+    assert (workflow.state / "draft/7").read_text().strip() == (
+        "false" if pushed_while_reviewing else "true"
+    )
+    if not pushed_while_reviewing:
+        (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
+            "last-assistant-message": "Findings published.\n\nreview sent back",
+        }))
+        ticked = workflow.run_script("tick")
+        assert ticked.returncode == 0, ticked.stdout + ticked.stderr
+        assert workflow.is_running("ticket-7")
 
 
 def _requested_panel(workflow: Workflow) -> str:

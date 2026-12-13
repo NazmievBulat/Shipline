@@ -198,7 +198,8 @@ Set it to `auto` to let a fresh local Codex session review a pull request with n
 screen changes if Claude is tight or the cloud has no room. It uses the same usage
 thresholds as the worker program `auto`. Screen changes keep their Claude route.
 Codex reviews use `codex_review_reserve` first, then other free places within
-`codex_workers`. The review uses the same round and handoff as a Claude review,
+`codex_workers`. Worker routing leaves the unused reserve available for reviews.
+The review uses the same round and handoff as a Claude review,
 with Claude and Cursor on its panel. The wake names the reviewer program when
 the round is published.
 

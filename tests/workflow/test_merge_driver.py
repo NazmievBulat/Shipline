@@ -461,7 +461,10 @@ def test_codex_review_hands_its_published_round_to_the_tick(handed: GitHub) -> N
     started = workflow.run("start", "review", "7", "codex")
     assert started.returncode == 0, started.stdout + started.stderr
     assert workflow.is_running("codex-7")
-    _handoff(handed)
+    env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
+    sent = workflow.run_script("merge-when-current", "--handoff", "7",
+                               cwd=workflow.worktree(7), env=env)
+    assert sent.returncode == 0, sent.stdout + sent.stderr
     (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
         "last-assistant-message": "Handed off.\n\nreview finished",
     }))

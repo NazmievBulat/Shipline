@@ -22,11 +22,35 @@ refuse() {
 }
 
 [[ ${WORKFLOW_SESSION:-} =~ ^(ticket|review)-[0-9]+$ && -n ${WORKFLOW_GH:-} ]] || refuse
+here=$(dirname "${BASH_SOURCE[0]}")/..
+
+review_gh() {
+  WORKFLOW_GITHUB_RAW_GH="$WORKFLOW_GH" python3 "$here/github_budget.py" call sessions "$@"
+}
+
+latest_round() {
+  review_gh api --paginate "$endpoint" | jq -sc '[.[][] | select(.state != "PENDING") |
+    . as $review | (.body // "") |
+    capture("^<!-- workflow-review round=(?<round>[0-9]+)( result=(?<result>sent-back|passed))? -->") |
+    {round: (.round | tonumber), result: (.result // "sent-back"), head: $review.commit_id}
+  ] | max_by(.round) // {round: 0}'
+}
+
+current_review_head() {
+  local current
+  [[ ! -r $folder/review-$number.usual-reviewer ||
+     $(<"$folder/review-$number.usual-reviewer") != "$head" ]] || return 1
+  current=$(review_gh pr view "$number" --json state,isDraft,headRefOid --repo "$SHIPLINE_REPOSITORY") || return 1
+  jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' \
+    <<<"$current" >/dev/null
+}
+
 conflict=false
 ordinary=false
 if [[ $WORKFLOW_SESSION == review-* ]]; then
   conflict=true
   number=${WORKFLOW_SESSION#review-}
+  endpoint=repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews
   folder=$SHIPLINE_REPO/$SHIPLINE_STATE_FOLDER
   worktree=$SHIPLINE_REPO/.claude/worktrees/ticket-$number
   [[ -e $worktree/$SHIPLINE_STATE_FOLDER/$WORKFLOW_SESSION.codex ]] || refuse
@@ -36,37 +60,38 @@ if [[ $WORKFLOW_SESSION == review-* ]]; then
   if [[ $ordinary == true && ${1:-} == pr && ${2:-} == ready && $# == 4 &&
         $3 == "$number" && $4 == --undo ]]; then
     head=$(git -C "$worktree" rev-parse HEAD) || refuse
-    reviews=$(WORKFLOW_GITHUB_RAW_GH="$WORKFLOW_GH" python3 \
-      "$(dirname "${BASH_SOURCE[0]}")/../github_budget.py" foreground api --paginate \
-      "repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews") || refuse
-    jq -se --arg head "$head" '[.[][] | select(.state != "PENDING") |
-      . as $review | (.body // "") |
-      capture("^<!-- workflow-review round=(?<round>[0-9]+) result=(?<result>sent-back|passed) -->") |
-      {round: (.round | tonumber), result, head: $review.commit_id}] | max_by(.round) |
-      .result == "sent-back" and .head == $head' <<<"$reviews" >/dev/null || refuse
-    exec env WORKFLOW_GITHUB_RAW_GH="$WORKFLOW_GH" python3 "$(dirname "${BASH_SOURCE[0]}")/../github_budget.py" \
-      foreground "$@" --repo "$SHIPLINE_REPOSITORY"
+    latest=$(latest_round) || refuse
+    jq -e --arg head "$head" '.result == "sent-back" and .head == $head' <<<"$latest" >/dev/null || refuse
+    current_review_head || refuse
+    review_gh "$@" --repo "$SHIPLINE_REPOSITORY"
+    exit 0
   fi
   # A resolver can only publish a passed COMMENT review on its own resolved head. No approval,
   # send-back, full round, ready, description edit, ticket creation or extra API argument is
   # allowed: anything it would send back goes to Claude through the full-review fallback.
-  if [[ ${1:-} == api && $# == 6 && $2 == -X && $3 == POST &&
-        $4 == "repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews" && $5 == --input &&
-        ! -e $folder/review-$number.usual-reviewer ]]; then
+  if [[ ${1:-} == api && $# == 6 && $2 == -X && $3 == POST && $4 == "$endpoint" && $5 == --input ]]; then
     if [[ $ordinary == true ]]; then
       [[ -f $6 ]] || refuse
       head=$(git -C "$worktree" rev-parse HEAD) || refuse
-      python3 -B "$(dirname "${BASH_SOURCE[0]}")/../conflict_review.py" panel-complete \
-        "$folder" "$number" "$head" || refuse
-      payload=$(jq -ce --arg head "$head" 'select(
+      python3 -B "$here/conflict_review.py" panel-complete "$folder" "$number" "$head" || refuse
+      latest=$(latest_round) || refuse
+      next=$(jq -er '.round + 1' <<<"$latest") || refuse
+      payload=$(jq -cse --arg head "$head" --arg next "$next" 'select(length == 1) | .[0] | select(
         keys == ["body", "commit_id", "event"] and .event == "COMMENT" and
         .commit_id == $head and (.body | type == "string") and
-        (.body | test("^<!-- workflow-review round=[1-9][0-9]* result=(sent-back|passed) -->($|\n)")) and
+        (.body | test("^<!-- workflow-review round=" + $next + " result=(sent-back|passed) -->($|\n)")) and
         (.body | contains("<!-- workflow-conflict extends=") | not)
       )' -- "$6") || refuse
-      exec env WORKFLOW_GITHUB_RAW_GH="$WORKFLOW_GH" python3 "$(dirname "${BASH_SOURCE[0]}")/../github_budget.py" \
-        foreground "${@:1:5}" - <<<"$payload"
+      current_review_head || refuse
+      published=$(review_gh "${@:1:5}" - <<<"$payload")
+      if review_id=$(jq -er --arg head "$head" 'select(.state == "COMMENTED" and .commit_id == $head)
+          | .id | numbers | select(. > 0 and floor == .)' <<<"$published" 2>/dev/null); then
+        python3 -B "$here/reviewer_start.py" --codex-published "$folder" "$number" "$next" "$review_id" || true
+      fi
+      printf '%s\n' "$published"
+      exit 0
     fi
+    [[ ! -e $folder/review-$number.usual-reviewer ]] || refuse
     extended=$(jq -er .head "$folder/review-$number.conflict.json") || refuse
     [[ $(python3 -B "$(dirname "${BASH_SOURCE[0]}")/../conflict_review.py" program "$folder" "$number") == codex* ]] || refuse
     python3 -B "$(dirname "${BASH_SOURCE[0]}")/../conflict_review.py" panel-complete \

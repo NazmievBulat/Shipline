@@ -1097,6 +1097,25 @@ def test_a_refused_reviewer_start_stands_on_a_line_of_its_own_once_at_any_hour(
     assert not refused.exists() and not other.exists()
 
 
+def test_a_review_program_note_waits_for_an_idle_check_in(night: Workflow) -> None:
+    night.orchestrator("busy")
+    pending = night.repo / ".local/workflow/review-rounds.pending"
+    pending.mkdir(parents=True)
+    event = pending / "review-round-9-1.json"
+    line = "review-9 round 1: Codex"
+    event.write_text(json.dumps({"line": line}))
+
+    assert _wake(night, at=_at(12, 0)).returncode == 0
+    assert night.sent() == [] and night.pushes() == []
+    assert event.exists()
+
+    night.orchestrator("idle")
+    assert _wake(night, at=_at(12, 5)).returncode == 0
+    assert _wake(night, at=_at(12, 25)).returncode == 0
+    assert sum(line in message for message in night.sent()) == 1
+    assert (pending.with_name("review-rounds.sent") / event.name).is_file()
+
+
 def test_an_unreachable_advisory_service_is_told_once_at_any_hour(night: Workflow) -> None:
     night.orchestrator("busy")
     pending = night.repo / ".local/workflow/advisory-service.pending"

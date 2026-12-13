@@ -924,24 +924,33 @@ def test_review_program_routes_the_independent_reviewer(
         assert not (workflow.repo / ".local/workflow/codex-resolved-7").exists()
 
 
-@pytest.mark.parametrize("tight", [False, True])
-def test_review_program_names_the_published_round_once(workflow: Workflow, tight: bool) -> None:
+@pytest.mark.parametrize(("review_program", "tight", "program", "manual"), [
+    ("auto", False, "Claude (cloud)", False), ("auto", True, "Codex", False),
+    ("claude", False, "Claude", False), ("claude", False, "Claude", True),
+])
+def test_review_program_names_the_published_round_once(
+    workflow: Workflow, review_program: str, tight: bool, program: str, manual: bool,
+) -> None:
     head = workflow.add_pull_request(7, draft=False)
     env = _auto(workflow)
     config = workflow.repo / "shipline.json"
-    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    if review_program == "claude":
+        env["WORKFLOW_WORKER_PROGRAM"] = "claude"
     if tight:
         workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
     workflow.orchestrator("idle")
     history = workflow.state / "reviews-7.json"
     previous = {"body": "<!-- workflow-review round=1 result=sent-back -->", "commit_id": head}
     history.write_text(json.dumps([previous]))
-    started = workflow.run_script("tick", env=env)
+    started = (workflow.run("start", "review", "7", env=env) if manual
+               else workflow.run_script("tick", env=env))
     assert started.returncode == 0, started.stdout + started.stderr
-    line = f"review-7 round 2: {'Codex' if tight else 'Claude (cloud)'}"
+    line = f"review-7 round 2: {program}"
     assert not any(line in message for message in workflow.sent())
     history.write_text(json.dumps([previous, {
         "body": "<!-- workflow-review round=2 result=passed -->", "commit_id": head,
+        "submitted_at": datetime.fromtimestamp(_NOW + 120, UTC).isoformat(),
     }]))
 
     for elapsed in (180, 360):
@@ -950,6 +959,21 @@ def test_review_program_names_the_published_round_once(workflow: Workflow, tight
 
     assert sum(line in message for message in workflow.sent()) == 1
     assert not any("review-7 round 1:" in message for message in workflow.sent())
+
+
+def test_cloud_round_names_its_program_before_the_launch_address_is_known(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, url="", status="starting"))
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+
+    done = _watch(workflow, snapshot, _NOW + 180)
+
+    assert done[0] == 0, done[2]
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
 
 
 def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Workflow) -> None:
@@ -1046,6 +1070,76 @@ def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) 
 
     assert first.returncode == later.returncode == 0, first.stderr + later.stderr
     assert "cloud-places  1 in flight, ceiling 20" in workflow.run("list", env=env).stdout
+
+
+def _automatic_review(workflow: Workflow, **settings: int) -> dict[str, str]:
+    env = _auto(workflow, **settings)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    return env
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_review_reserve_leaves_a_draft_eligible_for_the_cloud(workflow: Workflow, shadow: bool) -> None:
+    workflow.add_worktree(7)
+    workflow.running("ticket-7")
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    workflow.add_pull_request(8)
+
+    args = ("--shadow",) if shadow else ()
+    done = workflow.run_script("tick", *args, env=_automatic_review(workflow, codex_workers=2,
+                                                                   codex_review_reserve=1))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    if shadow:
+        assert "cloud-8 started" in (workflow.repo / ".local/shipline/shadow.log").read_text()
+    else:
+        assert (workflow.repo / ".local/workflow/cloud-8").exists()
+
+
+def test_full_codex_count_does_not_hold_a_local_claude_review(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(9, draft=False)
+    (workflow.state / "diff-9").write_text(_SCREEN_DIFF)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_automatic_review(workflow, cloud_sessions=1,
+                                                            codex_workers=0))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-9")
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+
+
+def test_hand_back_with_kept_commits_recovers_in_local_claude(workflow: Workflow) -> None:
+    worktree = workflow.add_worktree(7, draft=False)
+    workflow.git("commit", "--allow-empty", "-m", "fix: kept for another push", cwd=worktree)
+    _full_cloud(workflow)
+    notes = workflow.repo / ".local/workflow"
+    (notes / "merge-review-7").write_text(json.dumps({"reason": "the last push failed"}))
+
+    done = workflow.run_script("tick", env=_automatic_review(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+
+
+def test_a_moved_review_keeps_claude_with_room_in_the_cloud(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+    now = _NOW + 30 * _MINUTE
+    assert _watch(workflow, snapshot, now)[0] == 0
+    env = {**_automatic_review(workflow), "WORKFLOW_NOW": str(now)}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
 
 
 def test_auto_gives_work_without_screen_changes_to_codex(workflow: Workflow) -> None:

@@ -280,6 +280,8 @@ def _start_hand_back(folder: Path, number: str, program: str = "") -> int:
     )
     rounds = []
     for review in reviews:
+        if review.get("state") == "PENDING":
+            continue
         match = re.match(
             r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->",
             review.get("body") or "",
