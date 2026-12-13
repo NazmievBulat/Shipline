@@ -29,8 +29,9 @@ def queue_round(
                              "review_id": review_id})
 
 
-def _published_round(review: dict) -> int:
-    if review.get("state") != "PENDING" and (found := _ROUND.match(review.get("body") or "")):
+def _published_round(review: object) -> int:
+    if (isinstance(review, dict) and review.get("state") != "PENDING"
+            and isinstance(body := review.get("body"), str) and (found := _ROUND.match(body))):
         return int(found[1])
     return 0
 

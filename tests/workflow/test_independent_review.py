@@ -592,9 +592,10 @@ def test_unmarked_review_does_not_block_first_reviewer(workflow: Workflow) -> No
 def test_nontext_unmarked_body_is_skipped(workflow: Workflow) -> None:
     workflow.add_pull_request(7, draft=False)
     (workflow.state / "reviews-7.json").write_text(json.dumps([{"body": 42}]))
-    done = workflow.run_script("tick")
-    assert done.returncode == 0, done.stderr
-    assert workflow.is_running("review-7")
+    for _ in range(2):
+        done = workflow.run_script("tick")
+        assert done.returncode == 0, done.stderr
+        assert workflow.is_running("review-7")
 
 
 def test_legacy_markers_keep_their_existing_round_gate(workflow: Workflow) -> None:

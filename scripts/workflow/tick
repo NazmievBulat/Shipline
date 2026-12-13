@@ -2052,6 +2052,10 @@ fi
 # Record reviewer-start notices before waking the orchestrator. Their reviewers start below.
 ((shadow)) || git_step python3 -B "$here/merge_driver.py" --hand-backs 9>&- || tick_failed
 running=$(session list) || tick_failed
+if ((shadow == 0)) && [[ -d $main/$SHIPLINE_STATE_FOLDER/review-runs ]]; then
+  python3 -B "$here/reviewer_start.py" --report-rounds "$main/$SHIPLINE_STATE_FOLDER" "$snapshot" \
+    9>&- || tick_failed
+fi
 
 # The program the orchestrator recorded for ticket N in `worker-program-N`, in `recorded`, or
 # nothing. A record that names no program is read as none, and named in the wake once for
@@ -2479,10 +2483,6 @@ fi
 
 if ((shadow == 0)); then
   python3 -B "$here/reviewer_start.py" --reconcile "$main/$SHIPLINE_STATE_FOLDER" 9>&- || tick_failed
-  if [[ -d $main/$SHIPLINE_STATE_FOLDER/review-runs ]]; then
-    python3 -B "$here/reviewer_start.py" --report-rounds "$main/$SHIPLINE_STATE_FOLDER" "$snapshot" \
-      9>&- || tick_failed
-  fi
 
   # After this tick's own starts, which count as starts too: the next draft tickets get the label
   # when they may start, and the next tick starts their workers. The pick routes each as the
