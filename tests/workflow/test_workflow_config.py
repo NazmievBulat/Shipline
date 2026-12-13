@@ -2572,6 +2572,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
     original["merge_fast_lane"] = True
     original["merge_window"] = 4
+    original["sampled_shards"] = {"CI: sweeps": {"pull_request": 1, "whole_on_gate": True}}
     original.update(tight_percent=85, weekly_tight_percent=92)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
@@ -2581,6 +2582,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     expected["values"]["hunts"].update(original["hunts"])
     expected["values"]["ticket_repository"] = original["ticket_repository"]
     expected["values"]["session_prefix"] = original["session_prefix"]
+    expected["values"]["sampled_shards"] = original["sampled_shards"]
     assert _as_json(workflow_config.load(repo)) == expected["values"]
 
 
