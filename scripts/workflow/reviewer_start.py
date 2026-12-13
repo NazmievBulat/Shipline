@@ -36,21 +36,25 @@ def _published_round(review: object) -> int:
     return 0
 
 
-def record_run(folder: Path, number: str, round_number: str, head: str, program: str) -> None:
+def record_run(
+    folder: Path, number: str, round_number: str, head: str, program: str, at: int | None = None,
+) -> str | None:
     """Keep who was about to start, before even a fast reviewer can publish a round."""
     if (not number.isdecimal() or (round_number and not round_number.isdecimal()) or not _HEAD.fullmatch(head)
-            or program not in {"Claude", "Codex"}):
+            or program not in {"Claude", "Claude (cloud)", "Codex"}):
         raise ValueError("invalid review start")
     if not round_number:
         try:
             history = gate.api(f"{gate.API}/pulls/{number}/reviews")
         except (gate.Refused, gate.Waiting, OSError, ValueError):
-            return  # A manual review can still start if GitHub cannot list its rounds yet.
+            return None  # A manual Claude review may still start.
         round_number = str(max(map(_published_round, history), default=0) + 1)
     path = folder / "review-runs" / f"{number}-{round_number}.json"
     runs = json.loads(path.read_text()) if path.exists() else []
-    at = int(os.environ.get("WORKFLOW_NOW") or time.time())
+    if at is None:
+        at = int(os.environ.get("WORKFLOW_NOW") or time.time())
     write_json(path, [*runs, {"program": program, "head": head, "at": at}])
+    return round_number
 
 
 def _publisher(folder: Path, runs: list[dict], review: dict) -> str | None:
@@ -315,7 +319,8 @@ if __name__ == "__main__":
         queue_round(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), "Codex", int(sys.argv[5]))
         sys.exit(0)
     if sys.argv[1] == "--record-round":
-        record_run(Path(sys.argv[2]), *sys.argv[3:])
+        if recorded := record_run(Path(sys.argv[2]), *sys.argv[3:]):
+            print(recorded)
         sys.exit(0)
     if sys.argv[1] == "--report-rounds":
         sys.exit(report_rounds(Path(sys.argv[2]), Path(sys.argv[3])))

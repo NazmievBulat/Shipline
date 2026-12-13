@@ -1318,6 +1318,16 @@ def _review_done(
         return False
     if pull.get("isDraft") is True:
         if status in ("sent-back", "finished") or record.get("round_at"):
+            head = pull.get("headRefOid")
+            started_at = _whole(record.get("started_at"))
+            if (not record.get("round_at") and started_at is not None
+                    and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+                # The review listing can lag the draft transition. Keep the launch for the
+                # same reporter that follows local reviews after their sessions end.
+                from reviewer_start import record_run
+
+                round_number = str(int(str(record.get("round_before") or 0)) + 1)
+                record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
             path.unlink()
             print(f"{path.name}: review sent back; the worker takes the pull request")
             return True

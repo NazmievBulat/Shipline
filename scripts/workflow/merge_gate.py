@@ -892,6 +892,8 @@ def _latest_round(reviews: list[dict[str, Any]]) -> tuple[list[Round], Round | N
     """Every independent review round, as (round, result, head), and the latest of them."""
     rounds = []
     for review in reviews:
+        if review.get("state") == "PENDING":
+            continue
         match = re.match(
             r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->",
             review.get("body") or "",

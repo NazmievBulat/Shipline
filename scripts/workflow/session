@@ -867,14 +867,16 @@ cmd_start() {
       node "$script_dir/codex-eligible.mjs" "$number" --review "$pr_head" ||
       die "cannot confirm a screen-free review of the published head"
   fi
+  local review_round=""
   if [[ $kind == review ]]; then
     local reviewer_program=Claude
     [[ $model != codex ]] || reviewer_program=Codex
-    python3 -B "$script_dir/reviewer_start.py" --record-round "$main/$SHIPLINE_STATE_FOLDER" \
-      "$number" "${SHIPLINE_REVIEW_ROUND:-}" "$pr_head" "$reviewer_program"
+    review_round=$(python3 -B "$script_dir/reviewer_start.py" --record-round "$main/$SHIPLINE_STATE_FOLDER" \
+      "$number" "${SHIPLINE_REVIEW_ROUND:-}" "$pr_head" "$reviewer_program")
+    [[ $ordinary_codex == false || -n $review_round ]] || die 'cannot read the next published review round'
   fi
   if [[ $model == codex ]]; then
-    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model" "$ordinary_codex"
+    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model" "$ordinary_codex" "$review_round"
   else
     # A fix round keeps the program that built the last round, under the usage switch of `auto`.
     [[ $kind != worker ]] || touch "$main/$SHIPLINE_STATE_FOLDER/claude-built-$number"
@@ -2336,7 +2338,10 @@ start_codex_worker() {
   printf -v command '%s %q' "$command" "$prompt"
   real_gh=$(command -v gh)
   touch "$notes.codex"
-  launch "$codex_name" "$worktree" "$command" "PATH=$script_dir/codex-bin:$shipline_bin$PATH" "$name" "WORKFLOW_GH=$real_gh"
+  local review_env=()
+  [[ ${6:-} != true ]] || review_env=("WORKFLOW_REVIEW_ROUND=$7")
+  launch "$codex_name" "$worktree" "$command" "PATH=$script_dir/codex-bin:$shipline_bin$PATH" "$name" \
+    "WORKFLOW_GH=$real_gh" "${review_env[@]}"
   [[ $name != review-* ]] || record_review_start "$name" "$worktree"
   start_codex_bridge "$name" "$worktree"
 }

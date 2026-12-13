@@ -1146,7 +1146,11 @@ fi
 # Recheck running sessions, idle markers and waits before sending an earlier snapshot.
 read_idle_holding fresh
 for index in "${!review_round_files[@]}"; do
-  [[ -f ${review_round_files[index]} ]] || unset 'review_round_files[index]' 'review_round_lines[index]'
+  event=${review_round_files[index]}
+  if [[ -f ${review_rounds%.pending}.sent/${event##*/} || ! -f $event ]]; then
+    [[ -n $shadow ]] || rm -f -- "$event"
+    unset 'review_round_files[index]' 'review_round_lines[index]'
+  fi
 done
 
 # Receipts are read under the delivery lock, including for parallel check-ins. The

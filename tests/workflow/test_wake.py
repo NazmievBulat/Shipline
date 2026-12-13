@@ -1114,6 +1114,9 @@ def test_a_review_program_note_waits_for_an_idle_check_in(night: Workflow) -> No
     assert _wake(night, at=_at(12, 25)).returncode == 0
     assert sum(line in message for message in night.sent()) == 1
     assert (pending.with_name("review-rounds.sent") / event.name).is_file()
+    event.write_text(json.dumps({"line": line}))
+    assert _wake(night, at=_at(12, 45)).returncode == 0
+    assert sum(line in message for message in night.sent()) == 1
 
 
 def test_an_unreachable_advisory_service_is_told_once_at_any_hour(night: Workflow) -> None:

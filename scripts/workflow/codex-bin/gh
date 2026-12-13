@@ -40,9 +40,10 @@ current_review_head() {
   local current
   [[ ! -r $folder/review-$number.usual-reviewer ||
      $(<"$folder/review-$number.usual-reviewer") != "$head" ]] || return 1
-  current=$(review_gh pr view "$number" --json state,isDraft,headRefOid --repo "$SHIPLINE_REPOSITORY") || return 1
-  jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' \
-    <<<"$current" >/dev/null
+  current=$(review_gh pr view "$number" --json state,isDraft,headRefOid,baseRefName --repo "$SHIPLINE_REPOSITORY") || return 1
+  review_base=$(jq -er --arg head "$head" 'select(.state == "OPEN" and .isDraft == false and .headRefOid == $head)
+    | .baseRefName | strings | select(length > 0)' <<<"$current") || return 1
+  python3 -B "$here/conflict_review.py" panel-complete "$folder" "$number" "$head" "$review_base"
 }
 
 conflict=false
@@ -59,9 +60,11 @@ if [[ $WORKFLOW_SESSION == review-* ]]; then
   fi
   if [[ $ordinary == true && ${1:-} == pr && ${2:-} == ready && $# == 4 &&
         $3 == "$number" && $4 == --undo ]]; then
+    [[ ${WORKFLOW_REVIEW_ROUND:-} =~ ^[1-9][0-9]*$ ]] || refuse
     head=$(git -C "$worktree" rev-parse HEAD) || refuse
     latest=$(latest_round) || refuse
-    jq -e --arg head "$head" '.result == "sent-back" and .head == $head' <<<"$latest" >/dev/null || refuse
+    jq -e --arg head "$head" --argjson round "$WORKFLOW_REVIEW_ROUND" \
+      '.result == "sent-back" and .head == $head and .round == $round' <<<"$latest" >/dev/null || refuse
     current_review_head || refuse
     review_gh "$@" --repo "$SHIPLINE_REPOSITORY"
     exit 0
@@ -73,9 +76,9 @@ if [[ $WORKFLOW_SESSION == review-* ]]; then
     if [[ $ordinary == true ]]; then
       [[ -f $6 ]] || refuse
       head=$(git -C "$worktree" rev-parse HEAD) || refuse
-      python3 -B "$here/conflict_review.py" panel-complete "$folder" "$number" "$head" || refuse
       latest=$(latest_round) || refuse
       next=$(jq -er '.round + 1' <<<"$latest") || refuse
+      [[ $next == "${WORKFLOW_REVIEW_ROUND:-}" ]] || refuse
       payload=$(jq -cse --arg head "$head" --arg next "$next" 'select(length == 1) | .[0] | select(
         keys == ["body", "commit_id", "event"] and .event == "COMMENT" and
         .commit_id == $head and (.body | type == "string") and

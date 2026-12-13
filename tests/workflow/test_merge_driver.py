@@ -461,6 +461,11 @@ def test_codex_review_hands_its_published_round_to_the_tick(handed: GitHub) -> N
     started = workflow.run("start", "review", "7", "codex")
     assert started.returncode == 0, started.stdout + started.stderr
     assert workflow.is_running("codex-7")
+    handed.api["repos/example-org/example-app/pulls/7/reviews"].append({
+        "body": "<!-- workflow-review round=2 result=sent-back -->", "commit_id": handed.head,
+        "state": "PENDING",
+    })
+    handed.save()
     env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
     sent = workflow.run_script("merge-when-current", "--handoff", "7",
                                cwd=workflow.worktree(7), env=env)

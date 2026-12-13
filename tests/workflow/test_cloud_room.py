@@ -976,6 +976,25 @@ def test_cloud_round_names_its_program_before_the_launch_address_is_known(
     assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
 
 
+def test_cloud_send_back_keeps_round_attribution_when_reviews_are_late(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
+    snapshot = _snapshot(workflow, {7: _pull(draft=True, head=head)})
+    assert _watch(workflow, snapshot, _NOW + 180)[0] == 0
+    assert not (notes / "cloud-7").exists()
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "sent-back", head), "submitted_at": datetime.fromtimestamp(_NOW + 120, UTC).isoformat(),
+    }]))
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+
+
 def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Workflow) -> None:
     head = workflow.add_pull_request(7, draft=False)
     env = _auto(workflow)

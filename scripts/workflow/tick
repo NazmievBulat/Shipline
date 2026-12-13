@@ -1266,12 +1266,24 @@ while read -r name state _; do
   [[ -e $request && -e $main/.claude/worktrees/ticket-$number/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
   panel_head=$(jq -er --arg number "$number" 'select(.number == $number and
     (.full_review | type == "boolean")) | .head | select(test("^[0-9a-f]{40}$"))' "$request") || { tick_failed; continue; }
-  [[ $(git -C "$main/.claude/worktrees/ticket-$number" rev-parse HEAD) == "$panel_head" ]] || continue
   if jq -e '.ordinary == true' "$request" >/dev/null; then
     grep -qE "^$number false " <<<"$pulls" || continue
+    subject=$(jq -er --arg number "$number" '.[$number] | [.headRefOid, .baseRefName] | @tsv' "$snapshot") || continue
+    read -r published_head published_base <<<"$subject"
+    [[ $published_head =~ ^[0-9a-f]{40}$ && -n $published_base ]] || continue
+    panel_base=$(jq -er '.base | strings | select(length > 0)' "$request") || continue
+    if [[ $published_head != "$panel_head" || $published_base != "$panel_base" ]]; then
+      if session stop "$name"; then
+        ((shadow)) || rm -f "$request" || tick_failed
+      else
+        tick_failed
+      fi
+      continue
+    fi
   else
     grep -qxF "$number false main" <<<"$pulls" || continue
   fi
+  [[ $(git -C "$main/.claude/worktrees/ticket-$number" rev-parse HEAD) == "$panel_head" ]] || continue
   if ((shadow)); then
     shadow_note "$name conflict panel requested on $panel_head"
     continue
