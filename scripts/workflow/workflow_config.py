@@ -954,6 +954,8 @@ def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
         where = f"{name}.{job}"
         if not isinstance(given, dict):
             raise ConfigError(f"{FILE}: {where} must be an object")
+        if any(not key.isprintable() for key in given):
+            raise ConfigError(f"{FILE}: {where} keys must be printable")
         if unknown := sorted(given.keys() - {"pull_request", "whole_on_gate"}):
             raise ConfigError(f"{FILE}: unknown key {', '.join(f'{where}.{key}' for key in unknown)}")
         count = given.get("pull_request", 1)
