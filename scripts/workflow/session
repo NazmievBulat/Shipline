@@ -998,9 +998,12 @@ codex_occupancy() (
     fi
     if [[ $simulated == codex || ( -z $simulated &&
           -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ) ]]; then
-      [[ -n ${running[$ticket]:-} ]] || count=$((count + 1))
-      running[$ticket]=1
+      [[ ${running[$ticket]:-} == codex ]] || count=$((count + 1))
+      running[$ticket]=codex
       [[ $name != ticket-* ]] || workers=$((workers + 1))
+    elif [[ $name == ticket-* && -z ${running[$ticket]:-} ]]; then
+      # A live Claude worker has used the pick even if its confirmation is still missing.
+      running[$ticket]=claude
     fi
   done < <(
     if [[ -n ${SHIPLINE_SHADOW:-} && -f $snapshot ]]; then
@@ -1028,9 +1031,14 @@ codex_occupancy() (
 )
 
 codex_pick_pending() {
-  local contents recorded record=${1%/*}/worker-program-${1##*-}
+  local contents recorded ticket=${1##*-} record=${1%/*}/worker-program-${1##*-}
+  local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
   [[ -f $1 ]] && contents=$(<"$1") &&
     [[ $contents != '{'* && $contents != released && $contents != released$'\n'* ]] || return 1
+  if [[ -n ${SHIPLINE_SHADOW:-} && -n $snapshot && -f $snapshot.released-codex-picks ]] &&
+      grep -qxF -- "$ticket" "$snapshot.released-codex-picks"; then
+    return 1
+  fi
   # An explicit reroute frees the place even before a tick processes the pick.
   if { recorded=$(<"$record"); } 2>/dev/null &&
       [[ $recorded =~ ^[[:space:]]*(claude|cloud)[[:space:]]*$ ]]; then

@@ -2362,3 +2362,57 @@ def test_wake_clears_a_provisional_notice_after_the_start_lock_is_released(
 
     assert done.returncode == 0, done.stderr
     assert all(provisional not in message for message in workflow.sent())
+
+
+@pytest.mark.parametrize(("program", "shadow"), [("codex", True), ("auto", True), ("auto", False)])
+def test_a_rerouted_pick_releases_its_place_even_when_claude_cannot_start(
+    workflow: Workflow, program: str, shadow: bool,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+    from workflow.test_usage_switch import _claude
+
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _loaded(workflow)
+    _backend(workflow, 21, "scripts/example-21.py")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    (workflow.state / "body-21").write_text("Build the settings screen.\n\n## Files\nweb/settings.html\n")
+    _backend(workflow, 22, "scripts/example-22.py")
+    workflow.list_pull_request(22, draft=True)
+    if program == "auto":
+        _claude(workflow, 95, now=moment)
+
+    args = ("--shadow",) if shadow else ()
+    tick = workflow.run_script("tick", *args, env={
+        "WORKFLOW_WORKER_PROGRAM": program,
+        "WORKFLOW_NOW": str(moment),
+    })
+
+    assert tick.returncode == 0, tick.stdout + tick.stderr
+    assert not workflow.is_running("ticket-21")
+    if shadow:
+        assert "ticket-22 started" in _decisions(_shadow_log(workflow))
+        assert not workflow.is_running("codex-22")
+        assert (_notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+    else:
+        assert "21 waits for Claude: its usage is tight" in tick.stdout
+        assert workflow.is_running("codex-22")
+
+
+def test_a_claude_worker_frees_its_codex_place_before_launch_confirmation(
+    workflow: Workflow,
+) -> None:
+    _settings(workflow, codex_workers=1, codex_review_reserve=0)
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    _fail_launch_confirmation(workflow)
+
+    manual = workflow.run("start", "worker", "21")
+
+    assert manual.returncode == 42, manual.stdout + manual.stderr
+    assert workflow.is_running("ticket-21")
+    assert not workflow.is_running("codex-21")
+    assert (_notes(workflow) / "machine-pick-21").read_text() == "medium\n"
+    for args in (("--worker", "22"), ("--review",)):
+        room = workflow.run("room", "codex", *args)
+        assert room.returncode == 0, room.stdout + room.stderr

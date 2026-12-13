@@ -2332,8 +2332,12 @@ machine_pick_pending() {
 }
 # Preserve the pick's launch notice when the resolved route gives up its Codex place.
 release_codex_place() {
-  ((shadow == 0)) && machine_pick_pending "$1" codex || return 0
-  python3 -B "$here/ticket_starts.py" release-codex-place "$main" "$1" 9>&- 8>&-
+  machine_pick_pending "$1" codex || return 0
+  if ((shadow)); then
+    printf '%s\n' "$1" >>"$WORKFLOW_SESSION_SNAPSHOT.released-codex-picks"
+  else
+    python3 -B "$here/ticket_starts.py" release-codex-place "$main" "$1" 9>&- 8>&-
+  fi
 }
 # A memory wait holds the later local starts. A held worker the pick selected names it too.
 memory_held() {
@@ -2436,9 +2440,11 @@ while read -r number draft base; do
     # tight program gets no new work, and a fix round keeps its builder's program unless it is
     # tight; the usage switch has judged Claude's usage for the cloud too.
     auto_route "$number" worker || { tick_failed; continue; }
+    if ((eligible == 0)) || [[ $route == cloud || $route == claude ]]; then
+      release_codex_place "$number" || { tick_failed; continue; }
+    fi
     case $route in
       cloud)
-        release_codex_place "$number" || { tick_failed; continue; }
         session start worker "$number" medium cloud
         ;;
       codex)
@@ -2448,7 +2454,6 @@ while read -r number draft base; do
         session start worker "$number" medium codex
         ;;
       claude)
-        release_codex_place "$number" || { tick_failed; continue; }
         ! memory_held "$number" || continue
         paced_if_picked "$number" auto || continue
         release_refused "$number" || { tick_failed; continue; }
