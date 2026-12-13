@@ -59,6 +59,13 @@ push slots (`~/.local/state/workflow/pushes`), the time of the last start of any
 GitHub budget, the flow page, and the CI demand for the runner balancer
 (`~/.local/state/workflow/ci-demand.json`, which names the repository whose tick wrote it last).
 
+# Ticket start dependencies
+
+Put `After #605` on its own line in a draft ticket's description to hold its start while
+pull request 605 is open. Use one line per dependency. The tick combines these lines with
+rules such as `609 after 605` in `.local/workflow/start-plan` and names the open pull
+requests in the start status. Merging or closing a dependency clears its wait.
+
 # Dependency watch
 
 `shipline dependency-watch` fetches main, archives its fetched head into a private temporary
