@@ -559,7 +559,8 @@ class Config:
     cloud_sessions: int = option('count', 20, 'Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it.', example=20, optional=True, position=28)
     cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
-    codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, position=29)
+    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept for Codex reviews. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=35)
+    codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, shell=(54, 'CODEX_WORKERS'), position=29)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
         'conflict', None,
@@ -589,6 +590,7 @@ class Config:
     refresh: Refresh = section(position=3)
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
+    review_program: str = option('review-program', 'claude', 'Independent reviewer routing. claude keeps the existing routing. auto prefers Claude in the cloud and can use a local Codex reviewer for changes without screen work when Claude is tight or the cloud has no room.', example='claude', optional=True, shell=(58, 'REVIEW_PROGRAM'), position=37)
     runner: Runner = section(position=8)
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
@@ -909,6 +911,11 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
             merged[key] = value
         elif DECLARATIONS[name].kind == "session-prefix":
             merged[key] = _session_prefix(given[key], name)
+        elif DECLARATIONS[name].kind == "review-program":
+            value = given[key]
+            if value not in ("claude", "auto"):
+                raise ConfigError(f"{FILE}: {name} must be claude or auto, not {json.dumps(value)}")
+            merged[key] = value
         elif DECLARATIONS[name].kind == "repository":
             value = given[key]
             if value is not None and (

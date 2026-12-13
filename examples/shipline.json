@@ -42,6 +42,7 @@
   "cloud_sessions": 20,
   "cloud_starts_per_tick": 6,
   "cloud_wake_after_minutes": 45,
+  "codex_review_reserve": 2,
   "codex_workers": 8,
   "commands": {
     "advisory_watch": "tools/shipline/advisory-watch",
@@ -172,6 +173,7 @@
       "^config/secrets"
     ]
   },
+  "review_program": "claude",
   "runner": {
     "hub_cache": "tools/shipline/hub-cache",
     "identity_folder": "~/.config/shipline-runner",

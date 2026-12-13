@@ -453,6 +453,27 @@ def test_handoff_requires_a_passed_published_round_on_this_head(github: GitHub) 
     assert not _note(workflow).exists()
 
 
+def test_codex_review_hands_its_published_round_to_the_tick(handed: GitHub) -> None:
+    workflow = handed.workflow
+    _note(workflow).unlink()
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    started = workflow.run("start", "review", "7", "codex")
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert workflow.is_running("codex-7")
+    _handoff(handed)
+    (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
+        "last-assistant-message": "Handed off.\n\nreview finished",
+    }))
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (workflow.state / "merged").read_text() == "7"
+    assert not workflow.is_running("codex-7")
+    assert not (_folder(workflow) / "rule-breaks.pending").exists()
+
+
 @pytest.mark.parametrize("reviewer_finishing", [False, True])
 def test_a_noted_green_pull_merges_on_a_tick_without_a_model(
     handed: GitHub,

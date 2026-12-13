@@ -10,6 +10,43 @@ from pathlib import Path
 import merge_gate as gate
 from merge_handoff import write_json
 
+_ROUND = re.compile(r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->")
+
+
+def report_rounds(folder: Path, snapshot: Path) -> int:
+    """Name a program once its session's round is published, even if the session ended."""
+    active = json.loads(snapshot.read_text())
+    failed = False
+    for path in sorted((folder / "review-runs").glob("*.json")):
+        match = re.fullmatch(r"([0-9]+)-([0-9]+)", path.stem)
+        if match is None:
+            continue
+        number, round_number = match.groups()
+        program = json.loads(path.read_text())
+        try:
+            reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
+        except (gate.Refused, gate.Waiting, OSError, ValueError):
+            print(f"cannot read review rounds of pull request {number}; the next tick tries again",
+                  file=sys.stderr)
+            failed = True
+            continue
+        if any(
+            review.get("state") != "PENDING"
+            and (found := _ROUND.match(review.get("body") or ""))
+            and int(found[1]) == int(round_number)
+            for review in reviews
+        ):
+            event = f"review-round-{path.name}"
+            pending = folder / "review-rounds.pending" / event
+            if not pending.exists() and not (folder / "review-rounds.sent" / event).exists():
+                write_json(pending, {
+                    "line": f"review-{number} round {round_number}: {program}",
+                })
+            path.unlink()
+        elif number not in active:
+            path.unlink()  # The pull request closed without a new round.
+    return int(failed)
+
 
 def _clear(folder: Path, path: Path) -> None:
     if path.exists():
@@ -112,8 +149,7 @@ def start(
     program: str = "",
 ) -> int:
     """Return 0 for started, 2 for an unchanged block, 1 for a new failed start, and 75 when
-    memory is short and the start waits for the next tick. `program` "cloud" starts the
-    reviewer in the cloud (the worker program `auto`)."""
+    the start waits for room. `program` selects the cloud or a local Codex reviewer."""
     allowance = folder / f"review-{number}.allow-round"
     blocked = folder / f"review-{number}.allowance-notice"
     if sent_back >= 2 and (
@@ -147,15 +183,23 @@ def start(
             return 2
     else:
         _clear(folder, refused)
-    words = ("cloud",) if program == "cloud" else ()
+    words = (program,) if program in {"cloud", "codex"} else ()
+    expected = ("env", f"SHIPLINE_REVIEW_HEAD={head}") if program == "codex" else ()
     done = gate.command(
-        "bash", str(gate.HERE / "session"), "start", "review", number, *words, check=False
+        *expected, "bash", str(gate.HERE / "session"),
+        "start", "review", number, *words, check=False,
     )
     if done.returncode == 0:
         _clear(folder, refused)
         started = f"review-{number} started"
         for line in done.stdout.splitlines():
             if line == started or line.startswith(started + ":"):
+                if gate.CONFIG.review_program == "auto":
+                    if (worktree / gate.CONFIG.state_folder / f"review-{number}.codex").exists():
+                        used = "Codex"
+                    else:
+                        used = "Claude (cloud)" if "in the cloud as" in line else "Claude"
+                    write_json(folder / "review-runs" / f"{number}-{next_round}.json", used)
                 print(started, flush=True)
                 break
         return 0
@@ -166,7 +210,7 @@ def start(
             reason = (done.stderr or done.stdout).strip()
             # Setup can print before the resource check. Its progress is not a wait cause.
             deferred = re.compile(
-                r".*(memory is short|the processors are overloaded:.*)"
+                    r".*(memory is short|the processors are overloaded:.*|Codex count full .*|another Codex start is under way)"
                 r"; the next tick tries this start again"
             )
             reason = next(
@@ -217,6 +261,8 @@ def would_start(
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--report-rounds":
+        sys.exit(report_rounds(Path(sys.argv[2]), Path(sys.argv[3])))
     if sys.argv[1] == "--shadow":
         arguments = sys.argv[2:]
         sys.exit(
@@ -243,6 +289,6 @@ if __name__ == "__main__":
             int(sys.argv[4]),
             int(sys.argv[5]),
             sys.argv[6],
-            program=sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] == "cloud" else "",
+            program=sys.argv[7] if len(sys.argv) > 7 else "",
         )
     )

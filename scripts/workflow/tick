@@ -485,11 +485,15 @@ shadow_start() {
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 1
   done
-  if [[ $program != cloud ]] && ! room=$(bash "$here/session" room 2>&1 9>&-); then
+  local room_args=()
+  [[ $kind != review || $program != codex ]] || room_args=(codex --review)
+  if [[ $program != cloud ]] && ! room=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} \
+      bash "$here/session" room "${room_args[@]}" 2>&1 9>&-); then
     shadow_note "$room; the next tick tries this start again"
     return 75
   fi
   shadow_note "$name started"
+  [[ $program != codex ]] || shadow_codex="${shadow_codex:- }$name "
   shadow_started+="$name "
   snapshot_busy "$name"
 }
@@ -499,7 +503,7 @@ shadow_start() {
 # runs, none unless the pull request is open, ready and labelled, and none that the checks of
 # `reviewer_start.py` hold back, as for a ready pull request below. Its rounds are read the same.
 shadow_hand_back() {
-  local number=$1 other pull reviews history round sent_back
+  local number=$1 reviewer=$2 other pull reviews history round sent_back
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 0
   done
@@ -515,7 +519,7 @@ shadow_hand_back() {
   python3 -B "$here/reviewer_start.py" --shadow "$main/$SHIPLINE_STATE_FOLDER" "$number" \
     "$(jq -r '.headRefOid' <<<"$pull")" "$((round + 1))" "$sent_back" \
     "$(jq -r '.headRefName' <<<"$pull")" 9>&- || return 0
-  shadow_start review "$number"
+  shadow_start review "$number" "$reviewer"
 }
 
 # Whether `session nudge-busy` would press anything in the session now (`session would-nudge`).
@@ -1262,7 +1266,11 @@ while read -r name state _; do
   panel_head=$(jq -er --arg number "$number" 'select(.number == $number and
     (.full_review | type == "boolean")) | .head | select(test("^[0-9a-f]{40}$"))' "$request") || { tick_failed; continue; }
   [[ $(git -C "$main/.claude/worktrees/ticket-$number" rev-parse HEAD) == "$panel_head" ]] || continue
-  grep -qxF "$number false main" <<<"$pulls" || continue
+  if jq -e '.ordinary == true' "$request" >/dev/null; then
+    grep -qE "^$number false " <<<"$pulls" || continue
+  else
+    grep -qxF "$number false main" <<<"$pulls" || continue
+  fi
   if ((shadow)); then
     shadow_note "$name conflict panel requested on $panel_head"
     continue
@@ -1298,21 +1306,23 @@ done <<<"$running"
 
 running=$(session list) || tick_failed
 while read -r name state _; do
+  codex_finished=false
   # Codex's latest turn is authoritative even if its bridge never ran the Stop hook.
   if [[ $name =~ ^(ticket|review)- && -e $main/.claude/worktrees/ticket-${name#*-}/$SHIPLINE_STATE_FOLDER/$name.codex ]]; then
-    if { [[ $name != ticket-* ]] || ! grep -qE "^${name#ticket-} true " <<<"$pulls"; } && said_finished "$name"; then
-      if [[ $name == review-* ]] && grep -qxF "${name#review-} false main" <<<"$pulls"; then
-        note_rule_break "${name#review-}" || { tick_failed; continue; }
+    if [[ $name == review-* ]] && said_finished "$name" "review sent back"; then
+      if grep -qE "^${name#review-} true " <<<"$pulls"; then
+        session stop "$name" || tick_failed
       fi
-      session stop "$name" || tick_failed
       continue
     fi
-    if bridge_parse_failed "$name"; then
+    if said_finished "$name"; then
+      codex_finished=true
+    elif bridge_parse_failed "$name"; then
       session bridge "$name" || tick_failed
       continue
     fi
   fi
-  [[ $state == idle ]] || continue
+  [[ $state == idle || $codex_finished == true ]] || continue
   # An analyst is stopped above, whatever its state.
   [[ $name != analyst-* ]] || continue
   # A Codex worker whose bridge ended is listed idle, and nobody would read its end or relay
@@ -2159,6 +2169,23 @@ auto_route() {
     "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
 }
 
+review_route() {
+  local number=$1 head=$2
+  route=claude
+  if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number"; then
+    auto_route "$number" review || return 1
+  fi
+  if [[ $SHIPLINE_REVIEW_PROGRAM == auto && $route != cloud ]] && ((codex_tight == 0)) &&
+      jq -e --arg number "$number" '.[ $number ] | .mergeable != "CONFLICTING" and
+        .mergeStateStatus != "DIRTY"' "$snapshot" >/dev/null &&
+      [[ ! -e $main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer ||
+         $(<"$main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer") != "$head" ]] &&
+      node "$here/codex-eligible.mjs" "$number" --review "$head" 9>&-; then
+    route=codex
+  fi
+  return 0
+}
+
 # Why ticket N waits under `auto` when its route says wait.
 auto_wait() {
   if ((claude_tight && codex_tight)); then
@@ -2242,7 +2269,7 @@ done <<<"$running"
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
 # new build does. Each kind keeps the order of the merge train.
 start_order=$pulls
-if [[ $program == auto ]]; then
+if [[ $program == auto || $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
   start_order=$(awk '$2 == "false"' <<<"$pulls"; awk '$2 != "false"' <<<"$pulls")
 fi
 while read -r number draft base; do
@@ -2254,16 +2281,26 @@ while read -r number draft base; do
       git_step python3 -B "$here/merge_driver.py" --wait-hand-back "$number" 9>&- || tick_failed
     fi
     # Under `auto` the route below says whether the start is local.
-    { [[ $draft == true ]] && cloud_candidate "$number"; } || auto_candidate "$number" || continue
+    { [[ $draft == true ]] && cloud_candidate "$number"; } ||
+      [[ $draft == false && $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number" || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+    { [[ $draft == true || $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number"; } &&
       python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
     ((local_starts_held == 0)) || continue
-    # A hand-back's reviewer is local Claude: under `auto` it waits while Claude is tight.
-    if auto_candidate "$number"; then
+    reviewer=claude
+    if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+      hand_back_head=$(python3 "$here/tick_snapshot.py" view "$snapshot" "$number" 9>&- |
+        jq -er '.headRefOid') || { tick_failed; continue; }
+      review_route "$number" "$hand_back_head" || { tick_failed; continue; }
+      if [[ $route == wait ]]; then
+        auto_wait "$number"
+        continue
+      fi
+      [[ $route != codex ]] || reviewer=codex
+    elif auto_candidate "$number"; then
       read_switch
       eligible=0
       if ((claude_tight)); then
@@ -2273,9 +2310,9 @@ while read -r number draft base; do
     fi
     # A hand-back's fresh reviewer, at its pull request's place in the order.
     if ((shadow)); then
-      shadow_hand_back "$number"
+      shadow_hand_back "$number" "$reviewer"
     else
-      git_step python3 -B "$here/merge_driver.py" --start-hand-back "$number" 9>&-
+      git_step python3 -B "$here/merge_driver.py" --start-hand-back "$number" "$reviewer" 9>&-
     fi
     started=$?
     ((started == 0 || started == 75)) || tick_failed
@@ -2294,7 +2331,7 @@ while read -r number draft base; do
   fi
   grep -qxF "$number $draft $base" <<<"$now" || continue
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+    { [[ $draft == true || $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number"; } &&
       python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
   if [[ $draft == true ]] && auto_candidate "$number"; then
@@ -2350,21 +2387,17 @@ while read -r number draft base; do
     ((started == 0)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
-    # Under `auto` an independent review starts in the cloud while it has room, else locally.
-    reviewer=""
-    # A review waits while Claude is tight.
-    if auto_candidate "$number"; then
-      auto_route "$number" review || { tick_failed; continue; }
-      if [[ $route == wait ]]; then
-        auto_wait "$number"
-        continue
-      fi
-      [[ $route != cloud ]] || reviewer=cloud
-    fi
-    [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
-    [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     head=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
+    [[ $head == 'OPEN '* ]] || continue
+    review_route "$number" "${head##* }" || { tick_failed; continue; }
+    if [[ $route == wait ]]; then
+      auto_wait "$number"
+      continue
+    fi
+    reviewer=$route
+    [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
+    [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
     if [[ $base == main ]]; then
       ((shadow)) || rm -f "$mark" || { tick_failed; continue; }
@@ -2392,17 +2425,17 @@ while read -r number draft base; do
         "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" 9>&- &&
         shadow_start review "$number" "$reviewer"
     else
-      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" $reviewer 9>&-
+      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" "$reviewer" 9>&-
     fi
     started=$?
-    ((started == 0 || started == 2)) || tick_failed
+    ((started == 0 || started == 2 || started == 75)) || tick_failed
   fi
 done <<<"$start_order"
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
 # another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the
 # wake is not told it again when `auto` comes back, and its end is told then if it ended.
-if ((shadow == 0 && switch_read == 0)) && [[ $program != auto ]] &&
+if ((shadow == 0 && switch_read == 0)) && [[ $program != auto && $SHIPLINE_REVIEW_PROGRAM != auto ]] &&
     [[ -e $main/$SHIPLINE_STATE_FOLDER/usage-switch.json ]] &&
     ! grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
   python3 -B "$here/usage_switch.py" rest "$main" </dev/null 9>&- 8>&- || tick_failed
@@ -2410,6 +2443,10 @@ fi
 
 if ((shadow == 0)); then
   python3 -B "$here/reviewer_start.py" --reconcile "$main/$SHIPLINE_STATE_FOLDER" 9>&- || tick_failed
+  if [[ -d $main/$SHIPLINE_STATE_FOLDER/review-runs ]]; then
+    python3 -B "$here/reviewer_start.py" --report-rounds "$main/$SHIPLINE_STATE_FOLDER" "$snapshot" \
+      9>&- || tick_failed
+  fi
 
   # After this tick's own starts, which count as starts too: the next draft tickets get the label
   # when they may start, and the next tick starts their workers. The pick routes each as the

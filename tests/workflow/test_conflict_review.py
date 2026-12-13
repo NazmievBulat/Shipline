@@ -1259,6 +1259,63 @@ def _panel_reviewer(workflow: Workflow, tool: str, body: str) -> None:
         )
     workflow.fake(tool, body)
 
+
+def _ordinary_codex_review(workflow: Workflow) -> str:
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    _panel(workflow)
+    head = workflow.git("rev-parse", "HEAD", cwd=workflow.worktree(7))
+    started = workflow.run("start", "review", "7", "codex")
+    assert started.returncode == 0, started.stdout + started.stderr
+    return head
+
+
+def test_ordinary_codex_reviewer_requests_the_panel_by_its_usual_command(workflow: Workflow) -> None:
+    head = _ordinary_codex_review(workflow)
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+
+    done = workflow.run_script("review-panel", "7", cwd=workflow.worktree(7),
+                               env={"WORKFLOW_SESSION": "review-7"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "panel 7 requested" in done.stdout
+    done = _finish_requested_panel(workflow, head)
+    assert done.returncode == 0, done.stdout + done.stderr
+    reports = _folder(workflow) / "reviews/7" / head
+    assert "claude report" in (reports / "claude.md").read_text()
+    assert "agent report" in (reports / "cursor.md").read_text()
+    assert not (reports / "codex.md").exists()
+
+
+@pytest.mark.parametrize("result", ["passed", "sent-back", "approve", "other", "conflict"])
+def test_ordinary_codex_reviewer_publishes_only_its_own_comment_round(
+    workflow: Workflow, result: str,
+) -> None:
+    head = _ordinary_codex_review(workflow)
+    reports = _folder(workflow) / "reviews/7" / head
+    reports.mkdir(parents=True)
+    for who in ("claude", "cursor"):
+        (reports / f"{who}.md").write_text(f"{who} report\nexit 0\n")
+    (reports / "ordinary.complete").write_text(head + "\n")
+    body = f"<!-- workflow-review round=1 result={result if result == 'sent-back' else 'passed'} -->\n"
+    if result == "conflict":
+        body += f"<!-- workflow-conflict extends={head} -->\n"
+    payload = workflow.worktree(7) / "round.json"
+    payload.write_text(json.dumps({"commit_id": head, "body": body,
+                                   "event": "APPROVE" if result == "approve" else "COMMENT"}))
+    env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
+    number = 8 if result == "other" else 7
+    workflow.fake("gh", '#!/bin/bash\necho allowed\n')
+    shim = Path(env["PATH"].split(":")[0]) / "gh"
+    done = subprocess.run(
+        ["bash", str(shim), "api", "-X", "POST", f"repos/example-org/example-app/pulls/{number}/reviews",
+         "--input", payload.name], cwd=workflow.worktree(7), env=env,
+        text=True, capture_output=True, check=False,
+    )
+    assert (done.returncode == 0) == (result in {"passed", "sent-back"}), done.stdout + done.stderr
+
+
 def _requested_panel(workflow: Workflow) -> str:
     _panel_conflict(workflow)
     _program(workflow)

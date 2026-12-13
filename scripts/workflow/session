@@ -196,7 +196,7 @@ SESSION_TAG=""
 usage() {
   cat >&2 <<'EOF'
 usage: session start <worker|audit|review> <N> [low|medium|high|xhigh|max] [opus|sonnet|codex|cloud]
-       session start review <N> cloud
+       session start review <N> cloud|codex
        session cloud-handoff <N>
        session start hunt <name> [plan|explore] [claude|codex|cursor] [<area>] [--area <area>]
        session start analyst <name> [1-7]
@@ -778,9 +778,13 @@ cmd_start() {
   fi
   # Audits and independent reviewers never run on a smaller model, whatever the owner's default
   # becomes. An independent reviewer may run in the cloud, which runs Opus.
-  [[ $kind == worker || ( $kind == review && $model == cloud ) ]] || model=opus
+  [[ $kind == worker || ( $kind == review && ( $model == cloud || $model == codex ) ) ]] || model=opus
   # A conflict resolution's reviewer works on the local merge it extends.
   [[ $kind != review || $model != cloud || $prompt == "Review pull request "* ]] || model=opus
+  local ordinary_codex=false
+  if [[ $kind == review && $model == codex ]]; then
+    [[ $prompt == "Review pull request "* ]] && ordinary_codex=true || model=opus
+  fi
   # A conflict resolution is reviewed at high whatever is given: it extends a passed round.
   [[ $kind != review || $prompt != "Review conflict resolution "* ]] || effort=high
 
@@ -799,6 +803,9 @@ cmd_start() {
   fi
   read_pull_request "$number" || die "cannot read pull request $number"
   [[ $pr_state == OPEN ]] || die "pull request $number is closed"
+  if [[ $ordinary_codex == true ]]; then
+    [[ ${SHIPLINE_REVIEW_HEAD:-$pr_head} == "$pr_head" ]] || die "the published head changed before the review"
+  fi
   for other in "ticket-$number" "audit-$number" "review-$number" "codex-$number" "cloud-$number"; do
     ! is_running "$other" || die "$other is already running"
   done
@@ -842,14 +849,24 @@ cmd_start() {
   fi
   worktree=$(worktree_of "$name")
   prepare_worktree "$worktree" "$kind"
-  wait_for_resources
+  local codex_kind=""
+  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+    codex_kind=$kind
+    exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
+  fi
+  if [[ $ordinary_codex == true ]]; then
+    [[ $(git -C "$worktree" rev-parse HEAD) == "$pr_head" ]] &&
+      node "$script_dir/codex-eligible.mjs" "$number" --review "$pr_head" ||
+      die "cannot confirm a screen-free review of the published head"
+  fi
+  wait_for_resources "$codex_kind"
   # Read once the start goes ahead: a start the tick defers is read again at the next tick.
   if [[ -z $effort ]]; then
     effort=$(bash "$script_dir/review-effort" "$number") || effort=high
     [[ $effort == medium ]] || effort=high
   fi
   if [[ $model == codex ]]; then
-    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model"
+    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model" "$ordinary_codex"
   else
     # A fix round keeps the program that built the last round, under the usage switch of `auto`.
     [[ $kind != worker ]] || touch "$main/$SHIPLINE_STATE_FOLDER/claude-built-$number"
@@ -886,11 +903,41 @@ cmd_cloud_handoff() {
   (cd "$worktree" && bash "$script_dir/merge-when-current" --handoff "$number") 8>&-
 }
 
+codex_room_short() {
+  local kind=$1 name workers=0 reviews=0
+  while read -r name; do
+    [[ $name =~ ^(ticket|review)-[0-9]+$ ]] || continue
+    [[ ${SHIPLINE_SHADOW_CODEX:-} == *" $name "* ||
+       -e $(worktree_of "$name")/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
+    if [[ $name == ticket-* ]]; then
+      workers=$((workers + 1))
+    else
+      reviews=$((reviews + 1))
+    fi
+  done < <(
+    if [[ -n ${SHIPLINE_SHADOW:-} && -f ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
+      awk '{print $1}' "$WORKFLOW_SESSION_SNAPSHOT"
+    else
+      list_running
+    fi | sort -u
+  )
+  local count=$((workers + reviews)) limit=$SHIPLINE_CODEX_WORKERS reserve=$SHIPLINE_CODEX_REVIEW_RESERVE
+  if ((count >= limit)); then
+    reason="Codex count full ($count/$limit)"
+  elif [[ $kind == worker ]] && ((workers + (reviews > reserve ? reviews - reserve : 0) >= limit - reserve)); then
+    reason="Codex review reserve ($reserve places of $limit)"
+  else
+    return 1
+  fi
+}
+
 # Why a start would wait now, in `reason`; fails when it would not.
 resources_short() {
   if memory_is_short; then
     reason="memory is short"
-  elif load_is_high; then
+  elif [[ -n ${1:-} ]] && codex_room_short "$1"; then
+    return 0
+  elif [[ ${1:-} != review ]] && load_is_high; then
     reason="the processors are overloaded: load $load over 5 minutes, ceiling $ceiling ($LOAD_PER_PROCESSOR times $processors processors)"
   else
     return 1
@@ -899,7 +946,7 @@ resources_short() {
 
 cmd_room() {
   local reason load ceiling processors
-  if resources_short; then
+  if resources_short "${1:-}"; then
     echo "$reason"
     return 1
   fi
@@ -914,7 +961,9 @@ cmd_room() {
 wait_for_resources() {
   local reason load ceiling processors at
   while true; do
-    if ! resources_short; then
+    if [[ -n ${1:-} ]] && ! flock --nonblock 7; then
+      reason="another Codex start is under way"
+    elif ! resources_short "${1:-}"; then
       at=${WORKFLOW_NOW:-$(date +%s)}
       echo "$at" >"$main/$SHIPLINE_STATE_FOLDER/last-start"
       mkdir -p "$MACHINE_LOGS" && echo "$at $SHIPLINE_REPOSITORY" >"$MACHINE_LOGS/last-start"
@@ -922,6 +971,9 @@ wait_for_resources() {
     fi
     # The tick must release its lock so later ticks can still maintain sessions.
     # Manual starts retain their existing wait; deferred starts are tried next tick.
+    if [[ -n ${1:-} ]]; then
+      flock --unlock 7
+    fi
     if [[ ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
       workflow_step_error "$reason; the next tick tries this start again"
       echo "$reason; the next tick tries this start again" >&2
@@ -1074,7 +1126,7 @@ launch() {
     ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
     tmux -L "$SESSION_TAG$name" new-session -d -x "$SCREEN_COLUMNS" -y "$SCREEN_ROWS" -s "$SESSION_TAG$name" -c "$worktree" \
     "${scope[@]}" \
-    8>&- || return $?
+    8>&- 7>&- || return $?
   # A cloud launch's pane ends as soon as it has launched; the record of its launch is read
   # instead, and its scope's check still keeps the launcher from running without the limits.
   [[ $name == cloud-* ]] || workflow_step await_limits "$name" "$note" || return 1
@@ -2243,7 +2295,7 @@ start_codex_worker() {
   forget_notes "$notes"
   rm -f "$notes.codex-turn.json"
   [[ $name != ticket-* ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-built-${name##*-}"
-  [[ $name != review-* ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-resolved-${name##*-}"
+  [[ $name != review-* || ${6:-} == true ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-resolved-${name##*-}"
   common=$(git rev-parse --path-format=absolute --git-common-dir)
   [[ $effort != max ]] || effort=xhigh
   # Scope the bridge flag to this process's callback. A nested `codex review` must not
@@ -2483,10 +2535,11 @@ case ${1:-} in
     if [[ $# == 4 && $2 == worker && $4 == cloud ]]; then
       set -- "$1" "$2" "$3" "$WORKER_EFFORT" cloud
     fi
-    # A cloud reviewer's level is `review-effort`'s, as a local one's.
-    if [[ $# == 4 && $2 == review && $3 =~ ^[0-9]+$ && $4 == cloud ]]; then
+    # A reviewer's level comes from `review-effort`.
+    if [[ $# == 4 && $2 == review && $3 =~ ^[0-9]+$ && $4 =~ ^(cloud|codex)$ ]]; then
       find_main_checkout
-      cmd_start review "$3" "" cloud
+      [[ $4 != codex || $SHIPLINE_REVIEW_PROGRAM == auto ]] || usage
+      cmd_start review "$3" "" "$4"
       exit 0
     fi
     if [[ ${2:-} == hunt ]]; then
@@ -2539,9 +2592,14 @@ case ${1:-} in
     cmd_load
     ;;
   room)
-    [[ $# -eq 1 ]] || usage
+    [[ $# -eq 1 || ( $# -eq 3 && $2 == codex && $3 == --review ) ]] || usage
     check_load_per_processor
-    cmd_room
+    if [[ $# -eq 3 ]]; then
+      find_main_checkout
+      cmd_room review
+    else
+      cmd_room
+    fi
     ;;
   list)
     [[ $# -eq 1 ]] || usage

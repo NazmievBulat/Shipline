@@ -646,7 +646,8 @@ for folder in "$breaks" ${SHIPLINE_SHADOW_NOTES:+"$SHIPLINE_SHADOW_NOTES/rule-br
   done < <(find "$folder" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
 done
 
-for folder in "$stuck" ${SHIPLINE_SHADOW_NOTES:+"$SHIPLINE_SHADOW_NOTES/stuck.pending"}; do
+for folder in "$stuck" "$main/$SHIPLINE_STATE_FOLDER/review-rounds.pending" \
+    ${SHIPLINE_SHADOW_NOTES:+"$SHIPLINE_SHADOW_NOTES/stuck.pending"}; do
   [[ -d $folder ]] || continue
   while IFS= read -r -d '' event; do
     if line=$(jq -er '.line | strings' "$event"); then

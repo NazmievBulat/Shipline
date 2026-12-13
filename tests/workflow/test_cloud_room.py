@@ -882,6 +882,154 @@ def _full_cloud(workflow: Workflow) -> None:
     _keep(notes, 8, _worker(_NOW - 70 * _MINUTE, launch_head=head, first_report_at=_NOW - 69 * _MINUTE))
 
 
+@pytest.mark.parametrize(
+    ("review_program", "tight", "full", "screen", "reviewer"),
+    [
+        ("auto", "weekly", False, False, "codex"),
+        ("auto", "five-hour", False, False, "codex"),
+        ("auto", "", False, False, "cloud"),
+        ("auto", "", True, False, "codex"),
+        ("auto", "weekly", False, True, "wait"),
+        ("auto", "", True, True, "claude"),
+        ("claude", "weekly", False, False, "wait"),
+    ],
+)
+def test_review_program_routes_the_independent_reviewer(
+    workflow: Workflow, review_program: str, tight: str, full: bool, screen: bool, reviewer: str,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    workflow.usage(
+        90 if tight == "five-hour" else 20,
+        datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(),
+        seven=95 if tight == "weekly" else 20,
+        seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat(),
+    )
+    if screen:
+        (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+        (workflow.state / "body-7").write_text("Worker: Codex (a bug fix with no new UI)\n")
+    if full:
+        _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7") == (reviewer == "codex")
+    assert workflow.is_running("review-7") == (reviewer in {"codex", "claude"})
+    assert (workflow.repo / ".local/workflow/cloud-7").exists() == (reviewer == "cloud")
+    if reviewer == "codex":
+        assert (workflow.notes(7) / "review-7.started").exists()
+        assert not (workflow.repo / ".local/workflow/codex-resolved-7").exists()
+
+
+@pytest.mark.parametrize("tight", [False, True])
+def test_review_program_names_the_published_round_once(workflow: Workflow, tight: bool) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    if tight:
+        workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    workflow.orchestrator("idle")
+    history = workflow.state / "reviews-7.json"
+    previous = {"body": "<!-- workflow-review round=1 result=sent-back -->", "commit_id": head}
+    history.write_text(json.dumps([previous]))
+    started = workflow.run_script("tick", env=env)
+    assert started.returncode == 0, started.stdout + started.stderr
+    line = f"review-7 round 2: {'Codex' if tight else 'Claude (cloud)'}"
+    assert not any(line in message for message in workflow.sent())
+    history.write_text(json.dumps([previous, {
+        "body": "<!-- workflow-review round=2 result=passed -->", "commit_id": head,
+    }]))
+
+    for elapsed in (180, 360):
+        done = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(_NOW + elapsed)})
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    assert sum(line in message for message in workflow.sent()) == 1
+    assert not any("review-7 round 1:" in message for message in workflow.sent())
+
+
+def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    started = workflow.run_script("tick", env=env)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert workflow.is_running("codex-7")
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        "body": "<!-- workflow-review round=1 result=sent-back -->", "commit_id": head,
+    }]))
+    (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
+        "last-assistant-message": "Findings published.\n\nreview sent back",
+    }))
+    before_draft = workflow.run_script("tick", env=env)
+    assert before_draft.returncode == 0, before_draft.stdout + before_draft.stderr
+    assert workflow.is_running("review-7")
+    workflow.list_pull_request(7, draft=True)
+    (workflow.state / "tmux/review-7").unlink()
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "review-7 stopped" in done.stdout
+    assert workflow.is_running("ticket-7")
+
+
+def test_review_program_uses_reserved_places_before_worker_places(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(8)
+    workflow.add_pull_request(9)
+    workflow.add_pull_request(10, draft=False)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_review_reserve": 1, "codex_workers": 2}))
+    defer = {"WORKFLOW_DEFER_START": "1"}
+    assert workflow.run("start", "review", "7", "codex", env=defer).returncode == 0
+    worker = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
+    assert worker.returncode == 0, worker.stdout + worker.stderr
+    for args in (("worker", "9", "medium", "codex"), ("review", "10", "codex")):
+        held = workflow.run("start", *args, env=defer)
+        assert held.returncode == 75, held.stdout + held.stderr
+        assert "Codex count full (2/2)" in held.stderr
+    assert workflow.run("stop", "ticket-8").returncode == 0
+    overflow = workflow.run("start", "review", "10", "codex", env=defer)
+    assert overflow.returncode == 0, overflow.stdout + overflow.stderr
+
+
+def test_review_program_does_not_start_a_codex_reviewer_on_a_draft(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+
+    done = workflow.run("start", "review", "7", "codex")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    hand_back = folder / "merge-review-7"
+    hand_back.write_text(json.dumps({"reason": "checks failed"}))
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    assert not hand_back.exists()
+
+
 def test_auto_gives_work_without_screen_changes_to_codex(workflow: Workflow) -> None:
     workflow.add_pull_request(7)
 

@@ -294,12 +294,15 @@ def named_reviewer(folder: Path, number: str) -> bool:
 
 
 def program(folder: Path, number: str) -> str:
-    """The program recorded under the start lock; ordinary reviews always use Claude."""
+    """The program recorded by the active reviewer, and the resolver's optional model."""
     record = folder / f"review-{number}.conflict-reviewer"
     if record.exists() and json.loads(record.read_text()).get("program") == "codex":
         # Without an explicit model, use Codex's own configured model, as workers do.
         named = workflow_config.current().given.get("conflict_review") or {}
         return "codex " + named.get("model", "")
+    state_folder = workflow_config.current().state_folder
+    if (_worktree(folder, number) / state_folder / f"review-{number}.codex").exists():
+        return "codex"
     return "claude"
 
 
@@ -311,18 +314,21 @@ def full_review(folder: Path, number: str, head: str) -> None:
 
 
 def request_panel(folder: Path, number: str, full: bool) -> None:
-    """Queue the kept resolution for the tick, which runs outside the resolver sandbox."""
+    """Queue the reviewed head for the tick, which runs outside the Codex sandbox."""
     if not number.isdecimal() or not program(folder, number).startswith("codex"):
         raise ValueError("only a Codex conflict resolver can request this panel")
     root = _worktree(folder, number)
     head = _git(root, "rev-parse", "HEAD").strip()
-    scope = None if full else Scope.read(folder, number)
-    if not _SHA.fullmatch(head) or (not full and (scope is None or head == scope.head)):
+    ordinary = not named_reviewer(folder, number)
+    scope = None if full or ordinary else Scope.read(folder, number)
+    if not _SHA.fullmatch(head) or (not ordinary and not full and (scope is None or head == scope.head)):
         raise ValueError("commit and push the resolution before requesting its panel")
     if _git(root, "status", "--porcelain", "--untracked-files=no").strip():
         raise ValueError("the kept resolution must be clean before requesting its panel")
     path = folder / f"review-{number}.panel-request.json"
-    request = {"number": number, "head": head, "full_review": full}
+    request = {"number": number, "head": head, "full_review": full and not ordinary}
+    if ordinary:
+        request["ordinary"] = True
     with (folder / f"review-{number}.panel-request.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -356,19 +362,22 @@ def request_panel(folder: Path, number: str, full: bool) -> None:
 
 
 def panel_complete(folder: Path, number: str, head: str) -> bool:
-    """A success receipt and finished reviewer reports for exactly this resolution."""
+    """A receipt and both reports for exactly this head and kind of review."""
     if not number.isdecimal() or not _SHA.fullmatch(head):
         return False
     root = folder / "reviews" / number / head
+    ordinary = not named_reviewer(folder, number)
+    receipt = "ordinary.complete" if ordinary else "panel.complete"
     try:
         request = folder / f"review-{number}.panel-request.json"
         if request.exists():
             pending = json.loads(request.read_text())
             if pending.get("head") == head and pending.get("full_review") is True:
                 return False
-        return (root / "panel.complete").read_text().strip() == head and all(
+        return (root / receipt).read_text().strip() == head and all(
             not (root / f"{who}.md.pending").exists()
-            and (root / f"{who}.md").read_text().splitlines()[-1:] == ["exit 0"]
+            and (root / f"{who}.md").is_file()
+            and (ordinary or (root / f"{who}.md").read_text().splitlines()[-1:] == ["exit 0"])
             for who in ("claude", "cursor")
         )
     except (OSError, ValueError, TypeError, AttributeError):
@@ -390,6 +399,10 @@ def run_panel(folder: Path, number: str, head: str) -> None:
             return
         request = json.loads(request_path.read_text())
         if request.get("number") != number or request.get("head") != head:
+            return
+        if not program(folder, number).startswith("codex") or (
+            (request.get("ordinary") is True) == named_reviewer(folder, number)
+        ):
             return
         if _git(_worktree(folder, number), "rev-parse", "HEAD").strip() != head:
             return

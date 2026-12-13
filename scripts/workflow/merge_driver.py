@@ -261,7 +261,7 @@ def _tidy_hand_backs(folder: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _start_hand_back(folder: Path, number: str) -> int:
+def _start_hand_back(folder: Path, number: str, program: str = "") -> int:
     """Start the reviewer a hand-back asks for. Return 75 when the start waits for memory."""
     path = folder / f"merge-review-{number}"
     if not path.exists():
@@ -295,6 +295,7 @@ def _start_hand_back(folder: Path, number: str) -> int:
         sum(r[1] == "sent-back" for r in rounds),
         pull["headRefName"],
         report_wait=lambda cause: _hand_back_wait(folder, number, cause),
+        program=program,
     )
     if result == 0:
         path.unlink()
@@ -632,8 +633,9 @@ if __name__ == "__main__":
         folder = gate.main_checkout() / gate.CONFIG.state_folder
         if sys.argv[1:] == ["--hand-backs"]:
             _tidy_hand_backs(folder)
-        elif len(sys.argv) == 3 and sys.argv[1] == "--start-hand-back" and sys.argv[2].isdigit():
-            sys.exit(_start_hand_back(folder, sys.argv[2]))
+        elif (len(sys.argv) in (3, 4) and sys.argv[1] == "--start-hand-back"
+                and sys.argv[2].isdigit() and sys.argv[3:] in ([], ["claude"], ["codex"])):
+            sys.exit(_start_hand_back(folder, *sys.argv[2:]))
         elif len(sys.argv) == 3 and sys.argv[1] == "--wait-hand-back" and sys.argv[2].isdigit():
             _hand_back_wait(folder, sys.argv[2], "its turn in the order of starts")
         elif len(sys.argv) == 1:

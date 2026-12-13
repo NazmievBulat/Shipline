@@ -166,7 +166,8 @@ A ticket's own record, the single word `cloud`, `claude`, `codex` or `auto` in
 markers for that ticket, under the same screen exclusions; only a cloud
 reservation outranks it. A record holding anything else is read as no record,
 and the wake names it once.
-Independent reviewers stay local, except under `auto`.
+Independent reviewers stay local, except under the worker program `auto` or when
+`review_program` is `auto`.
 
 Under `auto`, a draft with no screen changes goes to Codex while fewer than
 `codex_workers` Codex workers run, then to the cloud; screen work goes to the cloud,
@@ -191,6 +192,15 @@ Codex tight, that work goes to Claude; with both tight nothing new starts. A fix
 keeps its builder's program unless that program is tight. The wake names a switch once
 when it begins and once when it ends, and `session list` shows both allowances. RULES.md,
 "The usage switch", has the details.
+
+`review_program` defaults to `claude`, which keeps the existing choice of reviewer.
+Set it to `auto` to let a fresh local Codex session review a pull request with no
+screen changes if Claude is tight or the cloud has no room. It uses the same usage
+thresholds as the worker program `auto`. Screen changes keep their Claude route.
+Codex reviews use `codex_review_reserve` first, then other free places within
+`codex_workers`. The review uses the same round and handoff as a Claude review,
+with Claude and Cursor on its panel. The wake names the reviewer program when
+the round is published.
 
 Cloud starts bypass the local memory and load checks. The tick waits when the
 5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable;
@@ -270,6 +280,7 @@ installation folder, even if the checkout has a file of the same name.
 | `cloud_sessions` | count | Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it. | `20` |
 | `cloud_starts_per_tick` | count | Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick. | `6` |
 | `cloud_wake_after_minutes` | minutes | Minutes without a push or report before a cloud worker is woken; 0 disables it. | `30` |
+| `codex_review_reserve` | count | Places within codex_workers kept for Codex reviews. With review_program auto, a Codex reviewer uses these first. | `2` |
 | `codex_workers` | count | Codex workers the worker program auto runs on the machine at once. | `8` |
 | `commands.advisory_watch` | command | The command that detects an advisory service outage and checks whether the service answers again. | none |
 | `commands.browser` | command | The repository browser test command run by bash from the checkout with the E2E job's arguments. | none |
@@ -309,6 +320,7 @@ installation folder, even if the checkout has a file of the same name.
 | `refresh.clear_generated` | names | Ignored, untracked generated paths or globs cleared after a refresh; tracked paths, links and paths outside the checkout are refused. | `[]` |
 | `repository` | name | The GitHub repository as owner/name; discovered from runner settings, then origin when omitted. | none |
 | `review.high_effort_paths` | names | Regular expressions selecting changed paths for an independent review at high effort. | `[]` |
+| `review_program` | review-program | Independent reviewer routing. claude keeps the existing routing. auto prefers Claude in the cloud and can use a local Codex reviewer for changes without screen work when Claude is tight or the cloud has no room. | `"claude"` |
 | `runner.hub_cache` | name | The command running the Docker Hub cache; omitted means direct pulls. | none |
 | `runner.identity_folder` | name | The folder holding the runner programs' own GitHub identity. | `"~/.config/shipline-runner"` |
 | `runner.image_build` | name | The command that builds runner images; omitted means the pool cannot be installed. | none |

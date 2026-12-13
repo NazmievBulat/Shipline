@@ -3,7 +3,10 @@
 import { execFileSync } from "node:child_process"
 
 const number = process.argv[2]
+const review = process.argv[3] === "--review"
+const expectedHead = process.argv[4]
 if (!/^\d+$/.test(number ?? "")) process.exit(1)
+if (review && !/^[0-9a-f]{40}$/.test(expectedHead ?? "")) process.exit(1)
 function gh(...args) {
   return execFileSync("gh", args, { encoding: "utf8", timeout: 30_000 })
 }
@@ -18,16 +21,23 @@ function onlyRouteList(text) {
 }
 let read
 function ticket() {
-  read ??= JSON.parse(gh("pr", "view", number, "--json", "title,body,baseRefName,headRefOid"))
+  const fields = "title,body,baseRefName,headRefOid" + (review ? ",state,isDraft" : "")
+  read ??= JSON.parse(gh("pr", "view", number, "--json", fields))
   return read
+}
+function reviewable(pull) {
+  return pull.state === "OPEN" && pull.isDraft === false && pull.headRefOid === expectedHead
 }
 // The orchestrator writes this line on a bug fix whose task invents no new UI. It is read only
 // for a ticket the change alone gives Claude, so a backend ticket needs no description.
 function toClaude() {
+  if (review) process.exit(1)
   const marked = /^[ \t]*Worker: Codex \(a bug fix with no new UI\)[ \t]*$/m
   process.exit(marked.test(ticket().body ?? "") ? 0 : 1)
 }
 try {
+  const before = review ? ticket() : null
+  if (before && !reviewable(before)) process.exit(1)
   const patch = gh("pr", "diff", number, "--color", "never")
   if (patch.trim()) {
     const files = patch.split(/(?=^diff --git )/m).filter((file) => file.startsWith("diff --git "))
@@ -74,7 +84,7 @@ try {
         continue
       toClaude()
     }
-  } else {
+  } else if (!review) {
     const { title, body } = ticket()
     // Empty tickets have no code yet: explicit backend/scripts/tests scope is required.
     // Screen words in the title always count; the test-id exception is the whole body.
@@ -89,6 +99,11 @@ try {
     // Tests alone say nothing of where the change is: nearly every ticket asks for them.
     if (!exceptions && !/\b(backend|security|scripts?|workflow|api|database)\b/i.test(text))
       toClaude()
+  }
+  if (before) {
+    read = undefined
+    const after = ticket()
+    if (!reviewable(after) || before.baseRefName !== after.baseRefName) process.exit(1)
   }
   process.exit(0)
 } catch (error) {
