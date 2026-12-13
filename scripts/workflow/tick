@@ -2287,7 +2287,7 @@ note_machine_start() {
     picked=1
   fi
   case $started in
-    0) ((picked)) || return 0 ;;
+    0) ((picked)) || outcome="$2-started" ;;
     75)
       [[ -r $wait ]] || return 0
       { IFS= read -r resource && IFS= read -r reason; } <"$wait" || return 0

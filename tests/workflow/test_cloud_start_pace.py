@@ -2416,3 +2416,128 @@ def test_a_claude_worker_frees_its_codex_place_before_launch_confirmation(
     for args in (("--worker", "22"), ("--review",)):
         room = workflow.run("room", "codex", *args)
         assert room.returncode == 0, room.stdout + room.stderr
+
+
+def test_wake_retires_an_expired_provisional_notice_without_a_check_in(workflow: Workflow) -> None:
+    workflow.orchestrator("idle")
+    assert workflow.run_script("wake", env=_at(23)).returncode == 0
+    notes = _notes(workflow)
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir(exist_ok=True)
+    event = pending / "1000-1.json"
+    event.write_text(json.dumps({"lines": ["21 started elsewhere (start in progress)"]}))
+    (notes / "start-21.lock").touch()
+
+    assert workflow.run_script("wake", env=_at(23, 6)).returncode == 0
+    assert len(workflow.sent()) == 1
+    assert not event.exists()
+
+
+@pytest.mark.parametrize("other", ["audit", "review", "cloud"])
+def test_worker_precheck_distinguishes_nonworker_conflicts(workflow: Workflow, other: str) -> None:
+    workflow.add_worktree(21)
+    if other == "cloud":
+        (_notes(workflow) / "cloud-21").write_text(json.dumps({"status": "launching", "role": "worker"}))
+    else:
+        workflow.running(f"{other}-21")
+    snapshot = workflow.root / "session-snapshot"
+
+    done = workflow.run("check-worker-start", "21", env={
+        "WORKFLOW_DEFER_START": "1", "WORKFLOW_SESSION_SNAPSHOT": str(snapshot),
+    })
+
+    assert done.returncode == 75, done.stdout + done.stderr
+    assert snapshot.with_suffix(".start-wait").read_text().splitlines()[0] != "elsewhere"
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_pick_reads_current_sessions_when_the_tick_snapshot_is_old(workflow: Workflow, live: bool) -> None:
+    _settings(workflow, codex_workers=2 if live else 1, codex_review_reserve=0)
+    _backend(workflow, 21, "scripts/example-21.py")
+    snapshot = workflow.root / "session-snapshot"
+    if live:
+        assert workflow.run("start", "worker", "21", "medium", "codex").returncode == 0
+        snapshot.touch()
+    else:
+        workflow.add_worktree(11)
+        workflow.notes(11).mkdir(parents=True, exist_ok=True)
+        (workflow.notes(11) / "ticket-11.codex").touch()
+        snapshot.write_text("ticket-11 busy\n")
+    workflow.env["WORKFLOW_SESSION_SNAPSHOT"] = str(snapshot)
+
+    _pick(workflow, _start_now(), "codex")
+
+    assert _labelled(workflow) == ([] if live else ["21"])
+
+
+def test_a_live_manual_worker_needs_no_generic_elsewhere_notice(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    _pick(workflow, _start_now(), "codex")
+    _fail_launch_confirmation(workflow)
+    manual = workflow.run("start", "worker", "21", "medium", "codex")
+    assert manual.returncode == 42
+    assert workflow.is_running("codex-21")
+    snapshot = workflow.root / "session-snapshot"
+    snapshot.touch()
+    results = workflow.root / "worker-launches"
+    results.write_text("21\telsewhere\tticket-21 is already running\n")
+
+    done = workflow.run_python("ticket_starts.py", "worker-launches", str(workflow.repo), str(results),
+                               env={"WORKFLOW_SESSION_SNAPSHOT": str(snapshot)})
+
+    assert done.returncode == 0, done.stderr
+    assert _told(workflow) == ["21 started elsewhere (priority medium)"]
+
+
+def test_noisy_setup_is_excluded_from_a_codex_hand_back_wait(workflow: Workflow) -> None:
+    _conflict_review_handback(workflow)
+    _hold_machine_start(workflow, "count")
+    workflow.fake("worktree-setup", '#!/bin/bash\necho setup-progress\n')
+
+    done = workflow.run_script("tick", env={**_at(23), "WORKFLOW_WORKER_PROGRAM": "codex"})
+
+    assert done.returncode == 0, done.stderr
+    [wait] = [line for line in done.stdout.splitlines() if line.startswith("hand-back 7 waits:")]
+    assert wait.startswith("hand-back 7 waits: Codex count full")
+    assert "setup-progress" not in (_notes(workflow) / "merge-review-7").read_text()
+
+
+@pytest.mark.parametrize("kind", ["worker", "review"])
+def test_an_unreserved_start_supersedes_its_undelivered_wait(workflow: Workflow, kind: str) -> None:
+    if kind == "review":
+        _conflict_review_handback(workflow)
+        number = "7"
+    else:
+        number = "21"
+        _backend(workflow, 21, "scripts/example-21.py")
+        workflow.list_pull_request(21, draft=True)
+    _hold_machine_start(workflow, "count")
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex"}
+    first = workflow.run_script("tick", env={**_at(23), **env})
+    assert first.returncode == 0, first.stderr
+    wait = f"{number} waits: the machine (Codex count full (0/0))"
+    assert wait in _told(workflow)
+    _settings(workflow, codex_workers=2)
+
+    done = workflow.run_script("tick", env={**_at(23, 6), **env})
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running(f"codex-{number}")
+    workflow.orchestrator("idle")
+    assert workflow.run_script("wake", env=_at(23, 12)).returncode == 0
+    assert all(wait not in message for message in workflow.sent())
+
+
+def test_a_codex_pick_need_not_wait_for_claude_room_history(workflow: Workflow) -> None:
+    _backend(workflow, 21, "scripts/example-21.py")
+    snapshot = workflow.root / "snapshot.json"
+    made = workflow.run_python("tick_snapshot.py", "create", str(snapshot))
+    assert made.returncode == 0, made.stderr
+    with (_notes(workflow) / "room.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = subprocess.run(
+            [sys.executable, "-B", str(workflow.script.parent / "ticket_starts.py"),
+             "pick", str(workflow.repo), str(snapshot), "codex"],
+            cwd=workflow.repo, env=workflow.env, capture_output=True, text=True, timeout=10,
+        )
+    assert done.returncode == 0, done.stderr
+    assert _labelled(workflow) == ["21"]

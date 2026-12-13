@@ -497,9 +497,9 @@ def train_numbers(notes: Path) -> set[str]:
 
 def observe_room(notes: Path) -> tuple[int, int] | None:
     """One resource observation, serialized with the sampler and the pick's other looks."""
-    descriptor = os.open(notes / "room.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with start_lock(notes / "room.lock") as available:
+        if not available:
+            return None
         record = notes / "room"
         try:
             room = subprocess.run(
@@ -801,7 +801,8 @@ def worker_launches(notes: Path, results: Path) -> None:
             outcome, _ = outcomes.get(number, ("", ""))
             if not contents.startswith("{"):
                 if outcome != "started" and (
-                    number not in running or number not in running_numbers("ticket", live=True)
+                    (number not in running and outcome != "elsewhere")
+                    or number not in running_numbers("ticket", live=True)
                 ):
                     continue  # The native session may have ended before we obtained the lock.
                 # A live worker this tick did not launch, whose start ended before its launch
@@ -813,6 +814,7 @@ def worker_launches(notes: Path, results: Path) -> None:
             publish_worker_launch(notes, mark, number, contents, outcome.startswith("elsewhere"))
             outcomes.pop(number, None)
     lines: dict[str, str] = {}
+    completed: set[str] = set()
     for number, (outcome, reason) in outcomes.items():
         if outcome == "wait":
             lines[number] = f"{number} waits: the machine ({reason})"
@@ -820,11 +822,37 @@ def worker_launches(notes: Path, results: Path) -> None:
             lines[number] = f"{number} started elsewhere (start in progress)"
         elif outcome == "elsewhere":
             lines[number] = f"{number} started elsewhere"
+        elif outcome in ("worker-started", "review-started"):
+            completed.add(number)
+    # A successful tick start clears any older admission wait that wake has yet to deliver.
+    started = []
+    if completed:
+        running = running_numbers("ticket|review", live=True)
+        started = [f"started {number}" for number in sorted(
+            completed & running & pending_machine_waits(notes), key=int
+        )]
     status = "machine-launch-status.json"
-    if lines:
-        tell(notes, lines, [], status)
+    if lines or started:
+        tell(notes, lines, started, status)
     else:
         (notes / status).unlink(missing_ok=True)
+
+
+def pending_machine_waits(notes: Path) -> set[str]:
+    waiting = set()
+    for event in (notes / "ticket-starts.pending").glob("*.json"):
+        if event.name.startswith("."):
+            continue
+        try:
+            lines = json.loads(event.read_text())["lines"]
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if not isinstance(lines, list):
+            continue
+        for line in lines:
+            if isinstance(line, str) and (wait := re.match(r"^([0-9]+) waits: the machine \(", line)):
+                waiting.add(wait[1])
+    return waiting
 
 
 def add_label(number: str) -> bool:
@@ -870,7 +898,7 @@ class Queue:
     def read(cls, main: Path, open_pulls: dict[str, dict[str, Any]]) -> Queue:
         notes = main / CONFIG.state_folder
         held_all, held, after, unclear = read_plan(notes / "start-plan")
-        sessions = running_numbers()
+        sessions = running_numbers(live=True)
         cloud = {path.name.removeprefix("cloud-") for path in notes.glob("cloud-[0-9]*")}
         train = train_numbers(notes)
         working = sessions | cloud | train
@@ -1507,7 +1535,11 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                      start_lock(notes / "codex-start.lock") as admission_available:
                     if not ticket_available or not admission_available:
                         continue
-                    if mark.is_file() and mark.read_text().startswith("{"):
+                    if (
+                        (mark.is_file() and mark.read_text().startswith("{"))
+                        or (notes / f"cloud-{number}").exists()
+                        or number in running_numbers(live=True)
+                    ):
                         continue
                     # The routing snapshot can predate a direct start. Check again
                     # under the same admission lock before publishing the reservation.

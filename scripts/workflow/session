@@ -500,7 +500,16 @@ setup_worktree() {
   program=$(env "${session_config[@]}" python3 -B "$script_dir/workflow_config.py" worktree-setup)
   if [[ -x $program ]]; then
     local status=0
-    (cd "$worktree" && workflow_step "$program" "$@") >&2 || status=$?
+    if [[ ${separate_setup_output:-0} == 1 ]]; then
+      local output
+      output=$(cd "$worktree" && workflow_step "$program" "$@" 2>&1) || status=$?
+      if [[ -n $output ]]; then
+        # The hand-back caller keeps stderr as the wait reason after a successful setup.
+        if ((status)); then printf '%s\n' "$output" >&2; else printf '%s\n' "$output"; fi
+      fi
+    else
+      (cd "$worktree" && workflow_step "$program" "$@") >&2 || status=$?
+    fi
     # A setup hook can return EX_TEMPFAIL. The tick uses 75 for deferred admission.
     if [[ ${WORKFLOW_DEFER_START:-0} == 1 && $status == 75 ]]; then
       return 1
@@ -810,27 +819,36 @@ lock_ticket_start() {
 }
 
 check_start_conflicts() {
-  local number=$1 kind=$2 model=$3 other reason=""
-  if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] &&
+  local number=$1 kind=$2 model=$3 other reason="" outcome=conflict
+  local cloud=$main/$SHIPLINE_STATE_FOLDER/cloud-$1
+  if [[ -e $cloud ]] &&
       ! { [[ $model == cloud ]] && python3 -B "$script_dir/cloud_workers.py" retryable "$main" "$number"; }; then
     reason="cloud-$number is already recorded"
+    if jq -e '(.role // "worker") == "worker" and (.url | strings | length > 0)' "$cloud" >/dev/null 2>&1; then
+      outcome=elsewhere
+    fi
   else
     for other in "ticket-$number" "audit-$number" "review-$number" "codex-$number" "cloud-$number"; do
       if is_running "$other"; then
         reason="$other is already running"
+        if [[ $other == "ticket-$number" || ( $other == "codex-$number" &&
+            ! -e $(worktree_of "review-$number")/$SHIPLINE_STATE_FOLDER/review-$number.codex ) ]]; then
+          outcome=elsewhere
+        fi
         break
       fi
     done
   fi
   [[ -n $reason ]] || return 0
   if [[ $kind == worker && ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
-    defer_resource_wait elsewhere "$reason"
+    defer_resource_wait "$outcome" "$reason"
   fi
   die "$reason"
 }
 
 cmd_start() {
   local kind=$1 number=$2 effort=$3 model=$4 name prompt worktree codex_model=""
+  local separate_setup_output=0
   case $kind in
     worker) name="ticket-$number" ;;
     audit) name="audit-$number" ;;
@@ -908,6 +926,9 @@ cmd_start() {
     if resources_short codex worker launch "$number"; then
       defer_resource_wait "$resource" "$reason"
     fi
+  fi
+  if [[ $model == codex && $kind == review && ${WORKFLOW_DEFER_START:-0} == 1 ]]; then
+    separate_setup_output=1
   fi
   prepare_worktree "$worktree" "$kind"
   # Serialize count checks with the launch, including the bridge, across callers. The

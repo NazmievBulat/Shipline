@@ -301,10 +301,15 @@ def preview_program(
             return "cloud"
     if workflow_config.current().conflict_review is None:
         return "claude"
+    root = _worktree(folder, number)
     try:
-        original = _git(
-            _worktree(folder, number), "rev-parse", "--path-format=absolute", "--git-path", "objects"
-        ).strip()
+        # A content merge may select a locally configured command through .gitattributes.
+        # Shadow may measure built-in merges only, even with its separate object store.
+        drivers = run("git", "-C", str(root), "config", "--get-regexp",
+                      r"^merge\..*\.driver$", timeout=GIT_READ_TIMEOUT)
+        if drivers.returncode != 1:
+            return "claude"
+        original = _git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
     except (OSError, ValueError, CommandTimeout):
         return "claude"
     # merge-tree writes a synthetic tree. The tree and subsequent reads use a private

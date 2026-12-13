@@ -1672,3 +1672,15 @@ def test_reviewer_program_preview_leaves_git_objects_untouched(workflow: Workflo
     assert preview.returncode == 0, preview.stdout + preview.stderr
     assert preview.stdout.strip() == "codex"
     assert sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file()) == before
+
+
+def test_reviewer_program_preview_does_not_run_external_merge_drivers(workflow: Workflow) -> None:
+    _codex_conflict(workflow)
+    workflow.git("config", "merge.default", "probe")
+    workflow.git("config", "merge.probe.driver", "touch preview-driver-ran; exit 1")
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
+
+    assert preview.returncode == 0, preview.stderr
+    assert preview.stdout.strip() == "claude"
+    assert not list(workflow.repo.rglob("preview-driver-ran"))
