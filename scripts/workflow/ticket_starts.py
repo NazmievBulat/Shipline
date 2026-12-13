@@ -75,7 +75,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -405,7 +404,7 @@ class Files:
         failed.write_text(f"{digest(body)} {now()}\n")
         return None
 
-    def hot(self, paths: list[str], known: Iterable[str]) -> set[str]:
+    def hot(self, paths: list[str], known: list[str]) -> set[str]:
         """A folder matches by the files of main and other tickets' paths inside it."""
         if not CONFIG.hot_paths:
             return set()
@@ -417,15 +416,13 @@ class Files:
             self.files_of_main = sorted(filter(None, listed.split("\0")))
         found: set[str] = set()
         for path in paths:
-            inside = self.files_of_main
-            if path != ".":
-                start = bisect.bisect_left(inside, path + "/")
-                inside = inside[start : bisect.bisect_left(inside, path + "0", start)]
-            for file in (path, *inside):
-                found.update(CONFIG.hot_paths_of(file))
-            for other in known:
-                if overlap(path, other) == other:
-                    found.update(CONFIG.hot_paths_of(other))
+            found.update(CONFIG.hot_paths_of(path))
+            for files in (self.files_of_main, known):
+                if path != ".":
+                    start = bisect.bisect_left(files, path + "/")
+                    files = files[start : bisect.bisect_left(files, path + "0", start)]
+                for file in files:
+                    found.update(CONFIG.hot_paths_of(file))
         return found
 
     def asked_lately(self, number: str, body: str) -> bool:
@@ -809,14 +806,15 @@ class Queue:
         holding = {**self.busy_files, **self.waiting_files}
         known = {path for paths in holding.values() for path in paths or []}
         known.update(found)
-        mine = self.files.hot(found, known)
+        paths = sorted(known)
+        mine = self.files.hot(found, paths)
         if not mine:
             return None
         if unseen := self.unseen:
             return f"the files of {', '.join(unseen)} are not known yet"
         holders: dict[str, list[str]] = {}
         for other in sorted(holding, key=int):
-            matches = self.files.hot(holding[other] or [], known) & mine
+            matches = self.files.hot(holding[other] or [], paths) & mine
             for hot in CONFIG.hot_paths:
                 if hot in matches:
                     holders.setdefault(hot, []).append(other)
@@ -836,7 +834,8 @@ class Queue:
 
         full: dict[str, list[str]] = {}
         for path, direct in shared.items():
-            holders = direct | shared.get(".", set())
+            holders = direct.copy()
+            holders.update(shared.get(".", ()))
             # A folder's holders count on every path inside it. Sibling paths stay separate.
             parent = path
             while "/" in parent:
