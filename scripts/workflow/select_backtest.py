@@ -1,0 +1,212 @@
+"""Replay selection on merged main trees and audit it against historical check failures."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tarfile
+import tempfile
+from pathlib import Path
+
+import ci_proof
+import workflow_config
+from select_jobs import SELECTORS, Selection, job_parts
+from selection import Answer, Unavailable, diff, git, relative
+
+FAILED = {"failure", "timed_out", "action_required", "startup_failure"}
+
+
+def recent(root: Path, config: workflow_config.Config, count: int, api=ci_proof.read):
+    # Walk pinned main in merge order. Looking at recently updated PRs can omit a more
+    # recently merged PR, and pulls merged into other branches are irrelevant.
+    commits = git(root, "rev-list", "--first-parent", "refs/remotes/origin/main").split()
+    found = []
+    for commit in commits:
+        pulls = api(f"{config.api}/commits/{commit}/pulls?per_page=100")
+        for pull in pulls:
+            if (pull.get("merged_at") and pull.get("merge_commit_sha") == commit
+                    and pull.get("base", {}).get("ref") == "main"):
+                found.append((int(pull["number"]), commit, pull["head"]["sha"]))
+                break
+        if len(found) == count:
+            break
+    if len(found) != count:
+        raise Unavailable(f"main history contains {len(found)} of the requested {count} merged PRs")
+    return found
+
+
+def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
+    if note.get("title") == "Shipline failing test":
+        try:
+            fields = json.loads(note["message"])
+            kind, test = fields["selector"], fields["test"]
+            return (kind, test) if kind in SELECTORS and isinstance(test, str) else None
+        except (TypeError, KeyError, ValueError, RecursionError):
+            return None
+    path = note.get("path")
+    if not isinstance(path, str):
+        return None
+    if selection.config.ts:
+        import select_ts
+
+        if path in select_ts.tests(selection.config.ts, {path}):
+            return "ts", path
+    if selection.config.go:
+        from selection import Graph
+
+        graph = selection.go_graph
+        if isinstance(graph, Graph):
+            packages = {graph.targets[owner] for owner in graph.owners.get(path, ())
+                        if owner in graph.targets}
+            if path.endswith("_test.go") and len(packages) == 1:
+                return "go", packages.pop()
+    return None
+
+
+def _failures(config: workflow_config.Config, sha: str, selection: Selection,
+              suites: dict[str, Answer], plan: dict | None, api, branches: dict[int, str | None]):
+    names = set()
+    skipped = set()
+    if plan is not None:
+        names = {part.name for part in job_parts(config.jobs)}
+        skipped = {part["name"] for part in plan["skipped"]}
+    checks = api(f"{config.api}/commits/{sha}/check-runs?filter=all&per_page=100", "check_runs")
+    for check in checks:
+        if check.get("conclusion") not in FAILED:
+            continue
+        suite = int(check["check_suite"]["id"])
+        if suite not in branches:
+            branches[suite] = api(f"{config.api}/check-suites/{suite}").get("head_branch")
+        # A check on a topic or scratch branch can share the same commit SHA.
+        if branches[suite] not in ("main", None):
+            continue
+        name = check["name"]
+        if not branches[suite]:
+            yield "UNVERIFIED", f"{name} has no recorded main branch"
+            continue
+        if name in skipped:
+            yield "MISS", f"{name} was omitted from the job matrix"
+        notes = api(f"{config.api}/check-runs/{int(check['id'])}/annotations?per_page=100")
+        failure_notes = [note for note in notes if note.get("annotation_level") == "failure"
+                         or note.get("title") == "Shipline failing test"]
+        identified = {_test_evidence(note, selection) for note in failure_notes}
+        if not identified or None in identified:
+            # If the matrix alone controls a static job, a job-level failure is itself
+            # evidence. A separate file selector needs the failed test's identity.
+            if name in names and not failure_notes:
+                if name not in skipped:
+                    yield "HIT", f"{name} was included in the job matrix"
+            else:
+                yield "UNVERIFIED", f"{name} has failure evidence without a selected test identifier"
+        for kind, test in sorted(identified - {None}):
+            if kind not in suites:
+                yield "UNVERIFIED", f"{name} names unconfigured selector {kind} for {test}"
+            elif not (suites[kind].whole or test in suites[kind].tests):
+                yield "MISS", f"{name} needed {kind} {test}"
+            elif name not in skipped:
+                yield "HIT", f"{name} included {kind} {test}"
+
+
+def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
+    """Read Git objects without running checkout filters, worktree hooks or symlinks."""
+    checkout, archive = folder / "tree", folder / "snapshot.tar"
+    checkout.mkdir()
+    objects = {}
+    paths = set()
+    for entry in filter(None, git(root, "ls-tree", "-r", "-z", "--full-tree", commit).split("\0")):
+        metadata, name = entry.split("\t", 1)
+        mode, _, oid = metadata.split()
+        if not relative(name):
+            raise Unavailable("a historical filename cannot be represented safely")
+        paths.add(name)
+        if mode in ("100644", "100755"):
+            objects[name] = oid
+    git(root, "archive", "--format=tar", "--output=" + str(archive), commit)
+    try:
+        with tarfile.open(archive) as source:
+            for member in source:
+                if not member.isfile() or member.name not in objects:
+                    continue
+                with source.extractfile(member) as blob:
+                    target = checkout / member.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    digest = hashlib.sha1(f"blob {member.size}\0".encode(), usedforsecurity=False)
+                    with target.open("xb") as copied:
+                        for chunk in iter(lambda: blob.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                            copied.write(chunk)
+                    if digest.hexdigest() != objects.pop(member.name):
+                        raise Unavailable("a historical file was transformed by git archive")
+    except (tarfile.TarError, OSError):
+        raise Unavailable("a historical tree could not be copied") from None
+    if objects:
+        raise Unavailable("git archive omitted files from the historical tree")
+    return checkout, paths
+
+
+def run(config: workflow_config.Config, pulls: list[tuple[int, str, str]], api=ci_proof.read,
+        *, root: Path | None = None, check_pull_paths: bool = False) -> int:
+    root = root or config.main
+    report, evidence = [], set()
+    branches: dict[int, str | None] = {}
+    for number, merged, head in pulls:
+        try:
+            if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (merged, head)):
+                raise Unavailable("GitHub returned an invalid merged commit or pull request head")
+            line = git(root, "rev-list", "--parents", "-n", "1", merged).split()
+            if len(line) < 2:
+                raise Unavailable("the main parent is unavailable")
+            base = line[1]
+            changed = diff(root, base, merged)
+            whole = None
+            if check_pull_paths:
+                files = api(f"{config.api}/pulls/{number}/files?per_page=100")
+                if len(files) >= 3000 or {
+                    path for file in files for path in (file["filename"], file.get("previous_filename"))
+                    if path
+                } - changed:
+                    whole = "the merge diff does not establish all pull request paths"
+            with tempfile.TemporaryDirectory(prefix="shipline-backtest-") as folder:
+                checkout, inventory = _snapshot(root, merged, Path(folder).resolve())
+                selection = Selection(checkout, config, changed, whole, inventory=inventory)
+                suites = {kind: selection.suite(kind) for kind in SELECTORS if getattr(config, kind)}
+                plan = selection.jobs() if config.jobs else None
+                counts = [
+                    f"{kind} {suite.total if suite.whole else len(suite.tests)} of {suite.total}"
+                    + (f" (whole, {suite.reason})" if suite.whole else "")
+                    for kind, suite in suites.items()
+                ]
+                if plan is not None:
+                    counts.append(f"jobs {len(plan['matrix']['include'])} of {plan['total']}"
+                                  + (f" (whole, {plan['reasons'][0]})" if plan["whole"] else ""))
+                report.append(f"PR #{number} {base[:12]}..{merged[:12]} (head {head[:12]}) "
+                              + ", ".join(counts))
+                for outcome, reason in _failures(config, merged, selection, suites, plan, api, branches):
+                    evidence.add((outcome, number, reason))
+        except Unavailable as error:
+            evidence.add(("UNVERIFIED", number, str(error)))
+        except (ci_proof.Unreadable, KeyError, ValueError, TypeError, AttributeError, IndexError):
+            evidence.add(("UNVERIFIED", number, "GitHub history or check evidence could not be read"))
+    priority = {"MISS": 0, "UNVERIFIED": 1, "HIT": 2}
+    for outcome, number, reason in sorted(evidence, key=lambda item: (priority[item[0]], *item[1:])):
+        # JSON encoding keeps even unusual GitHub names or paths on one line.
+        print(f"{outcome} PR #{number} {json.dumps(reason, ensure_ascii=True)}")
+    for line in report:
+        print(line)
+    outcomes = {record[0] for record in evidence}
+    if "MISS" in outcomes:
+        return 1
+    if "UNVERIFIED" in outcomes:
+        return 2
+    print(f"No misses found in {len(pulls)} merged pull requests")
+    return 0
+
+
+def main(root: Path, config: workflow_config.Config, count: int) -> int:
+    if not (config.jobs or any(getattr(config, kind) for kind in SELECTORS)):
+        raise Unavailable("no selectors are configured for the backtest")
+    try:
+        return run(config, recent(root, config, count), root=root, check_pull_paths=True)
+    except (ci_proof.Unreadable, KeyError, ValueError, TypeError, AttributeError, IndexError):
+        raise Unavailable("the backtest could not read complete GitHub history and check evidence") from None

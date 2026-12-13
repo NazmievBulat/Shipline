@@ -1,0 +1,337 @@
+"""The `shipline select` entry point and the CI matrix assembled from its selectors."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from functools import cached_property
+from graphlib import TopologicalSorter
+from pathlib import Path
+
+import ci_proof
+import select_data
+import select_go
+import select_ts
+import workflow_config
+from selection import Answer, Graph, Unavailable, diff, git, matches, relative, tracked, under
+
+SKIP_NOTE = "Shipline job skipped"
+SELECTORS = ("go", "ts", "data")
+
+
+@dataclass(frozen=True)
+class JobPart:
+    job: str
+    inputs: dict
+    detail: dict
+    shard: int | None = None
+    shards: int = 1
+
+    @property
+    def name(self) -> str:
+        return self.job if self.shard is None else f"{self.job} ({self.shard} of {self.shards})"
+
+    def row(self) -> dict:
+        row = {"job": self.job, **self.detail}
+        if self.shard is not None:
+            row.update(shard=self.shard, shards=self.shards)
+        return row
+
+
+def job_parts(jobs: dict) -> list[JobPart]:
+    parts = []
+    for name, config in jobs.items():
+        inputs = {key: config[key] for key in ("paths", "go", "ts", "jobs") if key in config}
+        detail = {key: config[key] for key in ("image", "service") if key in config}
+        shards = config.get("shards")
+        if shards:
+            for number, shard in enumerate(shards, 1):
+                combined = {key: inputs.get(key, []) + shard.get(key, [])
+                            for key in inputs.keys() | shard.keys()}
+                parts.append(JobPart(name, combined, detail, number, len(shards)))
+        else:
+            parts.append(JobPart(name, inputs, detail))
+    return parts
+
+
+class Selection:
+    def __init__(self, root: Path, config: workflow_config.Config, changed: set[str],
+                 whole: str | None = None, *, inventory: set[str] | None = None):
+        self.root = root
+        self.config = config
+        self.changed = changed
+        self.whole = whole
+        self.inventory = inventory
+
+    @cached_property
+    def files(self) -> set[str]:
+        files = tracked(self.root) if self.inventory is None else self.inventory
+        if any(not relative(path) for path in files | self.changed):
+            self.whole = self.whole or "a path cannot be represented safely in the selection"
+        return files
+
+    @cached_property
+    def data_readers(self) -> dict[str, set[str]]:
+        config = self.config.data or {}
+        changed = select_data.data_paths(self.changed, config)
+        return select_data.readers(self.root, self.files, changed, config)
+
+    @cached_property
+    def go_graph(self) -> Graph | str:
+        try:
+            return select_go.graph(self.root, self.config.go, self.files)
+        except Unavailable as error:
+            return str(error)
+
+    @cached_property
+    def ts_graph(self) -> tuple[Graph, set[str]] | str:
+        try:
+            return select_ts.graph(self.root, self.config.ts, self.files)
+        except Unavailable as error:
+            return str(error)
+
+    def whole_for(self, kind: str, path: str) -> str | None:
+        if path == workflow_config.FILE or under(path, ".github/workflows"):
+            return f"selection or CI configuration changed: {path}"
+        if self.config.data and select_data.schema(path, self.config.data):
+            return f"data schema changed: {path}"
+        config = getattr(self.config, kind)
+        if kind == "go" and config and select_go.setup(path, config):
+            return f"Go module or shared setup changed: {path}"
+        if kind == "ts" and config and select_ts.setup(path, config):
+            return f"TypeScript config or shared setup changed: {path}"
+        return None
+
+    def impact(self, kind: str, path: str, sources: set[str]) -> tuple[set[str] | None, str | None]:
+        if reason := self.whole_for(kind, path):
+            return None, reason
+        if kind == "go":
+            graph, setup = self.go_graph, set()
+        else:
+            loaded = self.ts_graph
+            graph, setup = (loaded, set()) if isinstance(loaded, str) else loaded
+        if isinstance(graph, str):
+            return None, graph
+        if sources & setup:
+            return None, f"TypeScript global inputs changed: {path}"
+        mapped = sources & graph.owners.keys()
+        if not mapped:
+            return None, None
+        # A data path may also be an embed or a direct import.
+        return graph.reached(mapped), None
+
+    def suite(self, kind: str) -> Answer:
+        config = getattr(self.config, kind)
+        if not config:
+            return Answer(set(), 0, f"no {kind} selector is configured", True)
+        total = 0
+        try:
+            if kind == "go" and isinstance(self.go_graph, Graph):
+                total = len(self.go_graph.targets)
+            elif kind == "ts":
+                total = len(select_ts.tests(config, self.files))
+            elif kind == "data":
+                # The data selector returns reader paths. Count the distinct readers across
+                # configured data files, including files deleted in the proposed change.
+                data = select_data.data_paths(self.files | self.changed, config)
+                readers = select_data.readers(self.root, self.files, data, config)
+                total = len(set().union(*readers.values()))
+            if self.whole:
+                return Answer(set(), total, self.whole, True)
+            if not self.changed:
+                return Answer(set(), total, "no changed files")
+            tests = set()
+            for path in sorted(self.changed):
+                if reason := self.whole_for(kind, path):
+                    return Answer(set(), total, reason, True)
+                if kind == "data":
+                    picks, reason = readers.get(path, set()), None
+                    if not picks:
+                        reason = f"unmapped data input: {path}"
+                else:
+                    picks, reason = self.impact(kind, path, {path} | self.data_readers.get(path, set()))
+                if reason or picks is None:
+                    return Answer(set(), total, reason or f"unmapped {kind} input: {path}", True)
+                tests.update(picks)
+            return Answer(tests, total, "selected by data readers" if kind == "data"
+                          else f"selected by {kind} dependencies and data readers")
+        except Unavailable as error:
+            return Answer(set(), total, self.whole or str(error), True)
+
+    def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
+        impacts = {}
+        for kind in sorted(kinds):
+            config = getattr(self.config, kind)
+            if kind == "go":
+                scoped = any(under(source, config["module"]) or source.endswith(".go")
+                             for source in sources)
+                graph = self.go_graph
+            else:
+                scoped = any(select_ts.roots(source, config) or Path(source).suffix in
+                             (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+                             for source in sources)
+                loaded = self.ts_graph
+                graph = loaded[0] if isinstance(loaded, tuple) else loaded
+                scoped |= isinstance(loaded, tuple) and bool(sources & loaded[1])
+            if scoped or self.whole_for(kind, path) or (
+                isinstance(graph, Graph) and bool(sources & graph.owners.keys())
+            ):
+                impacts[kind] = self.impact(kind, path, sources)
+        return impacts
+
+    def jobs(self) -> dict:
+        parts = job_parts(self.config.jobs or {})
+
+        def matrix(selected: set[str], reason: str, *, whole: bool = False) -> dict:
+            return {
+                "whole": whole,
+                "matrix": {"include": [part.row() for part in parts if part.name in selected]},
+                "total": len(parts),
+                "skipped": [{"name": part.name, "reason": "change reaches none of its inputs"}
+                            for part in parts if part.name not in selected],
+                "reasons": [reason],
+            }
+
+        def full(reason: str) -> dict:
+            return matrix({part.name for part in parts}, reason, whole=True)
+
+        if not parts:
+            return full("no jobs are configured")
+        kinds = {kind for part in parts for kind in ("go", "ts") if kind in part.inputs}
+        try:
+            # Read the inventory even for path-only jobs, to detect unrepresentable paths.
+            self.files
+            if self.whole:
+                return full(self.whole)
+            selected = set()
+            for path in sorted(self.changed):
+                if reason := self.whole_for("data", path):
+                    return full(reason)
+                sources = {path} | self.data_readers.get(path, set())
+                impacts = self._job_impacts(path, sources, kinds)
+                direct = set()
+                for part in parts:
+                    if any(matches(source, part.inputs.get("paths", [])) for source in sources):
+                        direct.add(part.name)
+                    for kind in part.inputs.keys() & impacts.keys():
+                        picks, reason = impacts[kind]
+                        if picks and any(matches(pick, part.inputs[kind]) for pick in picks):
+                            direct.add(part.name)
+                        elif reason and (self.whole_for(kind, path) or reason.startswith("TypeScript global inputs")):
+                            direct.add(part.name)
+                if not direct:
+                    return full(f"change reaches no configured job: {path}")
+                # An explicit path may cover a file outside a graph, but an unknown file
+                # within its scope could still affect any of that graph's jobs.
+                for part in parts:
+                    if any(impacts[kind][0] is None for kind in part.inputs.keys() & impacts.keys()):
+                        direct.add(part.name)
+                selected.update(direct)
+            order = TopologicalSorter()
+            by_job: dict[str, list[JobPart]] = {}
+            for part in parts:
+                order.add(part.job, *part.inputs.get("jobs", []))
+                by_job.setdefault(part.job, []).append(part)
+            enabled = set()
+            for job in order.static_order():
+                for part in by_job[job]:
+                    if part.name in selected or enabled.intersection(part.inputs.get("jobs", [])):
+                        selected.add(part.name)
+                        enabled.add(job)
+            return matrix(selected, "selected by job inputs" if self.changed else "no changed files")
+        except Unavailable as error:
+            return full(str(error))
+
+
+def _whole(root: Path, base: str | None) -> str | None:
+    event = os.getenv("GITHUB_EVENT_NAME")
+    if event and event != "pull_request":
+        return f"whole run for {event}"
+    if os.getenv("GITHUB_REF") == "refs/heads/main":
+        return "whole run on main"
+    if ci_proof.whole_requested(git(root, "log", "-1", "--format=%B")):
+        return "the commit requests whole suites"
+    if not base:
+        return "no change base was supplied"
+    return None
+
+
+def _files(path: Path) -> set[str]:
+    listing = path.read_bytes().decode("utf-8")
+    # The existing selector interface writes lines. NUL-delimited lists preserve arbitrary
+    # Git filenames, which are then rejected conservatively if they cannot be represented.
+    return set(listing.split("\0") if "\0" in listing else listing.splitlines()) - {""}
+
+
+def _github(root: Path, answer: dict, output: str) -> None:
+    for note in ci_proof.notes({}):
+        print(note)
+    for skipped in answer["skipped"]:
+        print(ci_proof.notice(SKIP_NOTE, json.dumps(skipped)))
+    # GitHub step outputs are one JSON line. Every row and notice is encoded as data.
+    with open(output, "a", encoding="utf-8") as target:
+        print("matrix=" + json.dumps(answer["matrix"], separators=(",", ":")), file=target)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="shipline select")
+    commands = parser.add_subparsers(dest="selector", required=True)
+    for kind in (*SELECTORS, "jobs"):
+        command = commands.add_parser(kind)
+        command.add_argument("base", nargs="?")
+        command.add_argument("--files-from", type=Path)
+        if kind == "jobs":
+            command.add_argument("--github", action="store_true",
+                                 help="write matrix to GITHUB_OUTPUT and emit tree and skip notices")
+    backtest = commands.add_parser("backtest")
+    backtest.add_argument("--merged", type=int, required=True, metavar="N")
+    args = parser.parse_args(argv)
+    if args.selector == "backtest" and args.merged < 1:
+        parser.error("--merged must be positive")
+    output = None
+    if getattr(args, "github", False):
+        output = os.getenv("GITHUB_OUTPUT")
+        if not output:
+            parser.error("--github requires GITHUB_OUTPUT")
+
+    try:
+        config = workflow_config.current()
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip()).resolve()
+        if args.selector == "backtest":
+            import select_backtest
+
+            return select_backtest.main(root, config, args.merged)
+        whole = _whole(root, args.base)
+        changed = set()
+        if not whole:
+            try:
+                actual = diff(root, args.base)
+                changed = _files(args.files_from) if args.files_from else actual
+                if any(not relative(path) for path in actual | changed):
+                    whole = "a changed filename cannot be represented safely"
+                if output:
+                    base = git(root, "rev-parse", "--verify", "--end-of-options",
+                               f"{args.base}^{{commit}}").strip()
+                    lineage = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+                    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or len(lineage) != 3
+                            or lineage[1] != base or changed != actual or diff(root, "HEAD")):
+                        whole = "the GitHub run could not establish its checked-out pull request merge"
+            except (OSError, UnicodeError, Unavailable) as error:
+                whole = str(error) if isinstance(error, Unavailable) else "the changed file list could not be read"
+        selection = Selection(root, config, changed, whole)
+        answer = selection.jobs() if args.selector == "jobs" else selection.suite(args.selector).json()
+        if output:
+            _github(root, answer, output)
+        else:
+            print(json.dumps(answer))
+        return 0
+    except (workflow_config.ConfigError, OSError, Unavailable) as error:
+        print(f"shipline select: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

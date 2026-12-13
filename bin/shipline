@@ -35,6 +35,7 @@ COMMANDS=(
   notify
   review-effort
   review-panel
+  select
   session
   test-run
   tick
@@ -108,6 +109,9 @@ fi
 [[ $# -ge 1 ]] || usage
 command=$1
 shift
+if [[ $command == select ]]; then
+  exec python3 "$home/scripts/workflow/select_jobs.py" "$@"
+fi
 for known in "${COMMANDS[@]}"; do
   [[ $command != "$known" ]] || exec bash "$home/scripts/workflow/$command" "$@"
 done

@@ -1,0 +1,141 @@
+# Test and job selection
+
+Configure the built-in selectors in your repository's `shipline.json`. Each selector takes
+a Git base and compares it with the checkout, or accepts the runner's list of changed files
+with `--files-from`. The file list contains checkout-relative paths, one per line or separated
+by NUL bytes. For CI's tested PR merge, use its first parent as the base and check out enough
+history to read that parent. Include both sides of renames in a supplied list.
+
+```sh
+shipline select go HEAD^1
+shipline select ts HEAD^1
+shipline select data HEAD^1
+```
+
+These commands return one JSON object with `whole`, `tests`, `total` and `reasons`. Run the
+regular whole suite when `whole` is true. Otherwise pass the selected entries to its runner.
+An empty selection with `whole: false` needs no tests. Main, manual workflows, unreadable
+graphs, and changes the selector cannot place run whole. An unavailable inventory can
+produce a total of zero with `whole: true`.
+
+### Go
+
+Set `go.module` to the module directory relative to the checkout, or `.` for a root module.
+Set `go.whole` to checkout-relative path globs for shared test helpers and setup files.
+Changes to the module's `go.mod` or `go.sum` run the suite whole. The selector uses
+`go list -deps -test` to find packages and follow imports, including test imports and
+embedded files. Each selected package is written as a `go test` argument relative to
+the module, such as `./internal/catalog`, or `.` for the module's root package.
+
+Provide the Go toolchain and dependency cache used by CI. Selection uses the current
+platform and default build tags with workspace mode disabled. Use a whole-suite setup
+rule for jobs that need different build constraints, or use path inputs for those jobs.
+
+### TypeScript
+
+Set `ts.roots` to the source and test directories and `ts.tsconfig` to the project config.
+Use `ts.tests` to supply checkout-relative spec and test globs. Its default discovers
+`*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts` or `.cts` extensions. Put test runner
+configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
+dependency manifests and global source files cause whole runs.
+
+Provide Node.js and the project's TypeScript compiler version in the trusted runner setup.
+Shipline finds the compiler from `tsc` on `PATH` or from the absolute `typescript.js` entry point
+named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve imports. Shipline
+uses TypeScript's resolver with the project's path aliases and follows static imports,
+re-exports, and literal dynamic imports. Computed or unresolved imports use the whole suite.
+Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
+the import graph as setup or data. Run setup using trusted tooling and keep the compiler
+installation separate from untrusted checkout contents.
+
+### Data
+
+Set `data.paths` to data globs and `data.schemas` to schemas whose changes require whole
+runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
+paths constructed at runtime. Shipline also scans tracked code for the changed file's name.
+A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
+Several files can share a basename, which can select additional readers. The standalone
+`data` command returns reader paths and counts distinct readers across configured data files.
+
+Path globs use the same GitHub path syntax as `hot_paths`. For example, `data/**/*.json`
+matches JSON files directly under `data` and in its subdirectories.
+
+Use the selectors as existing server or cloud pre-push commands. For example, point
+`commands.server_tests_for_changes` and the Go suite's `cloud_pre_push.suites.server.select`
+at `shipline select go`. Set the browser suite's `select` to `shipline select ts`. Keep each
+suite's existing `run` command and arrange for it to take the returned package or spec paths.
+
+## Job matrix
+
+In `jobs`, keys are GitHub check names. For sharded jobs use the base name. The planner and
+result checks stay outside the matrix. A job or shard can name any of these inputs.
+
+| Key | Input |
+| --- | --- |
+| `paths` | Checkout path globs. A changed path or a mapped data reader can match. |
+| `go` | Globs over affected, module-relative Go package arguments such as `./internal/**`. |
+| `ts` | Globs over affected, checkout-relative spec paths. |
+| `jobs` | Other configured job names. If any shard of a named job is selected, this input is reached. |
+
+Matches are additive. List shard inputs in `shards`, in shard number order. Job-level inputs
+apply to every shard. A job can also provide an `image` or `service` label in its matrix row.
+Declare all build inputs for each image, including its build context, Dockerfile, lockfiles
+and shared layers. The image row is included when a declared input is reached. Use
+`jobs` to select consumers after their image or service changes.
+
+```sh
+shipline select jobs HEAD^1
+shipline select jobs HEAD^1 --github
+```
+
+The first command returns JSON with `matrix`, `total` (job and shard rows), `whole`,
+`reasons` and `skipped`. Give `matrix` directly to GitHub Actions via `fromJSON`. The
+second command writes a `matrix` step output and records the tested commit, tree and
+skip reasons as planner notices. Use this form in the CI planner named by `checks.ci_plan`.
+For example, a planner step with ID `select` can export `steps.select.outputs.matrix` as
+a job output. The matrix job can then use this configuration.
+
+```yaml
+if: needs.plan.outputs.matrix != '{"include":[]}'
+needs: plan
+strategy:
+  matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+name: ${{ matrix.shard && format('{0} ({1} of {2})', matrix.job, matrix.shard, matrix.shards) || matrix.job }}
+```
+
+Use a real PR merge checkout for skip evidence. The gate accepts an omitted or skipped row
+as unnecessary only with a corresponding notice on that run's tested tree. A missing row
+without evidence cannot complete the matrix proof. A skipped job supplies no passing check
+for fixing main or inheriting a result. Main and manual workflows run every configured row.
+
+## Backtest before enabling selection
+
+Fetch main and run the comparison with the proposed config before changing CI. Keep the
+full suite or observe the planner output while you gather evidence.
+
+```sh
+git fetch origin main
+shipline select backtest --merged 8
+```
+
+The command uses `origin/main` in first-parent order and GitHub's merged PR associations.
+It applies today's config to each historical merge's checkout and compares the merge with
+its main parent. If GitHub's PR file list reveals missing paths, the replay uses whole runs.
+Each line shows the PR head and selected versus whole counts. Historical dependencies
+that cannot be resolved also cause whole selections. Provide the necessary cached Go
+modules and TypeScript compiler. Historical code and test commands do not run.
+
+The command audits failing check runs recorded on main's merge commits. It includes
+failed attempts that later passed on retry. A failing annotation naming a TypeScript
+spec or a package's Go test file identifies the test. CI can alternatively add an annotation
+titled `Shipline failing test` with a JSON message such as
+`{"selector":"ts","test":"web/specs/catalog.spec.ts"}`. For Go use the same package
+argument returned in `tests`. A check with the exact name of a configured job or shard is
+also evidence for the job matrix. For a job that narrows tests within a row, record the
+failing test identifier as well. The backtest cannot infer which commit caused a failure
+just from a check result, so it includes failures on the replayed main commits.
+
+Misses print first. Exit status `1` means at least one miss, `2` means the history or
+some failure evidence could not be verified, and `0` means no known failure was missed.
+Review the counts and map any missed input before turning selection on. A window with no
+failure evidence measures potential savings and gives no replay coverage of failing tests.
