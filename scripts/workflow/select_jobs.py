@@ -266,8 +266,8 @@ def _files(path: Path) -> set[str]:
     return set(listing.split("\0") if "\0" in listing else listing.splitlines()) - {""}
 
 
-def _github(root: Path, answer: dict, output: str) -> None:
-    for note in ci_proof.notes({}):
+def _github(config: workflow_config.Config, answer: dict, output: str) -> None:
+    for note in ci_proof.notes({}, config):
         print(note)
     for skipped in answer["skipped"]:
         print(ci_proof.notice(SKIP_NOTE, json.dumps(skipped)))
@@ -298,7 +298,9 @@ def main(argv: list[str]) -> int:
             parser.error("--github requires GITHUB_OUTPUT")
 
     try:
-        config = workflow_config.current()
+        # CI can be evaluating untrusted changes. JSON and Git remote discovery
+        # suffice for selection, without sourcing the checkout's runner settings.
+        config = workflow_config.load(runner_settings=False)
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip()).resolve()
         if args.selector == "backtest":
             import select_backtest
@@ -324,7 +326,7 @@ def main(argv: list[str]) -> int:
         selection = Selection(root, config, changed, whole)
         answer = selection.jobs() if args.selector == "jobs" else selection.suite(args.selector).json()
         if output:
-            _github(root, answer, output)
+            _github(config, answer, output)
         else:
             print(json.dumps(answer))
         return 0

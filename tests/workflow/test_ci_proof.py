@@ -1304,3 +1304,12 @@ def test_selection_jobs_writes_github_matrix_and_notices(selection_repo: Workflo
     assert done.returncode == 0, done.stderr
     assert len(json.loads(output.read_text().removeprefix("matrix="))["include"]) == 7
     assert all(note["title"] != "Shipline job skipped" for note in annotations(done.stdout))
+
+
+def test_selection_reads_json_without_loading_runner_shell_settings(selection_repo: Workflow) -> None:
+    settings = selection_repo.repo / ".github/runner/settings.sh"
+    settings.write_text("repository=invalid\n")
+
+    assert _selection(selection_repo, "ts", "web/src/value.ts")["tests"] == [
+        "web/specs/reader.spec.ts"
+    ]

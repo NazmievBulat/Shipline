@@ -1622,8 +1622,8 @@ class ConfigFile:
     repository_source: str
 
 
-def _default_repository(main: Path) -> tuple[str | None, str]:
-    repository, source = _from_runner_settings(main), RUNNER_SETTINGS
+def _default_repository(main: Path, *, runner_settings: bool = True) -> tuple[str | None, str]:
+    repository, source = _from_runner_settings(main) if runner_settings else None, RUNNER_SETTINGS
     if repository is None:
         repository, source = _from_origin(main), "origin"
     if repository is not None and not _REPOSITORY.fullmatch(repository):
@@ -1631,7 +1631,7 @@ def _default_repository(main: Path) -> tuple[str | None, str]:
     return repository, source
 
 
-def read_config(main: Path) -> ConfigFile:
+def read_config(main: Path, *, runner_settings: bool = True) -> ConfigFile:
     """Select one file, never merge files. An explicit path must be readable even if missing.
 
     Parity shares this lookup but validates only its own section of the selected document.
@@ -1641,7 +1641,7 @@ def read_config(main: Path) -> ConfigFile:
     installed = bool(explicit)
     path = Path(os.path.abspath(Path(explicit).expanduser())) if explicit else main / FILE
     if not explicit:
-        repository, source = _default_repository(main)
+        repository, source = _default_repository(main, runner_settings=runner_settings)
         if repository is not None:
             base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             candidate = base.expanduser().absolute() / "shipline" / repository.replace("/", "-") / FILE
@@ -1677,16 +1677,16 @@ def read_config(main: Path) -> ConfigFile:
     return ConfigFile(path, given, folder, repository, source)
 
 
-def load(start: Path | None = None) -> Config:
+def load(start: Path | None = None, *, runner_settings: bool = True) -> Config:
     """The configuration of the repository `start` is in; without one, of the repository
     Shipline works on (`repository_checkout`)."""
     main = repository_checkout() if start is None else main_checkout(start)
-    document = read_config(main)
+    document = read_config(main, runner_settings=runner_settings)
     with _file_errors(document.path):
-        return _load(main, start, document)
+        return _load(main, start, document, runner_settings=runner_settings)
 
 
-def _load(main: Path, start: Path | None, document: ConfigFile) -> Config:
+def _load(main: Path, start: Path | None, document: ConfigFile, *, runner_settings: bool = True) -> Config:
     given = document.given
     values = _merged(DEFAULTS, given, "")
     checks = _configured(Checks, values["checks"])
@@ -1707,7 +1707,7 @@ def _load(main: Path, start: Path | None, document: ConfigFile) -> Config:
     if not repository:
         repository, source = document.default_repository, document.repository_source
         if repository is None:
-            repository, source = _default_repository(main)
+            repository, source = _default_repository(main, runner_settings=runner_settings)
     if len(set(values["labels"]["priority"].values())) != 4:
         raise ConfigError(f"{FILE}: labels.priority must name four different labels")
     if repository is not None and not _REPOSITORY.fullmatch(repository):

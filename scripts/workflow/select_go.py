@@ -17,11 +17,8 @@ _FILES = (
 
 
 def setup(path: str, config: dict) -> bool:
-    module = Path(config["module"])
-    return path in {(module / name).as_posix() for name in ("go.mod", "go.sum",
-                                                            "go.work", "go.work.sum")} or matches(
-        path, config.get("whole", [])
-    )
+    return (Path(path).name in {"go.mod", "go.sum", "go.work", "go.work.sum"}
+            or matches(path, config.get("whole", [])))
 
 
 def graph(root: Path, config: dict, files: set[str]) -> Graph:
@@ -47,6 +44,9 @@ def graph(root: Path, config: dict, files: set[str]) -> Graph:
                 break
             package, at = decoder.raw_decode(raw, at)
             location = Path(package.get("Dir", "/"))
+            replacement = (package.get("Module") or {}).get("Replace")
+            if replacement and not replacement.get("Version") and not location.resolve().is_relative_to(root):
+                raise Unavailable("a Go replacement module is outside the checkout")
             if not location.is_relative_to(root):
                 continue
             if package.get("Incomplete") or package.get("Error") or package.get("DepsErrors"):

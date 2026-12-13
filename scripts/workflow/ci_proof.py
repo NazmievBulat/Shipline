@@ -125,9 +125,9 @@ def _git(*args: str) -> str:
     ).stdout.strip()
 
 
-def notes(suites: dict[str, str]) -> list[str]:
+def notes(suites: dict[str, str], config: workflow_config.Config | None = None) -> list[str]:
     """The notes of the commit checked out here, with each suite's state."""
-    titles = workflow_config.current().annotations
+    titles = (config or workflow_config.current()).annotations
     return [
         notice(titles.merge_tested, _git("rev-parse", "HEAD")),
         notice(titles.files_tested, _git("rev-parse", "HEAD^{tree}")),
