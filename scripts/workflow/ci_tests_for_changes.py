@@ -1,6 +1,7 @@
 """The tests CI will run for this checkout's change, and a cloud worker's push runs them first.
 
     shipline ci-tests-for-changes [base] [--run] [--extra-only] [--server-part "K of N"]
+    shipline ci-tests-for-changes --sampled-shards JOB TOTAL
 
 A repository's pre-push hook runs its fast checks only; its slower suites run in CI. A cloud
 worker runs on a machine of its own, where those suites cost no local machine anything, so its
@@ -33,6 +34,9 @@ out. After a timeout of the server suite, `--server-part "K of N"` (or
 or timed-out suite refuses the push, once every suite ran.
 
 Exits 0 when the push may go, 1 when it is refused, 2 on a wrong call.
+
+In CI, `--sampled-shards` answers which of an already-needed job's TOTAL shards run on the
+checked-out commit. It writes the JSON outputs `shards` and `sampled` to GITHUB_OUTPUT or stdout.
 """
 
 import argparse
@@ -52,6 +56,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+import sampled_shards
 import workflow_config
 from workflow_commands import CommandTimeout, install_signal_handlers, run, run_shown
 from workflow_config import Suite
@@ -214,6 +219,10 @@ def _parser() -> argparse.ArgumentParser:
         "--extra-only", action="store_true", help="with --run: the suites only, for a cloud push"
     )
     parser.add_argument("--server-part", metavar='"K of N"', help="one part of the server suite")
+    parser.add_argument(
+        "--sampled-shards", nargs=2, metavar=("JOB", "TOTAL"),
+        help="plan the shards of an already-needed job on the checked-out CI commit",
+    )
     return parser
 
 
@@ -377,9 +386,35 @@ def _tree(main: str, named: str, account: str | None, setup: str) -> Iterator[st
             signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
 
 
+def _plan_shards(job: str, total: int) -> int:
+    try:
+        commit = _git("rev-parse", "--verify", "HEAD", timeout=FETCH_SECONDS).strip()
+        numbers = sampled_shards.choose(
+            workflow_config.current(), job, total, commit,
+            os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", ""),
+        )
+    except (Refused, workflow_config.ConfigError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    lines = f"shards={json.dumps(numbers)}\nsampled={json.dumps(len(numbers) < total)}\n"
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a") as handed:
+            handed.write(lines)
+    else:
+        sys.stdout.write(lines)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = _parser()
     arguments = parser.parse_args(argv)
+    if arguments.sampled_shards:
+        if arguments.base or arguments.run or arguments.extra_only or arguments.server_part:
+            parser.error("--sampled-shards is a separate CI planning mode")
+        job, total = arguments.sampled_shards
+        if not total.isascii() or not total.isdecimal() or int(total) < 1:
+            parser.error("TOTAL must be a positive whole number")
+        return _plan_shards(job, int(total))
     if arguments.extra_only and not arguments.run:
         parser.error("--extra-only goes with --run")
     if arguments.extra_only and os.environ.get("SHIPLINE_CLOUD_WORKER") != "1":

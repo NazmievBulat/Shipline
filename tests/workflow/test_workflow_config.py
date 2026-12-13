@@ -125,6 +125,7 @@ _DEFAULTS = {
     "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
     "cloud_pre_push": {"suites": {}},
+    "sampled_shards": {},
 }
 
 
@@ -171,6 +172,41 @@ def test_without_a_file_every_value_is_its_default(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
 
     assert _as_json(workflow_config.load(repo)) == _DEFAULTS
+
+
+def test_sampled_shard_jobs_keep_explicit_settings_and_supply_defaults(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"sampled_shards": {
+        "CI: sweeps": {}, "Browser sweeps": {"pull_request": 2, "whole_on_gate": False},
+    }})
+
+    assert _as_json(workflow_config.load(repo))["sampled_shards"] == {
+        "CI: sweeps": {"pull_request": 1, "whole_on_gate": True},
+        "Browser sweeps": {"pull_request": 2, "whole_on_gate": False},
+    }
+
+
+@pytest.mark.parametrize(("value", "error"), [
+    ([], "sampled_shards must be an object"),
+    ({" ": {}}, "must use a base job name"),
+    ({"Sweeps\nsecond line": {}}, "must use a base job name"),
+    ({"Sweeps (4 of 9)": {}}, "must use a base job name"),
+    ({"Sweeps (shard 4 of 9)": {}}, "must use a base job name"),
+    ({"Sweeps": 2}, "sampled_shards.Sweeps must be an object"),
+    ({"Sweeps": {"count": 2}}, "unknown key sampled_shards.Sweeps.count"),
+    ({"Sweeps": {"pull_request": 0}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"pull_request": True}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"pull_request": 1.5}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"whole_on_gate": 1}}, "whole_on_gate must be true or false"),
+])
+def test_invalid_sampled_shard_settings_are_refused(
+    tmp_path: Path, value: Any, error: str,
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"sampled_shards": value})
+
+    with pytest.raises(workflow_config.ConfigError, match=re.escape(error)):
+        workflow_config.load(repo)
 
 
 def test_an_installation_without_a_session_prefix_keeps_unprefixed_names(tmp_path: Path) -> None:
@@ -486,10 +522,13 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     example = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
 
     def keys(value: Any, prefix: str = "") -> set[str]:
-        # The hunt areas and the suites are named by the repository, not by Shipline.
+        # The repository names its hunt areas, suites and sampled jobs.
         if (
             not isinstance(value, dict)
-            or prefix in (".hunts.areas", ".hunts.settings", ".hunts.area_settings", ".cloud_pre_push.suites")
+            or prefix in (
+                ".hunts.areas", ".hunts.settings", ".hunts.area_settings",
+                ".cloud_pre_push.suites", ".sampled_shards",
+            )
             or prefix.startswith(".commands.")
         ):
             return {prefix}

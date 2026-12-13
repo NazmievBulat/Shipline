@@ -189,6 +189,12 @@
     "planner_label": "example-app-home-planner",
     "prefix": "example-app"
   },
+  "sampled_shards": {
+    "CI: sweeps": {
+      "pull_request": 1,
+      "whole_on_gate": true
+    }
+  },
   "session_prefix": "exampleapp",
   "state_folder": ".local/shipline",
   "ticket_repository": "example-org/example-tool",

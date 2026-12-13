@@ -1,6 +1,7 @@
 """`shipline ci-tests-for-changes` chooses the tests CI will run for a change, and a cloud
 worker's push runs them first (`ci_tests_for_changes.py`)."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -303,6 +304,84 @@ def _change(workflow: Workflow, *paths: str, commit: bool = True) -> None:
 
 def _run(workflow: Workflow, *args: str, env: dict[str, str] | None = None) -> Any:
     return workflow.run_script("ci-tests-for-changes", *args, env=env)
+
+
+def _shard_plan(done: Any) -> tuple[list[int], bool]:
+    assert done.returncode == 0, done.stderr
+    outputs = dict(line.split("=", 1) for line in done.stdout.splitlines())
+    return json.loads(outputs["shards"]), json.loads(outputs["sampled"])
+
+
+@pytest.mark.parametrize("count", [None, 3, 9])
+def test_pull_request_shards_are_stable_for_the_tested_commit(
+    workflow: Workflow, count: int | None,
+) -> None:
+    settings = {} if count is None else {"pull_request": count}
+    (workflow.repo / "shipline.json").write_text(json.dumps({
+        "sampled_shards": {"sweeps": settings}
+    }))
+    workflow.git("checkout", "--quiet", "-b", "ticket/seven")
+    _change(workflow, "app.txt")
+    workflow.git("checkout", "--quiet", "main")
+    workflow.git("merge", "--quiet", "--no-ff", "-m", "Merge seven", "ticket/seven")
+    commit = workflow.git("rev-parse", "HEAD")
+    env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": "a" * 40}
+    args = ("--sampled-shards", "sweeps", "9")
+
+    planned = _shard_plan(_run(workflow, *args, env=env))
+
+    def score(number: int) -> bytes:
+        return hashlib.sha256(f"{commit}:sweeps:{number}".encode()).digest()
+
+    expected = sorted(sorted(range(1, 10), key=score)[:count or 1])
+    assert planned == (expected, count != 9)
+    assert _shard_plan(_run(workflow, *args, env={**env, "GITHUB_SHA": "b" * 40})) == planned
+
+
+@pytest.mark.parametrize(("event", "ref", "whole_on_gate", "sampled"), [
+    ("push", "refs/heads/main", False, False),
+    ("schedule", "refs/heads/main", False, False),
+    ("workflow_dispatch", "refs/heads/main", False, False),
+    ("workflow_dispatch", "refs/heads/ci/prefix-one", True, False),
+    ("workflow_dispatch", "refs/heads/ci/prefix-one", False, True),
+    ("workflow_dispatch", "refs/tags/ci/prefix-one", False, False),
+    ("merge_group", "refs/heads/ci/prefix-one", False, False),
+    ("", "", False, False),
+])
+def test_shard_planning_distinguishes_gate_dispatch_from_other_events(
+    workflow: Workflow, event: str, ref: str, whole_on_gate: bool, sampled: bool,
+) -> None:
+    (workflow.repo / "shipline.json").write_text(json.dumps({
+        "merge": {"scratch_prefix": "ci/prefix-"},
+        "sampled_shards": {"sweeps": {"whole_on_gate": whole_on_gate}},
+    }))
+    output = workflow.root / "outputs"
+    done = _run(workflow, "--sampled-shards", "sweeps", "9", env={
+        "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_OUTPUT": str(output),
+    })
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == ""
+    planned = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    selected = json.loads(planned["shards"])
+    assert json.loads(planned["sampled"]) is sampled
+    if sampled:
+        assert len(selected) == 1 and 1 <= selected[0] <= 9
+    else:
+        assert selected == list(range(1, 10))
+
+
+def test_an_unconfigured_job_plans_every_shard_on_a_pull_request(workflow: Workflow) -> None:
+    done = _run(workflow, "--sampled-shards", "sweeps", "3", env={"GITHUB_EVENT_NAME": "pull_request"})
+    assert _shard_plan(done) == ([1, 2, 3], False)
+
+
+def test_a_shard_sample_larger_than_the_job_is_refused(workflow: Workflow) -> None:
+    (workflow.repo / "shipline.json").write_text(json.dumps({
+        "sampled_shards": {"sweeps": {"pull_request": 10}}
+    }))
+    done = _run(workflow, "--sampled-shards", "sweeps", "9", env={"GITHUB_EVENT_NAME": "pull_request"})
+    assert done.returncode == 1
+    assert "10 exceeds its 9 shards" in done.stderr
 
 
 def _selections(workflow: Workflow) -> list[str]:
