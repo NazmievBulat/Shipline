@@ -1469,7 +1469,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"{path.name}: unreadable: {error}", file=sys.stderr)
             failed = 1
-    state = update_ceiling(_ceiling_state(notes), flights, config.cloud_sessions, now)
+    kept = _ceiling_state(notes)
+    # Only the worker program `auto` measures the ceiling. Under another, the pick reads it for
+    # builds as it was left, whatever `review_program` routes to the cloud.
+    state = update_ceiling(kept, flights, config.cloud_sessions, now) if program == "auto" else {}
     for path, record, pull in looked:
         try:
             _write(path, record)
@@ -1499,6 +1502,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print(f"{path.name}: cannot move it: {error}", file=sys.stderr)
             failed = 1
+    if program != "auto":
+        if isinstance(kept, dict) and kept and kept.get("program") != program:
+            _write(notes / CEILING, {**kept, "program": program})
+        return failed
     state["in_flight"] = _flights_now(notes, pulls)
     state["program"] = "auto"
     notes.mkdir(parents=True, exist_ok=True)

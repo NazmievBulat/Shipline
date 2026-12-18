@@ -202,7 +202,9 @@ Codex reviews use `codex_review_reserve` first, then other free places within
 The reserve never takes every place: at least one of `codex_workers` stays open to
 Codex workers. The count and the reserve hold back only the worker program `auto`'s
 builds: under the worker programs `codex`, `claude` and `cloud`, Codex builds start as
-before, and a Codex reviewer still takes a reserved place beside them.
+before. A Codex reviewer takes a free reserved place first, whatever else runs. Under
+those programs the cloud's ceiling also stays as it was: only the worker program `auto`
+measures it.
 The review uses the same round and handoff as a Claude review,
 with Claude and Cursor on its panel. The wake names the reviewer program when
 the round is published.

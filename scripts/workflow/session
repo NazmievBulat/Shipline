@@ -851,10 +851,11 @@ cmd_start() {
   prepare_worktree "$worktree" "$kind"
   local codex_kind=""
   # `codex_workers` and its reserve count a reviewer and a build of the worker program `auto`:
-  # the worker programs codex, claude and cloud start their builds as before.
-  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]] &&
-      [[ $kind == review || $(worker_program_of "$number") == auto ]]; then
-    codex_kind=$kind
+  # the worker programs codex, claude and cloud start their builds as before. Every Codex start
+  # takes the start lock, so a count never misses one that is starting.
+  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+    codex_kind=uncounted
+    [[ $kind != review && $(worker_program_of "$number") != auto ]] || codex_kind=$kind
     exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
   fi
   wait_for_resources "$codex_kind"
@@ -967,6 +968,7 @@ codex_worker_occupancy() {
 
 codex_room_short() {
   local kind=$1 workers reviews
+  [[ $kind != uncounted ]] || return 1
   read -r workers reviews < <(codex_counts)
   local count=$((workers + reviews)) limit=$SHIPLINE_CODEX_WORKERS reserve
   reserve=$(codex_review_reserve)

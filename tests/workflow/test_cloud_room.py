@@ -1219,7 +1219,8 @@ def test_review_reserve_always_leaves_a_codex_worker_place(
                                   "codex_review_reserve": reserve, "codex_workers": workers}))
 
     assert workflow.run("codex-worker-occupancy").stdout.strip() == str(kept)
-    started = workflow.run("start", "worker", "8", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    started = workflow.run("start", "worker", "8", "medium", "codex",
+                           env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "auto"})
     assert started.returncode == 0, started.stdout + started.stderr
 
 
@@ -1267,7 +1268,10 @@ def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) 
     later = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(_NOW + 180)})
 
     assert first.returncode == later.returncode == 0, first.stderr + later.stderr
-    assert "cloud-places  1 in flight, ceiling 20" in workflow.run("list", env=env).stdout
+    listed = workflow.run("list", env=env).stdout
+    # The reviewer runs in the cloud; only the worker program `auto` measures its ceiling.
+    assert "cloud-7  working" in listed
+    assert "cloud-places" not in listed
 
 
 def _automatic_review(workflow: Workflow, **settings: int) -> dict[str, str]:
@@ -1768,3 +1772,28 @@ def test_review_program_gives_a_codex_reviewer_its_reserve_beside_uncounted_buil
     held = workflow.run("start", "review", "9", "codex", env={"WORKFLOW_DEFER_START": "1"})
     assert held.returncode == 75, held.stdout + held.stderr
     assert "Codex count full (3/2)" in held.stderr
+
+
+@pytest.mark.parametrize("program", ["cloud", "claude", "codex"])
+def test_review_program_leaves_the_ceiling_of_other_worker_programs_alone(
+    workflow: Workflow, program: str,
+) -> None:
+    """Under a worker program other than `auto`, the cloud's ceiling stays as it was: the pick
+    reads it for builds, whose count `review_program` does not change."""
+    _automatic_review(workflow, cloud_sessions=20)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    pulls = {}
+    for number, minutes in ((7, 25), (8, 10), (9, 5)):
+        head = workflow.add_pull_request(number)
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, launch_head=head))
+        pulls[number] = _pull(head=head)
+    kept = {"ceiling": 12, "changed_at": _NOW - 7200, "launches": [], "program": program}
+    (notes / "cloud-ceiling.json").write_text(json.dumps(kept))
+
+    watched = _watch(workflow, _snapshot(workflow, pulls), _NOW, program)
+
+    assert watched[0] == 0, watched
+    state = json.loads((notes / "cloud-ceiling.json").read_text())
+    assert state == kept
+    assert cloud.places(notes) == ""
