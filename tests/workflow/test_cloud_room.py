@@ -1094,6 +1094,116 @@ def test_one_unreadable_run_file_does_not_stop_other_round_reports(
     assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
 
 
+def _full_disk(monkeypatch: pytest.MonkeyPatch) -> object:
+    """`reviewer_start` in this process, its new run files refused as on a full disk."""
+    starts = importlib.import_module("reviewer_start")
+
+    def refused(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(starts, "write_json", refused)
+    return starts
+
+
+def _published_round(workflow: Workflow, head: str, at: int, round_number: int = 1) -> None:
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(round_number, "passed", head),
+        "submitted_at": datetime.fromtimestamp(at, UTC).isoformat(),
+    }]))
+
+
+def _reported_line(workflow: Workflow, notes: Path, round_number: int = 1) -> str | None:
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {7: _pull(draft=False)})))
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / f"review-rounds.pending/review-round-7-{round_number}.json"
+    return json.loads(pending.read_text())["line"] if pending.exists() else None
+
+
+def test_a_start_that_cannot_be_kept_leaves_no_earlier_program_to_name(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Codex start of round 1 was kept and never published. A later start cannot be kept: no
+    program is named for the round rather than Codex, and a start kept after it is named."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    starts = _full_disk(monkeypatch)
+
+    with pytest.raises(OSError):
+        starts.record_run(notes, "7", "1", head, "Claude", at=_NOW + 600)  # type: ignore[attr-defined]
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+    assert runs.exists()
+    monkeypatch.undo()
+    _published_round(workflow, head, _NOW + 1500)
+    starts.record_run(notes, "7", "1", head, "Claude", at=_NOW + 1200)  # type: ignore[attr-defined]
+    assert _reported_line(workflow, notes) == "review-7 round 1: Claude"
+
+
+def test_a_manual_start_whose_round_cannot_be_read_names_no_earlier_program(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual start whose round cannot be read keeps no start: the kept starts of the pull
+    request's rounds name none of them, and other pull requests keep theirs."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    kept = json.dumps([{"program": "Codex", "head": head, "at": _NOW}])
+    for name in ("7-1.json", "7-2.json", "17-1.json"):
+        (runs / name).write_text(kept)
+    starts = importlib.import_module("reviewer_start")
+
+    def unreadable(*_: object) -> None:
+        raise starts.gate.Refused("the reviews cannot be read")
+
+    monkeypatch.setattr(starts.gate, "api", unreadable)
+
+    assert starts.record_run(notes, "7", "", head, "Claude") is None
+    monkeypatch.undo()
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+    assert (runs / "17-1.json").read_text() == kept
+
+
+def test_a_cloud_launch_that_cannot_be_kept_leaves_no_earlier_program_to_name(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cloud reviewer's launch that cannot be kept leaves no earlier Codex start to name its
+    round, even if the pull request merges before a tick sees the round in flight."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    _full_disk(monkeypatch)
+    record = _reviewer(_NOW + 600, launch_head=head, first_report_at=_NOW + 660)
+
+    assert cloud._keep_launch(notes, record, "7") is False  # pyright: ignore[reportPrivateUsage]
+    assert "launch_kept" not in record
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+
+
+def test_an_unreadable_run_file_is_emptied_by_the_next_start(workflow: Workflow, notes: Path) -> None:
+    """A start finds its round's file unreadable: it keeps no start beside it, and the file then
+    reads as no starts, so the reporter stops failing on it."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+    starts = importlib.import_module("reviewer_start")
+
+    with pytest.raises(ValueError):
+        starts.record_run(notes, "7", "1", head, "Claude", at=_NOW)
+
+    _published_round(workflow, head, _NOW + 900)
+    assert _reported_line(workflow, notes) is None
+
+
 def test_a_launch_kept_again_after_a_lost_mark_is_one_start(workflow: Workflow, notes: Path) -> None:
     """A pass kept the launch, then failed before it could save its mark: the next pass keeps
     the same start again, and it is still one start."""

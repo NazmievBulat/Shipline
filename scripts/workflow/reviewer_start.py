@@ -47,17 +47,37 @@ def record_run(
         try:
             history = gate.api(f"{gate.API}/pulls/{number}/reviews")
         except (gate.Refused, gate.Waiting, OSError, ValueError):
-            return None  # A manual Claude review may still start.
+            # A manual Claude review may still start, and no earlier start names its round.
+            _forget_runs(folder, number)
+            return None
         round_number = str(max(map(_published_round, history), default=0) + 1)
     path = folder / "review-runs" / f"{number}-{round_number}.json"
-    runs = json.loads(path.read_text()) if path.exists() else []
-    if at is None:
-        at = int(os.environ.get("WORKFLOW_NOW") or time.time())
-    run = {"program": program, "head": head, "at": at}
-    if run not in runs:
-        # A start kept again, after a pass that could not note it was kept, is one start.
-        write_json(path, [*runs, run])
+    try:
+        runs = _runs(path) if path.exists() else []
+        if at is None:
+            at = int(os.environ.get("WORKFLOW_NOW") or time.time())
+        run = {"program": program, "head": head, "at": at}
+        if run not in runs:
+            # A start kept again, after a pass that could not note it was kept, is one start.
+            write_json(path, [*runs, run])
+    except (OSError, ValueError):
+        # This start goes on without its record: no earlier start may name the round instead.
+        _forget_runs(folder, number, round_number)
+        raise
     return round_number
+
+
+def _forget_runs(folder: Path, number: str, round_number: str = "") -> None:
+    """Empty the kept starts of a round, or of every round of pull request N, in place: a start
+    that could not be kept is the latest, and the reporter then names no program rather than an
+    earlier one. Emptying a file needs no new entry in its folder nor room on a full disk."""
+    pattern = f"{number}-{round_number}.json" if round_number else f"{number}-*.json"
+    for path in (folder / "review-runs").glob(pattern):
+        try:
+            with path.open("r+") as stream:
+                stream.truncate()
+        except OSError as error:
+            print(f"cannot forget the review starts in {path.name}: {error}", file=sys.stderr)
 
 
 def _publisher(folder: Path, runs: list[dict], review: dict) -> str | None:
@@ -101,7 +121,9 @@ def report_rounds(folder: Path, snapshot: Path) -> int:
 
 
 def _runs(path: Path) -> list[dict]:
-    runs = json.loads(path.read_text())
+    text = path.read_text()
+    # An emptied file holds starts that may not name the round (`_forget_runs`).
+    runs = json.loads(text) if text.strip() else []
     if not isinstance(runs, list) or not all(
         isinstance(run, dict) and isinstance(run.get("program"), str)
         and isinstance(run.get("head"), str) and type(run.get("at")) is int
