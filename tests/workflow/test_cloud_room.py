@@ -2244,3 +2244,22 @@ def test_review_program_review_room_keeps_one_launch_after_the_clock_is_set_back
     name = "cloud-ceiling.json" if program == "auto" else "cloud-review-ceiling.json"
     launches = json.loads((notes / name).read_text())["launches"]
     assert [launch["started_at"] for launch in launches] == [_NOW]
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_review_program_fails_the_tick_on_a_review_start_deferred_for_load_as_main_does(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """Only a start held by Codex's count or its start lock is no failure. A local Claude
+    reviewer deferred for the load fails the tick, as on `main`, whatever `review_program`."""
+    workflow.add_pull_request(7, draft=False)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()),
+                                  "review_program": review_program}))
+    workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+
+    assert "load 9.00 over 5 minutes" in done.stdout + done.stderr, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert done.returncode == 1, done.stdout + done.stderr

@@ -2255,10 +2255,14 @@ review_route() {
 
 # A Codex count or launch-lock wait holds Codex alone. Other local starts can still use the
 # machine. A worker's routing and the next pick both see the same occupancy as admission.
+# `codex_waited` is 1 for such a wait, which is no failure; every other exit is judged as on
+# `main`.
 start_outcome() {
   started=$1
+  codex_waited=0
   if ((started == 75)) && [[ -e $WORKFLOW_SESSION_SNAPSHOT.codex-wait ]]; then
     started=2
+    codex_waited=1
   fi
 }
 
@@ -2407,7 +2411,7 @@ while read -r number draft base; do
       git_step python3 -B "$here/merge_driver.py" --start-hand-back "$number" "$reviewer" 9>&-
     fi
     start_outcome "$?"
-    ((started == 0 || started == 2 || started == 75)) || tick_failed
+    ((started == 0 || started == 75 || codex_waited)) || tick_failed
     continue
   fi
   [[ ! -e $main/$SHIPLINE_STATE_FOLDER/merge-wanted-$number &&
@@ -2455,7 +2459,7 @@ while read -r number draft base; do
         ;;
     esac
     start_outcome "$?"
-    ((started == 0 || started == 2)) || tick_failed
+    ((started == 0 || codex_waited)) || tick_failed
     ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
     # Started: the pick's mark of a cloud start has done its work.
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
@@ -2476,7 +2480,7 @@ while read -r number draft base; do
       session start worker "$number"
     fi
     start_outcome "$?"
-    ((started == 0 || started == 2)) || tick_failed
+    ((started == 0 || codex_waited)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
     # Under `review_program claude` the route and the held local starts come first, as before:
@@ -2542,7 +2546,7 @@ while read -r number draft base; do
         "$head" "$((round + 1))" "$sent_back" "$branch" "$reviewer" 9>&-
     fi
     start_outcome "$?"
-    ((started == 0 || started == 2 || started == 75)) || tick_failed
+    ((started == 0 || started == 2)) || tick_failed
   fi
 done <<<"$start_order"
 
