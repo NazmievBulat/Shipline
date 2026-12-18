@@ -49,15 +49,15 @@ The `browser` key of `shipline.json`:
 | --- | --- |
 | `specs` | The folders of the specs and their helpers. Required. |
 | `tests` | Globs of the spec files under `specs`. By default the `*.spec`, `*.test` and `*.cy` files of every TypeScript and JavaScript kind (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`). `total` counts them; with none, the whole suite runs. |
-| `sources` | The application's folders and files. Required. A file here that no page loads selects nothing (a unit test, say). |
+| `sources` | The application's folders and files. Required. Code here that no route or page loads but some module imports selects nothing (a component only a unit test imports, say); a test or story file selects nothing; other code that no module imports runs the whole suite, since a tool may load it by configuration (`vite.config.ts`, `setupProxy.js`): name such files under `whole` or `ignore`. |
 | `shell` | The application's entry: its `index.html` or main module. Every route runs inside it. |
 | `router` | The file that declares the routes. Shipline reads `path` and `index` keys of route objects (`{path: "/x", element: <X />}`, `lazy: () => import("./X")`, `children`) and `<Route path=... element=...>` elements, with nested paths joined and layout routes passed on to their children. A path may be a string, a constant or an enum member. |
 | `routes` | A route table, address pattern to entry module, beside the router or instead of it (file-based routing, a router Shipline cannot read). |
 | `pages` | Standalone entry pages: address to entry file. One `*` in both stands for the same text, so `"/design/*.html": "web/design/*.html"` names every design page. An HTML entry loads its scripts, styles and inline module imports. |
-| `aliases` | Import prefixes and the checkout paths they stand for, such as `@/` for `web/src/`, or a workspace package's name for its folder. Other bare imports are packages, which Shipline does not read: name a package of spec helpers here so its helpers are followed. A bare import shaped like an alias (`@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder) that no alias names is an unknown import. |
+| `aliases` | Import prefixes and the checkout paths they stand for, such as `@/` for `web/src/`. A package under `sources` or `specs` is found by the `name` its tracked `package.json` gives, without an alias. Other bare imports are packages, which Shipline does not read: name a package of spec helpers here so its helpers are followed. A bare import shaped like an alias (`@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder) that no alias names is an unknown import. |
 | `whole` | Globs of global setup: a change to one runs the whole suite. |
 | `ignore` | Globs of files that no spec can depend on. A change to one selects nothing. |
-| `texts` | Namespaced texts: `files` is a path pattern holding `{namespace}` once; `calls` are the functions whose first argument names a namespace (a string or a list of strings); `default` is the namespace of a call without one. A module also uses a namespace its keys name (`t("results:title")`) or an `ns` attribute or option gives (`<Trans ns="results">`); an `ns` that is not a string counts as every namespace. |
+| `texts` | Namespaced texts: `files` is a path pattern holding `{namespace}` once; `calls` are the functions whose first argument names a namespace (a string or a list of strings); `default` is the namespace of a call without one. A module also uses a namespace its keys name (`t("results:title")`) or an `ns` attribute or option gives (`<Trans ns="results">`); an `ns` that is not a string counts as every namespace. An `i18nKey` or an `i18n.t(...)` call whose key names no namespace uses `default`, and with no `default` every namespace. |
 | `server` | `paths` are the server's globs. With `command`, a changed server file adds the specs the command names; without it, the whole suite runs. |
 
 Address patterns use `:name` for one segment, `:name?` for an optional one, `$name` and
@@ -97,7 +97,10 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
 
 - a destination that cannot be resolved, such as `page.goto(process.env.TARGET)`; the reason
   names the file and line of the `goto`;
-- an address that matches no route and no standalone page;
+- an address that matches no route and no standalone page, or only a catch-all route (`*`):
+  the catch-all also takes the addresses of routes Shipline cannot read, such as children
+  the router does not hold inline or a `basename` it cannot read, so a spec for the not-found
+  page runs for every change too;
 - no destination at all, as when a spec navigates only by a runner setting;
 - a Cypress command that is neither Cypress's own nor a custom command defined on the spec
   side;
@@ -116,6 +119,10 @@ every route, since every screen shows it. And so on, transitively, from each rou
 
 - An address matches every route it can stand for. A catch-all route (`*`) stands only for an
   address no other route takes, such as a link to a route the router lacks.
+- The shell holds the modules it imports, a route's entry included when a shell module other
+  than the router imports it (a bar rendering a screen's badge): a change there selects every
+  spec of the application. The router's own imports of entries, and those of a module that
+  imports two or more of them, are the routes'.
 - The router file's own paths are not references; the router's redirects
   (`<Navigate to="/x" />`) are references of their route.
 - A path builder's own text is not a reference: `paths.ts`, imported by a screen for one
@@ -142,15 +149,19 @@ load it:
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that
   imports it selects itself; a module gathering the files of several namespaces does not count.
-- A deleted module selects nothing: the import or setting that loaded it changed too. Any other
-  deleted file counts as changed, since it may have been read by its address or path.
+- A deleted module selects nothing: the import or setting that loaded it changed too. A
+  pattern import (`import.meta.glob("./widgets/*.tsx")`, a template `import()`) that named it
+  did not change, so a deleted module it matches selects the specs that load the importer. Any
+  other deleted file counts as changed, since it may have been read by its address or path.
+- A module a bundler loads by its address, `new Worker(new URL("./worker.ts", import.meta.url))`,
+  counts as imported.
 - `shipline.json`, a CI workflow, a `whole` file, a file outside `sources`, `specs` and
   `server` that no spec loads, a file under `specs` that no spec imports (it may be global
   setup), a non-code file under `sources` that no module imports (a page may fetch it by its
   address) and a router or page that cannot be read run the whole suite.
 
-An import Shipline cannot follow, such as a computed `import(name)`, a missing file or a
-`.vue` or `.svelte` component, keeps that closure open: every file of `sources` may be in it.
+An import Shipline cannot follow, such as a computed `import(name)`, a missing file, a
+pattern import of more than two `**`, or a `.vue` or `.svelte` component, keeps that closure open: every file of `sources` may be in it.
 A changed source file that no closure holds then selects the specs whose closures are open.
 
 ## Reading the reasons
@@ -167,10 +178,12 @@ for every change:
 | `web/e2e/home.spec.ts: a spec; 1 spec` | The spec itself. |
 | `web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs` | Selected by its namespace. |
 | `web/src/pages/Draft.tsx: may be loaded where an import is unknown (web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec` | An open closure. Make the import followable (an alias, a tracked file) to narrow it. |
-| `web/src/components/Unused.test.ts: no route, page or spec loads it; 0 specs` | No spec can reach it. When some specs run for every change, the reason adds `beyond the specs that run for every change`. |
+| `web/src/components/Unused.tsx: no route, page or spec loads it; 0 specs` | No spec can reach it (only a unit test imports it). When some specs run for every change, the reason adds `beyond the specs that run for every change`. |
 | `server/results/handler.go: server change, by the server command; 1 spec` | The server command's answer. |
 | `web/e2e/broken.spec.ts:4: a goto destination cannot be resolved; web/e2e/broken.spec.ts runs for every change` | Make that address resolvable to narrow the spec. |
 | `web/e2e/old.spec.ts: /reports/2020 matches no route or page; web/e2e/old.spec.ts runs for every change` | Add the route to the router or the route table, or fix the address. |
+| `web/e2e/admin.spec.ts: /admin/users matches only a catch-all route; web/e2e/admin.spec.ts runs for every change` | Name the route in the route table (`routes`) if the router cannot show it. |
+| `web/src/widgets/A.tsx: deleted, and loaded by a pattern import in web/src/pages/Home.tsx; 1 spec` | A deleted module a glob import loaded. |
 | `web/e2e/login.cy.ts:3: cy.loginAs is a command the selector cannot follow; web/e2e/login.cy.ts runs for every change` | Define the command on the spec side with `Cypress.Commands.add`, or keep the package that defines it under `aliases`. |
 | `web/e2e/kit.spec.ts:3: signIn from a package is given the page; web/e2e/kit.spec.ts runs for every change` | Name the package under `aliases` so its helper is read. |
 | `web/src/locales/en/home.json: namespace home, used by 1 module, and imported by specs; 2 specs` | A text file a spec imports itself. |
@@ -189,7 +202,7 @@ part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. Relative links are read
 only in the places named above. A router whose routes are built by a function or spread from
 another module is read in part: the routes it cannot read are left to the shell, and a spec
-that opens one runs for every change.
+that opens one (whether it matches no route or only the catch-all) runs for every change.
 Text calls are found by name only. Check a selection over
 the repository's history with `shipline select backtest`, which replays the last merged pull
 requests and reports any spec that failed on the default branch and would have been left out.

@@ -340,15 +340,24 @@ def test_a_jsx_router_with_a_layout_nested_paths_and_a_catch_all(tmp_path: Path)
         "});\n"
     )})
 
+    # This router has no results route: the specs that open one start only on the catch-all,
+    # which may stand for a route the selector could not read, so they run for every change.
+    every = ["web/e2e/helper.spec.ts", "web/e2e/results.spec.ts"]
     # The layout wraps /settings and /settings/profile, so it reaches both specs that start there.
-    assert _picked(root, "web/src/Layout.tsx") == ["web/e2e/profile.spec.ts", "web/e2e/settings.spec.ts"]
-    assert _picked(root, "web/src/pages/Profile.tsx") == ["web/e2e/profile.spec.ts"]
+    assert _picked(root, "web/src/Layout.tsx") == sorted(every + ["web/e2e/profile.spec.ts",
+                                                                   "web/e2e/settings.spec.ts"])
+    assert _picked(root, "web/src/pages/Profile.tsx") == sorted(every + ["web/e2e/profile.spec.ts"])
     # The catch-all stands only for addresses no other route takes. This router has no results
     # and no /profile, so the specs that go there, or whose screens link there, reach it: the
     # profile screen renders inside the settings screen, whose link goes to /profile.
     assert _picked(root, "web/src/NotFound.tsx") == sorted(APPLICATION + ["web/e2e/profile.spec.ts"])
     reasons = _select(root, "web/src/pages/Profile.tsx")["reasons"]
-    assert reasons == ["web/src/pages/Profile.tsx: held by route /settings/profile; 1 spec"]
+    assert reasons == [
+        "web/src/pages/Profile.tsx: held by route /settings/profile; 1 spec",
+        "web/e2e/helper.spec.ts: /results/* matches only a catch-all route; web/e2e/helper.spec.ts runs for every change",
+        "web/e2e/results.spec.ts: /results/7?tab=chart matches only a catch-all route; "
+        "web/e2e/results.spec.ts runs for every change",
+    ]
 
 
 def test_page_objects_fixtures_loops_and_namespace_helpers_are_followed(tmp_path: Path) -> None:
@@ -620,6 +629,8 @@ def test_a_namespace_named_in_a_key_or_an_ns_attribute_is_used(tmp_path: Path, u
 
 def test_a_change_no_spec_loads_says_which_specs_run_anyway(tmp_path: Path) -> None:
     root = _app(tmp_path, {"web/src/pages/Spare.tsx": "export const spare = 1;\n",
+                           # Only a unit test imports it: no screen loads it.
+                           "web/src/pages/Spare.test.ts": 'import {spare} from "./Spare";\n',
                            "web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
                            'test("s", async ({page}) => { await page.goto(process.env.START); });\n'})
 
@@ -725,3 +736,120 @@ def test_a_large_cyclic_application_is_answered_quickly(tmp_path: Path) -> None:
     answer = _select(root, *(f"web/src/components/C{j}.tsx" for j in range(0, components, 60)))
     assert time.monotonic() - started < 10
     assert not answer["whole"]
+
+
+_ADMIN = {
+    "web/src/admin/routes.tsx": 'import {Users} from "./Users";\n'
+                                'export const adminRoutes = [{path: "users", element: <Users />}];\n',
+    "web/src/admin/Users.tsx": "export function Users() { return <p>u</p>; }\n",
+    "web/src/pages/NotFound.tsx": "export function NotFound() { return <p>404</p>; }\n",
+    "web/e2e/admin.spec.ts": 'import {test} from "@playwright/test";\n'
+                             'test("a", async ({page}) => { await page.goto("/app/admin/users"); });\n',
+}
+
+
+@pytest.mark.parametrize("router", [
+    # Children the router does not hold inline.
+    'import {createBrowserRouter} from "react-router-dom";\nimport {Home} from "./pages/Home";\n'
+    'import {NotFound} from "./pages/NotFound";\nimport {adminRoutes} from "./admin/routes";\n'
+    'export const router = createBrowserRouter([{path: "/", element: <Home />},\n'
+    '  {path: "/app/admin", children: adminRoutes}, {path: "*", element: <NotFound />}]);\n',
+    # A base the router names by a constant.
+    'import {createBrowserRouter} from "react-router-dom";\nimport {Home} from "./pages/Home";\n'
+    'import {NotFound} from "./pages/NotFound";\nimport {Users} from "./admin/Users";\nconst BASE = "/app";\n'
+    'export const router = createBrowserRouter([{path: "/", element: <Home />},\n'
+    '  {path: "/admin/users", element: <Users />}, {path: "*", element: <NotFound />}], {basename: BASE});\n',
+], ids=["unread-children", "constant-basename"])
+def test_an_address_only_a_catch_all_matches_makes_its_spec_run_for_every_change(
+    tmp_path: Path, router: str
+) -> None:
+    root = _app(tmp_path, {**_ADMIN, "web/src/router.tsx": router})
+
+    answer = _select(root, "web/src/admin/Users.tsx")
+    assert "web/e2e/admin.spec.ts" in answer["tests"], answer
+    assert "web/e2e/admin.spec.ts: /app/admin/users matches only a catch-all route; " \
+           "web/e2e/admin.spec.ts runs for every change" in answer["reasons"]
+
+
+def test_a_route_entry_a_shell_module_imports_is_in_the_shell(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/components/Gauge.tsx": "export function Gauge() { return <meter />; }\n",
+        "web/src/pages/Settings.tsx": 'import {Gauge} from "../components/Gauge";\n'
+                                      "export function SettingsBadge() { return <Gauge />; }\n"
+                                      "export function Settings() { return null; }\n",
+        "web/src/NavBar.tsx": 'import {SettingsBadge} from "./pages/Settings";\n'
+                              "export function NavBar() { return <nav><SettingsBadge /></nav>; }\n",
+    })
+
+    assert _picked(root, "web/src/components/Gauge.tsx") == APPLICATION
+    assert _picked(root, "web/src/pages/Settings.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize("use", ['<Trans i18nKey="ok" />', 'i18n.t("ok")'])
+def test_a_text_use_that_names_no_namespace_uses_the_default_one(tmp_path: Path, use: str) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "default": "common"}}
+    root = _app(tmp_path, {
+        "web/src/locales/en/common.json": "{}\n",
+        "web/src/pages/Profile.tsx": 'import {Trans} from "react-i18next";\nimport i18n from "../i18n";\n'
+                                     f"export function Profile() {{ return <p>{{{use}}}</p>; }}\n",
+    })
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/locales/en/common.json", config=config)
+
+
+def test_a_worker_loaded_by_its_url_is_an_import(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/worker.ts": "self.onmessage = () => {};\n",
+        "web/src/pages/About.tsx": 'const worker = new Worker(new URL("../worker.ts", import.meta.url), '
+                                   '{type: "module"});\nexport function About() { return null; }\n',
+    })
+
+    assert _select(root, "web/src/worker.ts")["reasons"][0].startswith("web/src/worker.ts: held by route /about")
+
+
+def test_code_no_module_imports_gives_whole_unless_it_is_a_test(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/setupProxy.js": "module.exports = function proxy(app) {};\n",
+                           "web/src/components/Button.stories.tsx": 'import {Button} from "./Button";\n'
+                           "export const Basic = () => <Button />;\n"})
+
+    answer = _select(root, "web/src/setupProxy.js")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/setupProxy.js: no module imports it, and a tool may load it by "
+                                 "configuration; name it under whole or ignore"]
+    assert _picked(root, "web/src/components/Button.stories.tsx") == []
+    assert _picked(root, "web/src/components/Unused.test.ts") == []
+
+
+def test_a_deleted_module_a_glob_import_loaded_selects_the_importer_s_specs(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/widgets/A.tsx": "export const a = 1;\n",
+        "web/src/pages/About.tsx": 'const widgets = import.meta.glob("../widgets/*.tsx", {eager: true});\n'
+                                   "export function About() { return null; }\n",
+    })
+    (root / "web/src/widgets/A.tsx").unlink()
+
+    assert set(_picked(root, "web/src/widgets/A.tsx")) == set(APPLICATION)
+
+
+def test_a_workspace_package_under_the_sources_is_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/ui/package.json": '{"name": "@example/ui"}\n',
+        "web/src/ui/Badge.tsx": "export function Badge() { return null; }\n",
+        "web/src/pages/About.tsx": 'import {Badge} from "@example/ui/Badge";\n'
+                                   "export function About() { return <Badge />; }\n",
+    })
+
+    assert _select(root, "web/src/ui/Badge.tsx")["reasons"][0].startswith("web/src/ui/Badge.tsx: held by route /about")
+
+
+def test_a_glob_of_many_double_stars_is_answered_quickly(tmp_path: Path) -> None:
+    deep = "web/src/" + "/".join(f"d{level}" for level in range(25)) + "/y.tsx"
+    root = _app(tmp_path, {
+        deep: "export const x = 1;\n",
+        "web/src/pages/About.tsx": f'const all = import.meta.glob("../{"**/" * 14}x.tsx");\n'
+                                   "export function About() { return null; }\n",
+    })
+    started = time.monotonic()
+
+    _select(root, deep)
+    assert time.monotonic() - started < 10

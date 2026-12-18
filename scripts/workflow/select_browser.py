@@ -82,6 +82,7 @@ GIT_SECONDS = 60
 MOST_SHAPES = 64
 DEEPEST = 24
 MOST_CALLS = 4000
+MOST_STARS = 2
 HOLE = None
 
 
@@ -856,6 +857,17 @@ class Module:
                         self._glob(index + 5, token.line)
                 else:
                     self._static(index)
+            elif token.value == "URL" and index > 0 and _named(tokens[index - 1], "new") and following is not None \
+                    and _is(following, "("):
+                # `new Worker(new URL("./worker.ts", import.meta.url))`: a bundler loads the module.
+                spans = self.arguments(index + 1)
+                if len(spans) == 2 and spans[0][1] - spans[0][0] == 1 and tokens[spans[0][0]].kind == "string" \
+                        and [item.value for item in tokens[spans[1][0]:spans[1][1]]] == ["import", ".", "meta", ".", "url"]:
+                    address = tokens[spans[0][0]].value
+                    if not re.match(r"[a-z][a-z0-9+.-]*:|//", address, re.IGNORECASE):
+                        # A URL is relative to the module, with or without `./`.
+                        self.imports.append(Import(address if address.startswith((".", "/")) else "./" + address,
+                                                   token.line))
             elif token.value == "require" and following is not None:
                 if _is(following, "("):
                     self._dynamic(index + 1, token.line)
@@ -1221,13 +1233,18 @@ class _Page(html.parser.HTMLParser):
 # The selection.
 
 
+# Code a test runner or a story book loads, not the application.
+_TESTS = re.compile(r"(?:^|/)(?:__tests__|__mocks__|__fixtures__)/|\.(?:test|spec|cy|stories|story)\.[^/]+$|\.d\.[cm]?ts$")
+
+
 def _under(path: str, folder: str) -> bool:
     return folder == "." or path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
 @cache
 def _glob(text: str) -> re.Pattern[str]:
-    return workflow_config.path_pattern(text)
+    # `**/**/` is `**/`; written out, each one more doubles the time a path that fails takes.
+    return workflow_config.path_pattern(re.sub(r"(?:(?<=/)|^)(?:\*\*/)+", "**/", text))
 
 
 def _globbed(path: str, globs: list[str]) -> bool:
@@ -1271,6 +1288,7 @@ class Project:
         self.addressed: dict[tuple, frozenset] = {}
         self.aliases = sorted((config.get("aliases") or {}).items(), key=lambda item: -len(item[0]))
         self._folders: set[str] | None = None
+        self._workspaces: list[tuple[str, str]] | None = None
         self._commands: dict[str, tuple[Module, Function]] | None = None
         self._imported: tuple[set[tuple[str, str]], set[str]] | None = None
 
@@ -1333,6 +1351,9 @@ class Project:
                 return posixpath.join(target, specifier[len(prefix):])
             if specifier == prefix or specifier.startswith(prefix + "/"):
                 return target + specifier[len(prefix):]
+        for name, folder in self.workspaces():
+            if specifier == name or specifier.startswith(name + "/"):
+                return folder + specifier[len(name):]
         if specifier.startswith("/") and not specifier.startswith("//"):
             # A root-absolute address: from the folder of the page upwards.
             folder = posixpath.dirname(importer)
@@ -1356,6 +1377,46 @@ class Project:
                 return candidate
         return None
 
+    def workspaces(self) -> list[tuple[str, str]]:
+        """The repository's own packages under the sources and the specs, by the name their
+        `package.json` gives, longest first: `@example/ui` for `web/src/ui`."""
+        if self._workspaces is None:
+            found = {}
+            for path in sorted(self.files):
+                if PurePosixPath(path).name != "package.json" or "node_modules" in PurePosixPath(path).parts or \
+                        not (self.app(path) or self.spec_side(path)):
+                    continue
+                try:
+                    name = json.loads(self.read(path) or "{}").get("name")
+                except (ValueError, AttributeError, RecursionError):
+                    continue
+                if isinstance(name, str) and re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+", name):
+                    found[name] = posixpath.dirname(path) or "."
+            self._workspaces = sorted(found.items(), key=lambda item: -len(item[0]))
+        return self._workspaces
+
+    def importers(self, path: str) -> set[str]:
+        """The application's and the specs' files that load `path`, by an import or a pattern."""
+        return {importer for importer in sorted(self.files)
+                if (self.app(importer) or self.spec_side(importer)) and path in self.dependencies(importer)[0]}
+
+    def pattern_importers(self, path: str) -> set[str]:
+        """The modules whose pattern imports (`import.meta.glob`, a template `import()`) name `path`,
+        whether or not it is tracked."""
+        found = set()
+        for importer in sorted(self.files):
+            if not importer.endswith(CODE) or not (self.app(importer) or self.spec_side(importer)):
+                continue
+            module = self.module(importer)
+            if not isinstance(module, Module):
+                continue
+            for item in module.imports:
+                if item.pattern:
+                    expression = self._pattern(importer, item.specifier)
+                    if expression is not None and expression.fullmatch(path):
+                        found.add(importer)
+        return found
+
     def _local(self, specifier: str) -> bool:
         """Whether a bare import is the repository's own, through an alias no setting names:
         `@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder."""
@@ -1367,14 +1428,22 @@ class Project:
             self._folders = {part for path in self.files for part in PurePosixPath(path).parts[:-1]} - {"node_modules"}
         return "/" in specifier and specifier.split("/", 1)[0] in self._folders
 
-    def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
+    def _pattern(self, importer: str, specifier: str) -> re.Pattern[str] | None:
         base = self._base(importer, specifier)
         if base is None:
-            return set()
-        base = posixpath.normpath(base)
-        if base.startswith("..") or "{" in base:
             return None
-        expression = _glob(base)
+        base = posixpath.normpath(base)
+        # Several `**` in one pattern match in time that grows with their power.
+        if base.startswith("..") or "{" in base or base.count("**") > MOST_STARS:
+            return None
+        return _glob(base)
+
+    def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
+        if self._base(importer, specifier) is None:
+            return set()
+        expression = self._pattern(importer, specifier)
+        if expression is None:
+            return None
         return {path for path in self.files if expression.fullmatch(path)}
 
     def dependencies(self, path: str) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -1438,7 +1507,11 @@ class Project:
         for line, what in module.unknown:
             unknown.append(f"{path}:{line + offset}: {what}")
 
-    def closure(self, starts: set[str] | frozenset[str], stop: frozenset[str] = frozenset()) -> Closure:
+    def closure(self, starts: set[str] | frozenset[str], stop: frozenset[str] = frozenset(),
+                router: str | None = None) -> Closure:
+        """The files `starts` load. An import into `stop` is not followed from the router, nor from
+        a module that imports two or more of them (one that gathers routes); any other module
+        that imports one renders it, as the shell's bar may render part of a screen."""
         held: set[str] = set()
         unknown: list[str] = []
         pending = deque(sorted(starts))
@@ -1449,7 +1522,10 @@ class Project:
             held.add(path)
             found, reasons = self.dependencies(path)
             unknown.extend(reasons)
-            pending.extend(sorted(item for item in found if item not in held and item not in stop))
+            entering = found & stop
+            if path == router or len(entering) > 1:
+                found = found - entering
+            pending.extend(sorted(item for item in found if item not in held))
         return Closure(frozenset(held), tuple(dict.fromkeys(unknown)))
 
     # -- names -----------------------------------------------------------------------------
@@ -2010,7 +2086,27 @@ class Project:
             return None if isinstance(module, Broken) else set()
         found: set[str] = set()
         tokens = module.tokens
+
+        def keyed(at: int) -> bool:
+            """Whether the value at `at` is a key that names its namespace (`"results:title"`)."""
+            if at < len(tokens) and _is(tokens[at], "{") and at + 1 < len(tokens):
+                at += 1
+            return at < len(tokens) and tokens[at].kind == "string" and bool(
+                re.match(r"([\w.-]+):(?!//)\S", tokens[at].value))
+
         for index, token in enumerate(tokens):
+            following_token = tokens[index + 1] if index + 1 < len(tokens) else None
+            if token.kind == "name" and following_token is not None and (
+                (token.value == "i18nKey" and _is(following_token, "=", ":"))
+                or (token.value == "t" and _is(following_token, "(") and index > 0 and _is(tokens[index - 1], ".", "?."))
+            ):
+                # `<Trans i18nKey="ok">` and `i18n.t("ok")`: the default namespace, unless the key
+                # names its own; a `ns` beside it is counted where it stands.
+                if not keyed(index + 2):
+                    if "default" not in texts:
+                        return None
+                    found.add(texts["default"])
+                continue
             if token.kind == "string" and (key := re.match(r"([\w.-]+):(?!//)\S", token.value)):
                 # `t("results:title")`: a key that names its namespace.
                 found.add(key.group(1))
@@ -2245,7 +2341,7 @@ class Selector:
             if shell and shell not in self.files:
                 raise Unavailable("the application shell is not a tracked file")
             stop = frozenset().union(*(route.entries for route in self.routes)) if self.routes else frozenset()
-            self._shell = self.project.closure({shell} if shell else set(), stop)
+            self._shell = self.project.closure({shell} if shell else set(), stop, self.config.get("router"))
         return self._shell
 
     def page_closure(self, address: str) -> Closure:
@@ -2360,6 +2456,7 @@ class Selector:
         pages: set[str] = set()
         app = False
         unmatched = []
+        caught = []
         for shape in sorted(shapes, key=_text):
             if not address_like(shape, origin=True) and not _text(shape).startswith("\0"):
                 shape = ("/",) + shape
@@ -2374,6 +2471,10 @@ class Selector:
             start_routes |= found
             if not found:
                 unmatched.append(shape)
+            elif all(item.catch_all for item in found):
+                # A route the selector could not read (children it does not hold inline, a base
+                # it cannot read) falls to the catch-all as well as a missing page does.
+                caught.append(shape)
         reached: set[Pattern] = set()
         if app:
             pending = deque(start_routes)
@@ -2397,6 +2498,8 @@ class Selector:
         everything = [f"{place}; {spec} runs for every change" for place in unresolved]
         everything += [f"{spec}: {_text(shape).replace(chr(0), '*')} matches no route or page; "
                        f"{spec} runs for every change" for shape in unmatched]
+        everything += [f"{spec}: {_text(shape).replace(chr(0), '*')} matches only a catch-all route; "
+                       f"{spec} runs for every change" for shape in caught]
         if not shapes and not unresolved:
             # Its navigation is where the selector cannot see it: a package, or a runner's setting.
             everything.append(f"{spec}: no goto destination is found; {spec} runs for every change")
@@ -2509,12 +2612,20 @@ class Selector:
         if picks:
             return picks, f"may be loaded where an import is unknown ({unknown_reason})"
         if path not in self.files and inside and path.endswith(CODE):
-            # A module is loaded by an import or by a setting: whichever loaded it changed too.
+            # A module is loaded by an import or by a setting: whichever loaded it changed too,
+            # but for a pattern import (`import.meta.glob`), which loads what its folder holds.
+            loaders = project.pattern_importers(path)
+            picks = {spec for spec in self.specs if self.reach(spec).held & loaders}
+            if loaders:
+                return picks, "deleted, and loaded by a pattern import in " + ", ".join(sorted(loaders))
             return set(), "deleted"
         if not inside:
             return None, f"{path}: outside the application, the specs and the server, and loaded by no spec"
         if not project.app(path):
             return None, (f"{path}: no spec imports it, and the runner may load it by configuration; "
+                          "name it under whole or ignore")
+        if path.endswith(CODE) and not _TESTS.search(path) and not project.importers(path):
+            return None, (f"{path}: no module imports it, and a tool may load it by configuration; "
                           "name it under whole or ignore")
         if path.endswith(CODE):
             if any(self.reach(spec).everything for spec in self.specs):
