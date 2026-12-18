@@ -90,9 +90,72 @@ const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
 const declaration = /\.d\.[cm]?ts$/;
 const javascript = /\.[cm]?jsx?$/;
-const loaderNames = new Set(["require", "createRequire", "_load"]);
+const loaderNames = new Set(["require", "createRequire", "_load", "eval"]);
 const inertAssets = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp",
   ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm", ".wav", ".ogg", ".txt", ".csv"]);
+const styles = new Set([".css", ".scss", ".sass", ".less"]);
+const unresolved = "a TypeScript import could not be resolved";
+
+// A stylesheet's references to other files: url(), @import, @use, @forward, @plugin,
+// @require, and `from` in composes and @value. Each relative reference to a tracked file is
+// an edge. Anything else that can load a file, or a reference that cannot be placed, throws.
+function styleReferences(file, text) {
+  const body = text.replace(/\/\*[\s\S]*?\*\//g, " ");
+  if (/[\\`]/.test(body) ||
+      /(?:image-set|cross-fade|data-uri|image-size|image-width|image-height|load-css|svg-gradient)\s*\(|(?<![\w-])image\s*\(/i.test(body)) {
+    throw new Error(unresolved);
+  }
+  const found = [];
+  const urls = /url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/gi;
+  const all = body.match(/url\s*\(/gi) || [];
+  let matched = 0;
+  for (const match of body.matchAll(urls)) {
+    matched += 1;
+    found.push([match[1] ?? match[2] ?? match[3], false]);
+  }
+  if (matched !== all.length) throw new Error(unresolved);
+  for (const match of body.matchAll(/@(import|use|forward|plugin|require)\b([^;{]*)/gi)) {
+    const quoted = [...match[2].matchAll(/"([^"]*)"|'([^']*)'/g)].map(item => item[1] ?? item[2]);
+    if (!quoted.length && !/url\s*\(/i.test(match[2])) throw new Error(unresolved);
+    for (const target of quoted) found.push([target, match[1].toLowerCase() !== "plugin"]);
+  }
+  for (const match of body.matchAll(/(?:composes\s*:|@value\b)[^;]*?\bfrom\s+([^;\s]+)/gi)) {
+    const target = /^(?:"([^"]*)"|'([^']*)')$/.exec(match[1]);
+    if (target) found.push([target[1] ?? target[2], false]);
+    else if (match[1] !== "global") throw new Error(unresolved);
+  }
+  const targets = new Set();
+  const directory = path.dirname(path.join(root, file));
+  for (const [target, sheet] of found) {
+    if (/^(?:#|data:|[a-z][\w+.-]*:\/\/|sass:)/i.test(target) || target.startsWith("~")) continue;
+    if (!target || target.startsWith("/")) throw new Error(unresolved);
+    const base = path.resolve(directory, target);
+    const candidates = [base];
+    if (sheet) {
+      for (const suffix of ["", ".scss", ".sass", ".css", ".less"]) {
+        candidates.push(base + suffix, path.join(path.dirname(base), "_" + path.basename(base) + suffix),
+                        path.join(base, "index" + suffix), path.join(base, "_index" + suffix));
+      }
+    }
+    const tracked = candidates.filter(name => files.has(relative(name)));
+    if (!tracked.length) throw new Error(unresolved);
+    for (const name of tracked) targets.add(name);
+  }
+  return targets;
+}
+
+// An SVG that refers only to its own fragments loads nothing else.
+function checkSvg(text) {
+  if (/<!ENTITY|<\?xml-stylesheet|@import|<script|<foreignObject|xi:include|\\/i.test(text)) {
+    throw new Error(unresolved);
+  }
+  for (const match of text.matchAll(/(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))/gi)) {
+    if (!(match[1] ?? match[2] ?? match[3]).startsWith("#")) throw new Error(unresolved);
+  }
+  const urls = text.match(/url\s*\(/gi) || [];
+  const local = text.match(/url\s*\(\s*["']?#/gi) || [];
+  if (urls.length !== local.length) throw new Error(unresolved);
+}
 // Test framework calls that load or replace a module named by their first argument.
 const frameworkLoaders = new Set(["requireActual", "importActual", "requireMock", "importMock", "mock",
   "doMock", "unmock", "dontMock", "createMockFromModule", "genMockFromModule", "unstable_mockModule"]);
@@ -135,8 +198,16 @@ function compileConfig() {
 function inspect(file, options, resolutionCache, runtime, runtimeCache, pending) {
   const dependencies = new Set();
   imports.set(file, dependencies);
-  if (!extension.test(file)) return;
   const absolute = path.join(root, file);
+  if (!extension.test(file)) {
+    const suffix = path.extname(file).toLowerCase();
+    if (styles.has(suffix)) {
+      for (const name of styleReferences(file, checkedRead(absolute))) add(name);
+    } else if (suffix === ".svg") {
+      checkSvg(checkedRead(absolute));
+    }
+    return;
+  }
   const source = ts.createSourceFile(absolute, checkedRead(absolute), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error("a TypeScript source did not parse");
   // A CommonJS module is a module too: its declarations are not global.
@@ -201,11 +272,12 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
     if (!resolved && !isBuiltin(name)) {
       // A relative import of a tracked file the compiler does not resolve, such as a
       // stylesheet or an image, is an edge to that file.
-      // Only a file that cannot load anything in turn is a leaf: a raster image, a font,
-      // media or plain text. A stylesheet, an SVG or a component can load other files.
+      // A raster image, a font, media or plain text is a leaf. A stylesheet or an SVG is read
+      // for its own references. A component, such as a Vue file, can import anything.
       const target = /^\.\.?\//.test(name) ? path.resolve(path.dirname(absolute), name) : null;
       const suffix = target === null ? "" : path.extname(target).toLowerCase();
-      if (target === null || !files.has(relative(target)) || !inertAssets.has(suffix)) {
+      if (target === null || !files.has(relative(target)) ||
+          !(inertAssets.has(suffix) || styles.has(suffix) || suffix === ".svg")) {
         throw new Error("a TypeScript import could not be resolved");
       }
       add(target);
@@ -247,8 +319,24 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       // A declared name only: a parameter, a destructured binding or an initialised variable
       // named require can hold any loader.
       (parent.name === node && !ts.isShorthandPropertyAssignment(parent) &&
-       !ts.isPropertyAccessExpression(parent) && !ts.isBindingElement(parent) && !ts.isParameter(parent) &&
+       !ts.isPropertyAccessExpression(parent) && !ts.isBindingElement(parent) &&
+       !(ts.isParameter(parent) && parent.parent.body) &&
        !(ts.isVariableDeclaration(parent) && parent.initializer));
+  }
+  function moduleObject(node) {
+    return named(node, "Module") || named(node, "module") ||
+      (ts.isCallExpression(node) && named(bare(node.expression), "require"));
+  }
+  function directEval(node) {
+    const [self, parent] = outer(node);
+    if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+      // obj.eval(...) is a call of a method; obj.eval held as a value is not.
+      const [member, call] = outer(parent);
+      return ts.isCallExpression(call) && call.expression === member;
+    }
+    return (ts.isCallExpression(parent) && parent.expression === self) ||
+      ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent) ||
+      (parent.name === node && !ts.isShorthandPropertyAssignment(parent) && !ts.isBindingElement(parent));
   }
   function moduleUrl(node) {
     const base = node && bare(node);
@@ -291,16 +379,27 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       resolve(undefined);
     } else if (named(node, "require") && !boundRequire(node)) {
       resolve(undefined);
-    } else if (named(node, "createRequire") || named(node, "_load")) {
-      // Imported, aliased or read from the module object, each loads modules of its own.
+    } else if (named(node, "createRequire")) {
+      // Imported, aliased or read from the module object, it makes a require of its own.
       resolve(undefined);
-    } else if (ts.isElementAccessExpression(node) && (!ts.isStringLiteralLike(node.argumentExpression) ||
-               loaderNames.has(node.argumentExpression.text)) &&
-               (named(bare(node.expression), "require") || named(bare(node.expression), "module") ||
-                (ts.isStringLiteralLike(node.argumentExpression) && loaderNames.has(node.argumentExpression.text)))) {
-      // module["require"], require[name] and the like.
+    } else if (ts.isPropertyAccessExpression(node) && node.name.text === "_load" &&
+               moduleObject(bare(node.expression))) {
+      // Module._load, require("module")._load.
+      resolve(undefined);
+    } else if (ts.isElementAccessExpression(node) &&
+               ((ts.isStringLiteralLike(node.argumentExpression) && loaderNames.has(node.argumentExpression.text)) ||
+                (!ts.isStringLiteralLike(node.argumentExpression) && (named(bare(node.expression), "require") ||
+                 (named(bare(node.expression), "module") && !ts.isExternalModule(source)))))) {
+      // module["require"], require[name], and a computed member of CommonJS's module object.
       resolve(undefined);
     } else if (ts.isNewExpression(node) && named(bare(node.expression), "Function")) {
+      resolve(undefined);
+    } else if (ts.isNewExpression(node) && (named(bare(node.expression), "Worker") ||
+               named(bare(node.expression), "SharedWorker"))) {
+      // A worker named by a literal path is a module it loads; any other path is computed.
+      resolve(node.arguments?.[0]);
+    } else if (named(node, "eval") && !directEval(node)) {
+      // eval held as a value, as in const e = globalThis.eval, runs code built at run time.
       resolve(undefined);
     } else if (ts.isPropertyAccessExpression(node) && (named(node.expression, "exports") ||
                (named(node.expression, "module") && node.name.text === "exports"))) {

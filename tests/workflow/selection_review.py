@@ -519,22 +519,105 @@ def test_an_image_import_is_an_edge_to_the_image(tmp_path: Path) -> None:
     assert answer["tests"] == ["web/specs/reader.spec.ts"] and not answer["whole"], answer
 
 
-@needs_ts
-@pytest.mark.parametrize("asset", [("style.css", "body {}\n"), ("a.module.css", '@value primary from "./colors.css";\n'),
-                                   ("a.less", '@plugin "./plug.js";\n'), ("logo.svg", "<svg/>\n")],
-                         ids=["plain-css", "css-modules-value", "less-plugin", "svg"])
-def test_a_stylesheet_or_svg_import_runs_the_typescript_suite_whole(tmp_path: Path, asset: tuple) -> None:
-    """A stylesheet or an SVG can load other files in ways the graph does not read."""
-    name, text = asset
-    made = _browser_repo(tmp_path, {
-        "web/src/types.d.ts": 'declare module "*.css";\ndeclare module "*.less";\ndeclare module "*.svg";\n',
-        f"web/src/{name}": text,
-        "web/src/reader.ts": f'import "./{name}";\nexport {{value}} from "@/value";\n',
+STYLE_TYPES = 'declare module "*.css";\ndeclare module "*.scss";\ndeclare module "*.less";\ndeclare module "*.svg";\n'
+
+
+def _styled(tmp_path: Path, files: dict[str, str], entry: str) -> Repo:
+    """`reader.ts`, which reader.spec imports, imports `entry`."""
+    return _browser_repo(tmp_path, {
+        "web/src/types.d.ts": STYLE_TYPES, **files,
+        "web/src/reader.ts": f'import "./{entry}";\nexport {{value}} from "@/value";\n',
     })
+
+
+@needs_ts
+@pytest.mark.parametrize("files, entry, changed", [
+    ({"web/src/app.css": 'body { font-family: "Inter", sans-serif; }\n'}, "app.css", "web/src/app.css"),
+    ({"web/src/app.css": '@import "./theme.css";\n', "web/src/theme.css": "body {}\n"}, "app.css", "web/src/theme.css"),
+    ({"web/src/app.css": "@import url(theme.css);\n", "web/src/theme.css": "body {}\n"}, "app.css", "web/src/theme.css"),
+    ({"web/src/a.module.css": '@value primary from "./colors.css";\n.a { composes: b from "./b.css"; }\n',
+      "web/src/colors.css": "@value primary: red;\n", "web/src/b.css": ".b {}\n"}, "a.module.css", "web/src/colors.css"),
+    ({"web/src/a.module.css": '@value primary from "./colors.css";\n.a { composes: b from "./b.css"; }\n',
+      "web/src/colors.css": "@value primary: red;\n", "web/src/b.css": ".b {}\n"}, "a.module.css", "web/src/b.css"),
+    ({"web/src/app.scss": '@use "vars";\nbody { color: vars.$c; }\n', "web/src/_vars.scss": "$c: red;\n"},
+     "app.scss", "web/src/_vars.scss"),
+    ({"web/src/app.css": "body { background: url('./bg.png'); }\n", "web/src/bg.png": "png\n"},
+     "app.css", "web/src/bg.png"),
+    ({"web/src/a.less": '@plugin "./plug.js";\n', "web/src/plug.js": "module.exports = {};\n"}, "a.less", "web/src/plug.js"),
+    ({"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"/></defs>'
+                          '<rect fill="url(#g)"/><use href="#g"/></svg>\n'}, "logo.svg", "web/src/logo.svg"),
+], ids=["plain", "import", "import-url", "value-from", "composes-from", "scss-partial", "url-asset", "less-plugin", "svg"])
+def test_a_stylesheet_or_svg_is_an_edge_with_its_own_references(
+        tmp_path: Path, files: dict[str, str], entry: str, changed: str) -> None:
+    """A stylesheet's references, followed as edges, carry a change to the spec that imports it.
+    A change elsewhere stays narrow."""
+    made = _styled(tmp_path, files, entry)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    assert made.answer("ts", base)["tests"] == ["web/specs/page.spec.ts"]
+    base = made.git("rev-parse", "HEAD")
+    made.commit({changed: files[changed] + "\n"})
+    answer = made.answer("ts", base)
+    assert answer["tests"] == ["web/specs/reader.spec.ts"] and not answer["whole"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("name, text", [
+    ("app.css", "body { background: image-set('a.png' 1x); }\n"),
+    ("app.css", "body { background: url(/fonts/a.png); }\n"),
+    ("app.css", "body { background: \\75 rl(a.png); }\n"),
+    ("app.css", '@import "missing.css";\n'),
+    ("app.scss", '@use "bootstrap/scss/bootstrap";\n'),
+    ("app.less", "@w: image-width('a.png');\n"),
+    ("app.less", "@x: `1 + 1`;\n"),
+    ("a.module.css", ".a { composes: b from somewhere; }\n"),
+    ("logo.svg", '<svg><image href="other.png"/></svg>\n'),
+    ("logo.svg", '<?xml-stylesheet href="a.css"?><svg/>\n'),
+], ids=["image-set", "root-url", "escape", "missing", "load-path", "less-function", "less-eval",
+        "composes-unquoted", "svg-href", "svg-stylesheet"])
+def test_a_stylesheet_or_svg_the_graph_cannot_read_runs_whole(tmp_path: Path, name: str, text: str) -> None:
+    made = _styled(tmp_path, {f"web/src/{name}": text}, name)
     base = made.git("rev-parse", "HEAD")
     made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
     answer = made.answer("ts", base)
     assert answer["whole"] and answer["reasons"] == ["a TypeScript import could not be resolved"], answer
+
+
+@needs_ts
+def test_a_worker_module_named_by_a_literal_is_an_import(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {"web/src/worker.ts": 'import {value} from "./value";\nexport const w = value;\n',
+                                    "web/specs/glob.spec.ts": 'export const w = new Worker("../src/worker.ts");\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert not answer["whole"] and "web/specs/glob.spec.ts" in answer["tests"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("loader", [
+    'declare const path: any, __dirname: string;\nexport const w = new Worker(path.join(__dirname, "../src/worker.ts"));\n',
+    'export const e = (globalThis as any).eval;\nexport const v = e("1");\n',
+], ids=["worker-by-path", "eval-as-value"])
+def test_a_worker_by_path_or_eval_as_a_value_runs_whole(tmp_path: Path, loader: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": loader})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import is computed at runtime"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("code", [
+    'export class Store { _load() { return 1; } init() { return this._load(); } }\n',
+    'import * as module from "../src/value";\nexport const all = Object.keys(module).map(k => (module as any)[k]);\n',
+    'export interface Loader { load(require: (id: string) => unknown): void }\nexport const x = 1;\n',
+], ids=["method-named-load", "esm-namespace-named-module", "signature-parameter"])
+def test_ordinary_code_named_like_a_loader_stays_narrow(tmp_path: Path, code: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": code})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert not answer["whole"] and answer["tests"] == ["web/specs/page.spec.ts"], answer
 
 
 @needs_ts
@@ -579,8 +662,7 @@ def test_a_go_file_under_a_deeper_typescript_root_is_go_s_only(tmp_path: Path) -
 @pytest.mark.parametrize("asset", [
     ("web/src/Comp.vue", '<script lang="ts">\nimport {value} from "./value";\nexport default {value};\n</script>\n',
      "../src/Comp.vue"),
-    ("web/src/app.css", '@import "./theme.css";\n', "../src/app.css"),
-], ids=["vue", "css-import"])
+], ids=["vue"])
 def test_an_asset_that_can_import_runs_the_typescript_suite_whole(tmp_path: Path, asset: tuple) -> None:
     name, text, specifier = asset
     made = _browser_repo(tmp_path, {
