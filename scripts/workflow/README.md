@@ -215,8 +215,8 @@ program `auto` measures it. Reviews still see a cloud that refused a launch: the
 they read is measured the same way, apart, in `cloud-review-ceiling.json`, without
 changing the cloud workers' records. Reviews come before builds in the tick's order only
 under the worker program `auto`. A conflict resolution's Codex reviewer, chosen by
-`conflict_review`, starts outside the count and the reserve, and Claude's usage does not
-hold it: it waits only while Codex is tight too.
+`conflict_review`, starts outside the count and the reserve, and neither program's usage
+holds it, as under `review_program claude`. Its Claude reviewer waits while Claude is tight.
 The review uses the same round and handoff as a Claude review,
 with Claude and Cursor on its panel. The wake names the reviewer program when
 the round is published. A start that cannot be kept names no program for its round, rather

@@ -2211,24 +2211,28 @@ names_codex() {
 
 # Where the reviewer of pull request N at its published head starts, in `route`: cloud, codex,
 # claude (local, or the Codex reviewer `conflict_review` names for a conflict resolution) or wait.
+# `waits_for` is claude when only Claude's usage holds it.
 review_route() {
   local number=$1 head=$2 worktree=$main/.claude/worktrees/ticket-$1 local_head room
   route=claude
+  waits_for=""
   if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || auto_candidate "$number"; then
     auto_route "$number" review || return 1
   fi
   [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || return 0
   # A reviewer of the local worktree's kept commits, or of a conflict resolution, starts on the
-  # machine as before, and `conflict_review` chooses its program. A Claude one waits while
-  # Claude is tight; a Codex one needs no Claude, and waits only while Codex is tight too.
+  # machine as before, and `conflict_review` chooses its program, not the usage switch. A Claude
+  # one waits while Claude is tight. A Codex one needs no Claude, and Codex's usage holds it no
+  # more than under `review_program claude`: neither program's usage decides its start.
   if { [[ -d $worktree ]] && local_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null 9>&-) &&
          [[ $local_head != "$head" ]] &&
          git -C "$worktree" merge-base --is-ancestor "$head" "$local_head" 9>&- 2>/dev/null; } ||
       [[ $(python3 -B "$here/conflict_review.py" sentence "$main/$SHIPLINE_STATE_FOLDER" "$number" \
         9>&-) == "Review conflict resolution "* ]]; then
     route=claude
-    if ((claude_tight)) && { ((codex_tight)) || ! names_codex "$number"; }; then
+    if ((claude_tight)) && ! names_codex "$number"; then
       route=wait
+      waits_for=claude
     fi
     return 0
   fi
@@ -2264,9 +2268,12 @@ refresh_codex_worker_count() {
     bash "$here/session" codex-worker-occupancy 9>&- 8>&-)
 }
 
-# Why ticket N waits under `auto` when its route says wait.
+# Why ticket N waits under `auto` when its route says wait; a second word, claude, when only
+# Claude's usage holds it (`waits_for`).
 auto_wait() {
-  if ((claude_tight && codex_tight)); then
+  if [[ ${2-} == claude ]]; then
+    echo "$1 waits for Claude: its usage is tight"
+  elif ((claude_tight && codex_tight)); then
     echo "$1 waits: Claude and Codex are both tight"
   elif ((claude_tight && ! eligible)); then
     echo "$1 waits for Claude: its usage is tight"
@@ -2381,7 +2388,7 @@ while read -r number draft base; do
         jq -er '.headRefOid') || { tick_failed; continue; }
       review_route "$number" "$hand_back_head" || { tick_failed; continue; }
       if [[ $route == wait ]]; then
-        auto_wait "$number"
+        auto_wait "$number" "$waits_for"
         continue
       fi
       [[ $route != codex ]] || reviewer=codex
@@ -2477,7 +2484,7 @@ while read -r number draft base; do
     if [[ $SHIPLINE_REVIEW_PROGRAM != auto ]]; then
       review_route "$number" "" || { tick_failed; continue; }
       if [[ $route == wait ]]; then
-        auto_wait "$number"
+        auto_wait "$number" "$waits_for"
         continue
       fi
       [[ $route == cloud ]] || ((local_starts_held == 0)) || continue
@@ -2498,7 +2505,7 @@ while read -r number draft base; do
       [[ $base == main || ! -r $mark || $(<"$mark") != "$head" ]] || continue
       review_route "$number" "$head" || { tick_failed; continue; }
       if [[ $route == wait ]]; then
-        auto_wait "$number"
+        auto_wait "$number" "$waits_for"
         continue
       fi
       [[ $route == cloud ]] || ((local_starts_held == 0)) || continue

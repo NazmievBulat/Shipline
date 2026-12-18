@@ -1914,11 +1914,33 @@ def test_a_shadow_tick_reads_the_codex_conflict_reviewer_without_writing_git_obj
     assert (_folder(workflow) / "merge-review-7").exists()
 
 
-def test_review_program_holds_the_codex_conflict_reviewer_while_both_are_tight(
+@pytest.mark.parametrize("claude_percent", [20, 90])
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_starts_the_codex_conflict_reviewer_whatever_codex_usage(
+    workflow: Workflow, worker_program: str, claude_percent: int,
+) -> None:
+    """`conflict_review` chooses this reviewer, not the usage switch: with Codex tight it starts
+    as under `review_program claude`, and Claude's usage, tight or not, decides nothing."""
+    now = _tight_conflict(workflow)
+    workflow.usage(claude_percent,
+                   time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+    (_folder(workflow) / "codex-quota").write_text(f"{now + 3 * 3600}\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC",
+                                            "WORKFLOW_WORKER_PROGRAM": worker_program})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert " waits" not in done.stdout.replace("waits for the next tick", "")
+    assert not (_folder(workflow) / "merge-review-7").exists()
+
+
+def test_review_program_holds_a_claude_conflict_reviewer_for_claude_while_both_are_tight(
     workflow: Workflow,
 ) -> None:
-    """With Codex tight too, nothing new starts, and the tick says so."""
-    now = _tight_conflict(workflow)
+    """With both tight, a conflict resolution's Claude reviewer waits for Claude alone: Codex's
+    usage has no part in it, and the tick names Claude."""
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
     (_folder(workflow) / "codex-quota").write_text(f"{now + 3 * 3600}\n")
 
     done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
@@ -1927,7 +1949,8 @@ def test_review_program_holds_the_codex_conflict_reviewer_while_both_are_tight(
     assert not workflow.is_running("codex-7")
     assert not workflow.is_running("review-7")
     assert (_folder(workflow) / "merge-review-7").exists()
-    assert "7 waits: Claude and Codex are both tight" in done.stdout
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    assert "both tight" not in done.stdout
 
 
 def test_review_program_holds_a_conflict_grown_past_its_codex_reviewer_for_claude(
