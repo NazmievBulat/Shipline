@@ -185,11 +185,33 @@ def matrix_unproven(
     for group in parts:
         for part in group.get("matrix_parts", [group]):
             records.setdefault(part["name"], []).append(part)
+    # A pull request that changes a job's shards runs the job by its own layout, which the
+    # gate's config on main does not name. Every row of one whole layout, each passed once,
+    # proves the job; a removed or renamed job still waits.
+    layouts: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for name, rows in records.items():
+        match = _PART.fullmatch(name)
+        layouts.setdefault(match[1] if match else name, {})[name] = rows
+    proven = set()
+    for job in {part.job for part in expected}:
+        rows = layouts.get(job, {})
+        counts = {int(match[3]) if (match := _PART.fullmatch(name)) else 0 for name in rows}
+        if len(counts) != 1:
+            continue
+        count = counts.pop()
+        whole = {job} if count == 0 else {f"{job} ({index} of {count})" for index in range(1, count + 1)}
+        if rows.keys() == whole and all(
+            len(row) == 1 and row[0].get("status") == "completed" and row[0].get("conclusion") == "success"
+            for row in rows.values()
+        ):
+            proven.add(job)
     missing, unproven = [], []
     for name in records.keys() - names:
-        if (match := _PART.fullmatch(name)) and match[1] in sharded:
+        if (match := _PART.fullmatch(name)) and match[1] in sharded and match[1] not in proven:
             unproven.append(name)
     for part in expected:
+        if part.job in proven:
+            continue
         actual = records.get(part.name, [])
         placeholder = records.get(part.job, []) if part.shard is not None else []
         if len(actual) == 1 and actual[0].get("status") == "completed":

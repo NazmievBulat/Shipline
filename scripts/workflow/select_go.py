@@ -34,7 +34,11 @@ def graph(root: Path, config: dict, files: set[str]) -> Graph:
     # caller's trusted CI setup provides the Go version and any cached dependencies.
     env = {**os.environ, "GOWORK": "off", "GOTOOLCHAIN": "local", "GOENV": "off",
            "GOFLAGS": "", "GOPROXY": "off", "GOSUMDB": "off", "GOVCS": "*:off", "GOTELEMETRY": "off"}
-    raw = run(module, "go", "list", "-deps", "-test", "-json", "-mod=readonly", "-buildvcs=false", "./...",
+    # A module that vendors its dependencies reads them from its tracked vendor folder.
+    folder = config["module"]
+    vendored = (folder.rstrip("/") + "/" if folder != "." else "") + "vendor/modules.txt" in files
+    mode = "-mod=vendor" if vendored else "-mod=readonly"
+    raw = run(module, "go", "list", "-deps", "-test", "-json", mode, "-buildvcs=false", "./...",
               timeout=GRAPH_SECONDS, env=env)
     decoder = json.JSONDecoder()
     owners = defaultdict(set)

@@ -26,12 +26,14 @@ produce a total of zero with `whole: true`.
 
 Set `go.module` to the module directory relative to the checkout, or `.` for a root module.
 Set `go.whole` to checkout-relative path globs for shared test helpers and setup files.
-Changes to the module's `go.mod` or `go.sum` run the suite whole. The selector uses
+A change to any `go.mod`, `go.sum`, `go.work` or `go.work.sum` in the checkout runs the suite
+whole, as a nested module or a workspace can change what the module builds. The selector uses
 `go list -deps -test` to find packages and follow imports, including test imports and
 embedded files. Each selected package is written as a `go test` argument relative to
 the module, such as `./internal/catalog`, or `.` for the module's root package.
 
-Provide the Go toolchain and dependency cache used by CI. Selection uses the current
+Provide the Go toolchain and dependency cache used by CI. A module with a tracked
+`vendor/modules.txt` is read from its vendor folder instead. Selection uses the current
 platform and default build tags with workspace mode disabled. Use a whole-suite setup
 rule for jobs that need different build constraints, or use path inputs for those jobs.
 
@@ -49,16 +51,18 @@ Shipline finds the compiler from `tsc` on `PATH` or from the absolute `typescrip
 named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve imports. Shipline
 uses TypeScript's resolver with the project's path aliases and follows static imports,
 re-exports, literal dynamic imports, `require` and `require.resolve`, and the module named by
-a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`.
+a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`, also
+when it names its module with `import()`. A manual mock in a `__mocks__` folder under the
+roots replaces a module for every spec that mocks it, so a change to one runs the suite whole.
 
 A relative import of a tracked raster image, font, media, `.txt` or `.csv` file is an edge to
-that file. A relative import of a stylesheet (`.css`, `.scss`, `.sass`, `.less`) is an edge
+that file, also when a declaration file such as `a.module.css.d.ts` types it. A relative import of a stylesheet (`.css`, `.scss`, `.sass`, `.less`) is an edge
 too, and the stylesheet's own references are edges in turn. Those references are `url()`,
 `@import`, `@use`, `@forward`, `@plugin`, `@require`, `@config`, `@reference`, `@source`, and
 `from` in `composes` and `@value`. Sass partials, import-only files and index files count. The
 stylesheet is read with its strings and comments, so a comment cannot hide a reference. In
 the indented `.sass` syntax a comment that starts a line runs through the lines indented under
-it. Strings in `@namespace` and `@charset` name no file. An SVG is an edge if it refers only to
+it. Strings in `@namespace`, `@charset` and Tailwind's `theme()` name no file. An SVG is an edge if it refers only to
 its own fragments or to inline data.
 
 These run the whole suite:
@@ -90,22 +94,33 @@ So do loaders the graph cannot follow:
   interface that names one, and a JSX component of the same name. A method of the same name
   on another object, such as `redis.eval` or `this._load`, is not the loader;
 - the global object (`globalThis`, `window`, `self`, `global`, `top`, `parent`, `frames`,
-  `opener`, `defaultView`, `this` outside every function), `module`, `jest` and `vi` read by a
-  computed key or a key that names a loader, or kept, passed or aliased as a whole value, other
-  than as the target of `Object.defineProperty`, `Object.assign` or `spyOn`. A name the file
-  declares itself, such as `const self = this`, is its own;
+  `opener`, the `defaultView` of any document, `this` outside every function), `module`, `jest`
+  and `vi` read by a computed key or a key that names a loader, or kept, passed or aliased as
+  a whole value. A spy (`spyOn`, `replaceProperty`) on a key that names no loader, an
+  `Object.defineProperty` or `Object.assign` whose result is dropped, and a test event
+  (`fireEvent`, `fromEvent`) are safe. A variable a scope around the use declares, such as
+  `const self = this`, is its own, and a property, attribute or `declare global` of the same
+  name is not the global object;
 - a Jest or Vitest loader read as a value, as in `const {requireActual} = jest`;
 - a loader or a host object imported or exported under another name, as in
   `import {Worker as W}` or `import e = globalThis.eval`;
-- a constructor reached from a value, as in `(() => 0).constructor`, other than a class's own
-  `this.constructor`, its `name` or a comparison with it;
+- a constructor reached from a value, as in `(() => 0).constructor` or
+  `const {constructor: F} = f`, other than `this.constructor` in a class, its `name` or a
+  comparison with it;
 - an import of `module`, `vm`, `child_process` or `cluster`, which run a file or code by a
-  path or text the graph cannot follow;
+  path or text the graph cannot follow, and the same through `process.getBuiltinModule`. A
+  framework mock of one runs nothing and is safe;
+- `setTimeout` or `setInterval` given code as a string;
 - a worker started from anything but a literal path;
 - `require` passed around as a value, taken as a parameter, or bound from another value.
 
 A worker started from a literal path is an import, and so is a literal `importScripts`
-argument. A JavaScript file that uses `require`,
+argument.
+
+JavaScript can reach a loader in ways no static reader lists, and Shipline follows the forms
+above. A loader reached through a key computed on an ordinary value, as in `f[key]`, an
+aliased timer given a string, or a file run by a third-party package from a path it builds,
+is not seen. Declare such inputs as setup, in `ts.whole`, or as data. A JavaScript file that uses `require`,
 `exports` or `module.exports` is a CommonJS module, not a global source.
 
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
@@ -121,7 +136,10 @@ path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`), `shipl
 and symbolic links, whose tracked targets are scanned on their own. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
-names.
+names. The scan sees names, not paths built at run time: a reader that lists a folder, as in
+`os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
+another file happens to name is placed by that file alone.
+
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
 Each reader counts as if it had changed itself, unless another selector claims it.
 
@@ -131,9 +149,9 @@ is configured and its module or `ts.roots` hold the file. Another selector whose
 holding the file is nearer, deeper in the checkout, claims it as well if it can load the file:
 Go can embed any file, but TypeScript cannot import a Go file. A Go test that reads a file
 which a deeper TypeScript root holds, such as `web/static/app.js` under a module at the
-checkout root, must declare it in `data.paths` with the test as a reader. Otherwise the
-matrix leaves it to the TypeScript jobs. Otherwise the file's
-language and each configured selector whose module or `ts.roots` hold it all claim it. So an
+checkout root, must declare it in `data.paths` with the test as a reader; if not, the
+matrix leaves it to the TypeScript jobs. A file that no language's tree holds is claimed by its
+language and by each configured selector whose module or `ts.roots` hold it. So an
 SQL seed or a shell script belongs to the module or roots around it, and a JavaScript asset
 in the Go module is Go's as well, even under `ts.roots` of `.`. A module at the checkout root
 does not claim TypeScript files that `ts.roots` hold, and TypeScript roots inside the module
@@ -150,7 +168,9 @@ keep their own TypeScript files.
 - A reader that another selector claims is left to that selector.
 
 In the job matrix, every reader must reach a job, as it would if it changed alone, or the
-whole matrix runs. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+whole matrix runs. A changed file that is not data and that no selector claims, such as a
+migration outside every module and root, is scanned for readers by name in the job matrix as
+data is: each reader must reach a job as well, besides the jobs whose `paths` match the file. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
 runs that selector's jobs, as it runs its suite whole.
 
@@ -216,6 +236,9 @@ Use a real PR merge checkout for skip evidence. The gate accepts an omitted or s
 as unnecessary only with a corresponding notice on that run's tested tree. A missing row
 without evidence cannot complete the matrix proof. A skipped job supplies no passing check
 for fixing main or inheriting a result. Main and manual workflows run every configured row.
+The gate reads the job layout from `shipline.json` on main. A pull request that changes a
+job's shards runs that job by its own layout; every row of that one layout, each passed once,
+proves the job. A pull request that removes or renames a job waits for the owner.
 
 Keep the existing suite annotations in the planner alongside the matrix. For example, use
 `ci_proof.py notes --whole server_tests` when CI runs the whole server suite, including on

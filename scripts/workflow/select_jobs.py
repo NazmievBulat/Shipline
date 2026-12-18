@@ -83,6 +83,16 @@ class Selection:
         return select_data.readers(self.root, self.files, changed, config)
 
     @cached_property
+    def loose_readers(self) -> dict[str, set[str]]:
+        """Readers, found by name as for data, of changed files that are not data and that no
+        selector claims. The job matrix places such a file through its readers as well as its
+        `paths`; a suite runs whole for it."""
+        config = self.config.data or {}
+        data = select_data.data_paths(self.changed, config)
+        loose = {path for path in self.changed - data if not self.claims(path)}
+        return select_data.readers(self.root, self.files, loose, config)
+
+    @cached_property
     def go_graph(self) -> Graph | str:
         try:
             return select_go.graph(self.root, self.config.go, self.files)
@@ -300,6 +310,10 @@ class Selection:
                 readers = self.data_readers.get(path)
                 if readers is not None and not readers:
                     return full(f"unmapped data input: {path}")
+                if readers is None:
+                    # A file outside every tree that is not data, such as a migration a Go test
+                    # reads, reaches the jobs of its readers as data does, besides its paths.
+                    readers = self.loose_readers.get(path) or None
                 # A reader that is selection or CI configuration, or a schema, runs the whole
                 # matrix, as it would if it changed alone.
                 for reader in sorted((readers or set()) - {path}):

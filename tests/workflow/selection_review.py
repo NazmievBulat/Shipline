@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -848,6 +849,7 @@ STYLE_NARROW = [
     ("aspect-string-ratio", {"web/src/app.scss": '$ratios: ("16/9": 56.25%, "4/3": 75%);\n'}, "app.scss"),
     ("grid-areas", {"web/src/app.css": '.g { grid-template-areas: "head head" "side main"; }\n'}, "app.css"),
     ("sass-indented-comment", {"web/src/app.sass": '// colours\n  of the theme\n.a\n  color: red // main\n', }, "app.sass"),
+    ("tailwind3-theme-fn", {"web/src/app.css": '@media (min-width: theme("screens.md")) { .a { font-family: theme("fontFamily.sans"); } }\n'}, "app.css"),
 ]
 
 LOADER_REACH = [
@@ -898,6 +900,24 @@ LOADER_REACH = [
     ("jest-alias-value", 'declare const jest: any;\nconst j = jest;\nexport const v = j.requireActual("../src/value");\n', None),
     ("vi-alias-import", 'declare const vi: any;\nconst {importActual} = vi;\nexport const v = importActual("../src/value");\n', None),
     ("jest-loader-value", 'declare const jest: any;\nconst load = jest.requireActual;\nexport const v = load("../src/value");\n', None),
+    # The whole-diff review: more names of the global object, locals by scope, calls that
+    # return their target, a spy on a loader, getBuiltinModule, a string timer, a namespace
+    # import of the framework.
+    ("default-view-eval", 'declare const document: any;\nexport const v = document.defaultView.eval("import(\'../src/value.js\')");\n', None),
+    ("bare-top-eval", 'export const v = (top as any).eval("import(\'../src/value.js\')");\n', None),
+    ("bare-parent-eval", 'export const v = (parent as any).eval("import(\'../src/value.js\')");\n', None),
+    ("bare-frames-eval", 'export const v = (frames as any).eval("import(\'../src/value.js\')");\n', None),
+    ("self-local-elsewhere", 'export function bind(this: unknown) { const self = this; return self; }\nexport const v = (self as any).eval("import(\'../src/value.js\')");\n', None),
+    ("window-local-elsewhere", 'export const size = (window: {innerWidth: number}) => window.innerWidth;\nexport const v = (window as any).eval("import(\'../src/value.js\')");\n', None),
+    ("object-assign-return", 'const g: any = Object.assign(globalThis, {});\nexport const v = g.eval("import(\'../src/value.js\')");\n', None),
+    ("define-property-return", 'const g: any = Object.defineProperty(globalThis, "x", {value: 1});\nexport const v = g.eval("import(\'../src/value.js\')");\n', None),
+    ("spyon-eval", 'declare const jest: any;\nconst e = jest.spyOn(globalThis, "eval");\nexport const v = e("import(\'../src/value.js\')");\n', None),
+    ("destructure-constructor", 'const {constructor: F} = (() => 0) as any;\nexport const v = F("return import(\'../src/value.js\')")();\n', None),
+    ("getBuiltinModule-vm", 'export const v = (process as any).getBuiltinModule("vm").runInThisContext("import(\'../src/value.js\')");\n', None),
+    ("getBuiltinModule-load", 'export const v = (process as any).getBuiltinModule("module")._load("../src/value", null, false);\n', None),
+    ("getBuiltinModule-fork", 'import path from "node:path";\nexport const c = (process as any).getBuiltinModule("child_process").fork(path.join(__dirname, "../src/value.js"));\n', None),
+    ("settimeout-string", 'export const t = (setTimeout as any)("import(\'../src/value.js\')", 0);\n', None),
+    ("vi-namespace-import-actual", 'import * as V from "vitest";\nexport const v = (V as any).vi.importActual("../src/value");\n', None),
 ]
 
 LOADER_NARROW = [
@@ -920,6 +940,19 @@ LOADER_NARROW = [
     ("this-constructor-name", 'export class AppError extends Error {\n  constructor(m: string) { super(m); this.name = this.constructor.name; }\n}\n'),
     ("constructor-compare", 'export const plain = (o: object) => o.constructor === Object;\n'),
     ("element-access", 'const table: Record<string, () => number> = {a: () => 1};\nconst k = "a";\nexport const v = table[k]();\n'),
+    ("declare-global", 'declare global { interface Window { appVersion: string } }\nexport const x = 1;\n'),
+    ("member-module", 'export const rules = (config: {module: {rules: string[]}}) => config.module.rules;\n'),
+    ("member-self-links", 'export const href = (links: {self: string}) => links.self;\n'),
+    ("member-global-opt", 'export const g = (o: {global: boolean}) => o.global;\n'),
+    ("member-window", 'export class A { window = 1; get w() { return this.window; } }\n'),
+    ("shorthand-local", 'const module = 1;\nexport const o = {module};\n'),
+    ("binding-self", 'export const f = (l: {self: string}) => { const {self: href} = l; return href; };\n'),
+    ("storybook-main", 'export default {\n  webpackFinal: async (config: any) => {\n    config.module.rules.push({test: /\\.svg$/});\n    return config;\n  },\n};\n'),
+    ("vi-mock-import", 'declare const vi: any;\nvi.mock(import("../src/value"), () => ({value: 2}));\nexport const x = 1;\n'),
+    ("vi-mock-child-process", 'declare const vi: any;\nvi.mock("node:child_process");\nexport const x = 1;\n'),
+    ("settimeout-function", 'export const t = setTimeout(() => 1, 0);\n'),
+    ("fire-event-window", 'declare const fireEvent: any;\nfireEvent.scroll(window, {target: {scrollY: 100}});\nexport const x = 1;\n'),
+    ("fetch-mock", 'declare const fetchMock: any;\nfetchMock.mock("/api", 200);\nexport const x = 1;\n'),
 ]
 
 
@@ -1013,3 +1046,128 @@ def test_a_local_named_like_the_global_object_stays_narrow(tmp_path: Path, text:
     made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
     answer = made.answer("ts", base)
     assert not answer["whole"], answer
+
+
+# Round four, the whole-diff review: a changed file that no selector claims, and a pull request
+# that changes the job layout.
+
+@needs_go
+def test_a_file_outside_every_tree_that_go_reads_keeps_the_go_jobs_beside_a_path_job(tmp_path: Path) -> None:
+    files = {**GO_FILES, "migrations/0001.sql": "create table a(x int);\n",
+             "server/db/db.go": ('package db\nimport "os"\n'
+                                 'func Load() ([]byte, error) { return os.ReadFile("../../migrations/0001.sql") }\n'),
+             "server/db/db_test.go": ('package db\nimport "testing"\n'
+                                      'func TestLoad(t *testing.T) { if _, err := Load(); err != nil { t.Fatal(err) } }\n')}
+    made = Repo(tmp_path, files, _go_config(**{
+        "CI: server tests": {"go": ["./**"]},
+        "CI: image": {"paths": ["image/**", "migrations/**"], "image": "example-app"}}))
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"migrations/0001.sql": "create table a(y int);\n"})
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "CI: server tests" in _names(plan), plan
+    assert made.answer("go", base)["whole"]
+
+
+@needs_go
+def test_a_file_outside_every_tree_that_nothing_names_runs_its_path_jobs_only(tmp_path: Path) -> None:
+    made = Repo(tmp_path, {**GO_FILES, "docs/guide.txt": "guide\n"}, _go_config(**{
+        "CI: server tests": {"go": ["./**"]}, "CI: docs": {"paths": ["docs/**"]}}))
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"docs/guide.txt": "guide, again\n"})
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"CI: docs"}, plan
+
+
+def _gate(made: Repo, rows: list[tuple[str, str]]) -> list[str]:
+    done = made.python(
+        "import json\nimport merge_gate as g\nfrom merge_checks import matrix_unproven, checks\n"
+        "g.job_notes = lambda job: []\n"
+        "raw = [{'name': g.CI_PLAN, 'status': 'completed', 'conclusion': 'success'}]\n"
+        "raw += [{'name': n, 'status': 'completed', 'conclusion': c} for n, c in json.loads(sys.argv[2])]\n"
+        "print(json.dumps(matrix_unproven({'event': 'pull_request', 'head_sha': 'c' * 40}, checks(raw))))\n",
+        json.dumps(rows))
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("rows, unproven", [
+    ([("CI: server tests (1 of 3)", "success"), ("CI: server tests (2 of 3)", "success"),
+      ("CI: server tests (3 of 3)", "success")], []),
+    ([("CI: server tests", "success")], []),
+    ([("CI: server tests (1 of 3)", "success"), ("CI: server tests (2 of 3)", "failure"),
+      ("CI: server tests (3 of 3)", "success")], None),
+    ([("CI: server tests (1 of 3)", "success"), ("CI: server tests (2 of 3)", "success")], None),
+    ([("CI: server tests (1 of 2)", "success"), ("CI: server tests (1 of 3)", "success"),
+      ("CI: server tests (2 of 3)", "success"), ("CI: server tests (3 of 3)", "success")], None),
+    ([], None),
+], ids=["three-shards", "unsharded", "one-failed", "one-missing", "mixed-layouts", "none"])
+def test_the_gate_proves_a_job_by_every_row_of_the_layout_its_run_used(
+        tmp_path: Path, rows: list[tuple[str, str]], unproven: list[str] | None) -> None:
+    config = _go_config(**{"CI: server tests": {"shards": [{"go": ["./leaf/**"]}, {"go": ["./**"]}]},
+                           "CI: docs": {"paths": ["docs/**"]}})
+    made = Repo(tmp_path, GO_FILES, config)
+    answer = _gate(made, [*rows, ("CI: docs", "success")])
+    if unproven is None:
+        assert answer, answer
+    else:
+        assert answer == unproven, answer
+
+
+@needs_ts
+@pytest.mark.parametrize("extra", [
+    {"web/src/env.d.ts": 'export {};\ndeclare global { interface Window { appVersion: string } }\n'},
+    {"web/tsconfig.json": '{"compilerOptions":{"baseUrl":".","jsx":"preserve","paths":{"@/*":["./src/*"]}}}',
+     "web/src/P.tsx": 'declare const Popover: any;\nexport const P = () => <Popover global open />;\n'},
+    {"web/src/a.module.css": ".a { color: red; }\n",
+     "web/src/a.module.css.d.ts": "declare const s: {a: string};\nexport default s;\n",
+     "web/src/b.ts": 'import s from "./a.module.css";\nexport const c = s.a;\n'},
+], ids=["global-declaration", "jsx-attribute", "typed-css-module"])
+def test_a_file_in_the_roots_that_names_the_global_object_only_as_a_name_stays_narrow(
+        tmp_path: Path, extra: dict[str, str]) -> None:
+    made = _browser_repo(tmp_path, extra)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
+
+
+@needs_ts
+def test_a_manual_mock_reaches_every_spec_or_runs_whole(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {
+        "web/src/__mocks__/value.ts": "export const value = 99;\n",
+        GLOB_SPEC: ('declare const jest: any;\njest.mock("../src/value");\n'
+                    'import {value} from "../src/value";\nexport const v = value;\n'),
+        "web/specs/page.spec.ts": 'import {value} from "../src/__mocks__/value";\nexport const v = value;\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/__mocks__/value.ts": "export const value = 100;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or GLOB_SPEC in answer["tests"], answer
+
+
+@needs_ts
+def test_a_folder_import_reaches_the_javascript_file_node_would_load(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {
+        "web/src/dir/index.ts": "export const d = 1;\n",
+        "web/src/dir.js": "module.exports = {d: 2};\n",
+        GLOB_SPEC: 'import {d} from "../src/dir";\nexport const v = d;\n',
+        "web/specs/page.spec.ts": 'import "../src/dir.js";\nexport const url = "/";\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/dir.js": "module.exports = {d: 3};\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or GLOB_SPEC in answer["tests"], answer
+
+
+@needs_go
+def test_a_module_that_vendors_its_dependencies_is_read_from_the_vendor_folder(tmp_path: Path) -> None:
+    files = {**GO_FILES,
+             "server/go.mod": "module example-app\n\ngo 1.21\n\nrequire example.com/dep v0.0.0\n",
+             "server/vendor/modules.txt": "# example.com/dep v0.0.0\n## explicit\nexample.com/dep\n",
+             "server/vendor/example.com/dep/dep.go": "package dep\nconst D = 3\n",
+             "server/leaf/leaf.go": 'package leaf\nimport "example.com/dep"\nconst V = dep.D\n'}
+    made = Repo(tmp_path, files, _go_config())
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/shared/shared.go": "package shared\nconst S = 3\n"})
+    answer = made.answer("go", base)
+    assert not answer["whole"] and "./user" in answer["tests"], answer
