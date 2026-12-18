@@ -124,7 +124,10 @@ class Selection:
         if not mapped:
             return None, None
         # A data path may also be an embed or a direct import.
-        return graph.reached(mapped), None
+        if reached := graph.reached(mapped):
+            return reached, None
+        # A source no test imports, such as an app entry point, is still unmapped.
+        return None, f"no {kind} test imports {path}"
 
     def suite(self, kind: str) -> Answer:
         config = getattr(self.config, kind)
@@ -224,7 +227,8 @@ class Selection:
                         direct.add(part.name)
                     for kind in part.inputs.keys() & impacts.keys():
                         picks, reason = impacts[kind]
-                        if picks and any(matches(pick, part.inputs[kind]) for pick in picks):
+                        if picks and any(select_go.package_matches(pick, part.inputs[kind]) if kind == "go"
+                                         else matches(pick, part.inputs[kind]) for pick in picks):
                             direct.add(part.name)
                         elif reason and (self.whole_for(kind, path) or reason.startswith("TypeScript global inputs")):
                             direct.add(part.name)
@@ -258,7 +262,10 @@ def _whole(root: Path, base: str | None) -> str | None:
         return f"whole run for {event}"
     if os.getenv("GITHUB_REF") == "refs/heads/main":
         return "whole run on main"
-    if ci_proof.whole_requested(git(root, "log", "-1", "--format=%B")):
+    # In a pull request's merge checkout the request is on the pull request head, a later parent.
+    commits = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    if any(ci_proof.whole_requested(git(root, "log", "-1", "--format=%B", "--end-of-options", sha))
+           for sha in commits[:1] + commits[2:]):
         return "the commit requests whole suites"
     if not base:
         return "no change base was supplied"

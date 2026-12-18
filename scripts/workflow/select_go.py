@@ -21,6 +21,11 @@ def setup(path: str, config: dict) -> bool:
             or matches(path, config.get("whole", [])))
 
 
+def package_matches(package: str, globs: list[str]) -> bool:
+    # Like Go's `./internal/...`, `./internal/**` covers `./internal` itself and `./**` covers `.`.
+    return matches(package, globs) or matches(package.rstrip("/") + "/", globs)
+
+
 def graph(root: Path, config: dict, files: set[str]) -> Graph:
     module = inside(root, config["module"])
     if not inside(module, "go.mod").is_file():

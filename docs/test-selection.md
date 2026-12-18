@@ -15,7 +15,10 @@ shipline select data HEAD^1
 These commands return one JSON object with `whole`, `tests`, `total` and `reasons`. Run the
 regular whole suite when `whole` is true. Otherwise pass the selected entries to its runner.
 An empty selection with `whole: false` needs no tests. Main, manual workflows, unreadable
-graphs, and changes the selector cannot place run whole. An unavailable inventory can
+graphs, and changes the selector cannot place run whole. A source that no test imports, such as
+an app entry point the browser specs reach only through the running app, also runs whole. So
+does a commit whose message has the line `Workflow-Whole-Suites: true`; in a pull request's
+merge checkout, the pull request head's message counts as well. An unavailable inventory can
 produce a total of zero with `whole: true`.
 
 ### Go
@@ -73,7 +76,7 @@ result checks stay outside the matrix. A job or shard can name any of these inpu
 | Key | Input |
 | --- | --- |
 | `paths` | Checkout path globs. A changed path or a mapped data reader can match. |
-| `go` | Globs over affected, module-relative Go package arguments such as `./internal/**`. |
+| `go` | Globs over affected, module-relative Go package arguments such as `./internal/**`. As with Go's `./internal/...`, it also covers `./internal` itself, and `./**` covers the root package `.`. |
 | `ts` | Globs over affected, checkout-relative spec paths. |
 | `jobs` | Other configured job names. If any shard of a named job is selected, this input is reached. |
 
