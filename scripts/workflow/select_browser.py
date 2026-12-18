@@ -1048,13 +1048,13 @@ class Pattern:
 def pattern(text: str) -> Pattern:
     parts = []
     for segment in _segments(text):
-        if segment in ("*", "**") or segment.startswith("[...") or (
+        if segment in ("*", "**", "$") or segment.startswith("[...") or (
             segment.startswith(":") and segment.endswith(("*", "+"))
         ):
             parts.append(("splat", segment))
         elif segment.startswith(":") and segment.endswith("?"):
             parts.append(("optional", segment))
-        elif segment.startswith(":") or (segment.startswith("[") and segment.endswith("]")):
+        elif segment.startswith((":", "$")) or (segment.startswith("[") and segment.endswith("]")):
             parts.append(("param", segment))
         else:
             parts.append(("text", segment.lower()))
@@ -1069,7 +1069,7 @@ def _segment_pattern(segment: str) -> re.Pattern[str]:
 def _fits(segment: str, kind: str, text: str) -> bool:
     if kind in ("param", "optional"):
         return True
-    if segment.startswith(":") or segment.startswith("["):
+    if segment.startswith((":", "[", "$")):
         return True
     if "\0" not in segment:
         return segment.lower() == text
@@ -2242,8 +2242,13 @@ class Selector:
             return picks, text
         if picks:
             return picks, f"may be loaded where an import is unknown ({unknown_reason})"
+        if path not in self.files:
+            return set(), "deleted"
         if not inside:
             return None, f"{path}: outside the application, the specs and the server, and loaded by no spec"
+        if not project.app(path):
+            return None, (f"{path}: no spec imports it, and the runner may load it by configuration; "
+                          "name it under whole or ignore")
         if path.endswith(CODE):
             return set(), "no page or spec loads it"
         return None, f"{path}: no module imports it, and a page may fetch it by its address"
@@ -2330,7 +2335,8 @@ class _Runner:
                 continue
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
-            if dotted and token.value in NAVIGATION and following is not None and _is(following, "("):
+            if dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
+                    and not self.local(module, index - 2, scope):
                 spans = module.arguments(index + 1)
                 if spans:
                     value = project.value(module, *spans[0], project.scope_at(module, index, scope))
@@ -2342,6 +2348,23 @@ class _Runner:
                                      _is(tokens[index - 1], "{", ",")):
                 self.reference(module, index, scope, depth)
             index += 1
+
+    def local(self, module: Module, index: int, scope: Scope) -> bool:
+        """Whether the name at `index` is the repository's own helpers, such as `helpers` in
+        `helpers.visit(page, "/x")`, and not a browser page."""
+        tokens = module.tokens
+        if index < 0 or tokens[index].kind != "name" or (index > 0 and _is(tokens[index - 1], ".", "?.")):
+            return False
+        project = self.project
+        found = project.find(module, tokens[index].value, project.scope_at(module, index, scope))
+        if found is None:
+            return False
+        if found[0] == "namespace":
+            return True
+        if found[0] != "decl":
+            return False
+        thing = project.declared(found[1], found[2], found[3], 0)
+        return thing is not None and thing[0] in ("object", "class", "function")
 
     def reference(self, module: Module, index: int, scope: Scope, depth: int) -> None:
         project = self.project
@@ -2423,6 +2446,10 @@ def select(root: Path, config: dict | None, changed: set[str], *, files: set[str
     except RecursionError:
         return {"whole": True, "tests": [], "total": len(selector.specs),
                 "reasons": ["the sources nest too deeply to read"]}
+    except (IndexError, KeyError, ValueError, TypeError, AttributeError):
+        # A source shape the reader does not expect: no narrower run is proven.
+        return {"whole": True, "tests": [], "total": len(selector.specs),
+                "reasons": ["the selector could not read the sources"]}
 
 
 def _listed(path: Path) -> set[str]:

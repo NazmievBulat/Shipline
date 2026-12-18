@@ -230,6 +230,15 @@ def test_the_reasons_name_what_held_each_change(tmp_path: Path) -> None:
         "web/src/NavBar.tsx: held by the application shell; 4 specs",
         "web/src/pages/Profile.tsx: held by route /profile; 1 spec",
     ]
+    answer = _select(root, "web/e2e/helpers.ts", "web/e2e/home.spec.ts", "web/src/components/Button.tsx",
+                     "web/src/locales/en/results.json", "web/src/components/Unused.test.ts")
+    assert answer["reasons"] == [
+        "web/e2e/helpers.ts: held by the specs that import it; 2 specs",
+        "web/e2e/home.spec.ts: a spec; 1 spec",
+        "web/src/components/Button.tsx: held by route /, page /design/buttons.html; 2 specs",
+        "web/src/components/Unused.test.ts: no page or spec loads it; 0 specs",
+        "web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs",
+    ]
 
 
 def test_the_command_line_reads_the_change_from_git(tmp_path: Path) -> None:
@@ -284,3 +293,211 @@ def test_an_unreadable_source_names_its_line() -> None:
     with pytest.raises(select_browser.Unreadable) as refused:
         select_browser.tokenize("const a = 1;\nconst b = 'open\n", jsx=False)
     assert refused.value.line == 2
+
+
+_JSX_ROUTER = '''import {Route, Routes} from "react-router-dom";
+import {Layout} from "./Layout";
+import {Home} from "./pages/Home";
+import {Settings} from "./pages/Settings";
+import {Profile} from "./pages/Profile";
+import {About} from "./pages/About";
+import {NotFound} from "./NotFound";
+import {Routes as Paths} from "./routes";
+
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/" element={<Home />} />
+      <Route element={<Layout />}>
+        <Route path={Paths.Settings} element={<Settings />}>
+          <Route path="profile" element={<Profile />} />
+        </Route>
+      </Route>
+      <Route path="/about" element={<About />} />
+      <Route path="*" element={<NotFound />} />
+    </Routes>
+  );
+}
+'''
+
+
+def _jsx_app(tmp_path: Path, extra: dict[str, str] | None = None) -> Path:
+    return _app(tmp_path, {
+        "web/src/router.tsx": _JSX_ROUTER,
+        "web/src/routes.ts": 'export enum Routes {\n  Home = "/",\n  Settings = "/settings",\n}\n',
+        "web/src/Layout.tsx": 'export function Layout() {\n  return <div className="layout" />;\n}\n',
+        "web/src/NotFound.tsx": "export function NotFound() {\n  return <p>Nothing here</p>;\n}\n",
+        **(extra or {}),
+    })
+
+
+def test_a_jsx_router_with_a_layout_nested_paths_and_a_catch_all(tmp_path: Path) -> None:
+    root = _jsx_app(tmp_path, {"web/e2e/profile.spec.ts": (
+        'import {test} from "@playwright/test";\n'
+        'test("profile", async ({page}) => {\n'
+        '  await page.goto("/settings/profile");\n'
+        "});\n"
+    )})
+
+    # The layout wraps /settings and /settings/profile, so it reaches both specs that start there.
+    assert _picked(root, "web/src/Layout.tsx") == ["web/e2e/profile.spec.ts", "web/e2e/settings.spec.ts"]
+    assert _picked(root, "web/src/pages/Profile.tsx") == ["web/e2e/profile.spec.ts"]
+    # The catch-all stands only for addresses no other route takes. This router has no results
+    # and no /profile, so the specs that go there, or whose screens link there, reach it: the
+    # profile screen renders inside the settings screen, whose link goes to /profile.
+    assert _picked(root, "web/src/NotFound.tsx") == sorted(APPLICATION + ["web/e2e/profile.spec.ts"])
+    reasons = _select(root, "web/src/pages/Profile.tsx")["reasons"]
+    assert reasons == ["web/src/pages/Profile.tsx: held by route /settings/profile; 1 spec"]
+
+
+def test_page_objects_fixtures_loops_and_namespace_helpers_are_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/pages.ts": (
+            'import type {Page} from "@playwright/test";\n'
+            "export class AboutPage {\n"
+            "  constructor(private readonly page: Page) {}\n"
+            "  async open() {\n"
+            '    await this.page.goto("/about");\n'
+            "  }\n"
+            "}\n"
+        ),
+        "web/e2e/fixtures.ts": (
+            'import {test as base} from "@playwright/test";\n'
+            "export const test = base.extend({\n"
+            "  page: async ({page}, use) => {\n"
+            '    await page.goto("/settings");\n'
+            "    await use(page);\n"
+            "  },\n"
+            "});\n"
+        ),
+        "web/e2e/about.spec.ts": (
+            'import {test} from "@playwright/test";\n'
+            'import {AboutPage} from "./pages";\n'
+            'test("about", async ({page}) => {\n'
+            "  await new AboutPage(page).open();\n"
+            "});\n"
+        ),
+        "web/e2e/fixture.spec.ts": (
+            'import {test} from "./fixtures";\n'
+            'test("settings first", async ({page}) => {\n'
+            '  await page.getByRole("link").click();\n'
+            "});\n"
+        ),
+        "web/e2e/loop.spec.ts": (
+            'import {test} from "@playwright/test";\n'
+            'for (const where of ["/profile", "/about"] as const) {\n'
+            "  test(where, async ({page}) => {\n"
+            "    await page.goto(where);\n"
+            "  });\n"
+            "}\n"
+        ),
+        "web/e2e/namespace.spec.ts": (
+            'import {test} from "@playwright/test";\n'
+            'import * as helpers from "./helpers";\n'
+            'test("profile through a namespace", async ({page}) => {\n'
+            '  await helpers.visit(page, "/profile");\n'
+            "});\n"
+        ),
+    })
+
+    # /profile is reached from /settings, by a loop's address and through a namespace import.
+    assert _picked(root, "web/src/pages/Profile.tsx") == [
+        "web/e2e/fixture.spec.ts", "web/e2e/loop.spec.ts", "web/e2e/namespace.spec.ts", "web/e2e/settings.spec.ts"]
+    assert "web/e2e/about.spec.ts" not in _picked(root, "web/src/pages/Profile.tsx")
+    assert _select(root, "web/src/pages/Profile.tsx")["reasons"] == [
+        "web/src/pages/Profile.tsx: held by route /profile; 4 specs"]
+    assert _picked(root, "web/e2e/pages.ts") == ["web/e2e/about.spec.ts"]
+
+
+def test_aliases_and_a_default_argument_resolve(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/start.ts": (
+            'import {paths} from "@/paths";\n'
+            "export async function start(page: any, where = paths.settings()) {\n"
+            "  await page.goto(where);\n"
+            "}\n"
+        ),
+        "web/e2e/start.spec.ts": (
+            'import {test} from "@playwright/test";\n'
+            'import {start} from "./start";\n'
+            'test("start", async ({page}) => {\n'
+            "  await start(page);\n"
+            "});\n"
+        ),
+    })
+    config = {**CONFIG, "aliases": {"@/": "web/src/"}}
+
+    assert _picked(root, "web/src/pages/Profile.tsx", config=config) == [
+        "web/e2e/settings.spec.ts", "web/e2e/start.spec.ts"]
+    # Without the alias the import names no tracked file, and the selector cannot place a spec.
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer["tests"] == ["web/e2e/settings.spec.ts", "web/e2e/start.spec.ts"]
+    assert "web/e2e/start.ts:3: a goto destination cannot be resolved; web/e2e/start.spec.ts runs for every change" \
+        in answer["reasons"]
+
+
+def test_an_import_that_names_no_tracked_file_keeps_a_route_open(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/pages/Profile.tsx": (
+        'import {generated} from "./generated";\n'
+        "export function Profile() {\n"
+        "  return <p>{generated}</p>;\n"
+        "}\n"
+    ), "web/src/pages/Draft.tsx": "export const draft = 1;\n"})
+
+    # A file no page imports may still be the one the missing import stands for.
+    answer = _select(root, "web/src/pages/Draft.tsx")
+    assert answer["tests"] == ["web/e2e/settings.spec.ts"]
+    assert answer["reasons"] == [
+        "web/src/pages/Draft.tsx: may be loaded where an import is unknown "
+        "(web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec"]
+
+
+def test_an_unreadable_router_gives_whole_with_its_line(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/router.tsx": (
+        'import {createBrowserRouter} from "react-router-dom";\n'
+        "export const router = createBrowserRouter([\n"
+        "  {path: location.hash, element: null},\n"
+        "]);\n"
+    )})
+
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/router.tsx:3: a route path cannot be read"]
+
+
+def test_a_spec_side_file_no_spec_imports_gives_whole(tmp_path: Path) -> None:
+    # Playwright loads its global setup by configuration, not by an import of any spec.
+    root = _app(tmp_path, {"web/e2e/global-setup.ts": "export default async function setup() {}\n"})
+
+    answer = _select(root, "web/e2e/global-setup.ts")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/e2e/global-setup.ts: no spec imports it, and the runner may load it "
+                                 "by configuration; name it under whole or ignore"]
+    # A file the change deletes is loaded by nothing at the head: the files that loaded it
+    # changed too.
+    answer = _select(root, "web/e2e/old-helpers.ts", "docs/removed.md")
+    assert not answer["whole"] and answer["tests"] == [], answer
+    assert answer["reasons"] == ["docs/removed.md: deleted; 0 specs", "web/e2e/old-helpers.ts: deleted; 0 specs"]
+
+
+def test_dollar_segments_are_parameters(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    table = {**{key: value for key, value in CONFIG.items() if key != "router"},
+             "routes": {"/results/$id": "web/src/pages/Results.tsx", "/settings": "web/src/pages/Settings.tsx",
+                        "/profile": "web/src/pages/Profile.tsx"}}
+    (root / "web/src/router.tsx").write_text("export const router = null;\n")
+
+    assert _picked(root, "web/src/components/Chart.tsx", config=table) == [
+        "web/e2e/helper.spec.ts", "web/e2e/results.spec.ts"]
+
+
+def test_an_unexpected_reader_error_gives_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _app(tmp_path)
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise KeyError("unexpected")
+
+    monkeypatch.setattr(select_browser.Selector, "reach", broken)
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer == {"whole": True, "tests": [], "total": 5,
+                      "reasons": ["the selector could not read the sources"]}

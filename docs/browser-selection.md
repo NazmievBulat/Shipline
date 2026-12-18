@@ -1,0 +1,162 @@
+# Browser spec selection
+
+Browser specs (Playwright, Cypress and the like) do not import the application: they open
+addresses. An import graph from the spec files says almost nothing about which screens a spec
+tests, so a pull request that changes one screen would run every spec. `shipline select browser`
+reads, without running anything of the repository's, where each spec starts and where the
+application can take it from there, and runs only the specs that can reach what changed.
+
+```sh
+shipline select browser HEAD^1
+shipline select browser origin/main --files-from changed.txt
+```
+
+It compares the checkout with the base, or reads the changed files from `--files-from` (one
+checkout path per line, or separated by NUL bytes), and prints one JSON object:
+
+```json
+{"whole": false, "tests": ["web/e2e/results.spec.ts"], "total": 63,
+ "reasons": ["web/src/pages/Results.tsx: held by route /results/:id; 1 spec"]}
+```
+
+Run the whole browser suite when `whole` is true. Otherwise pass `tests` to the suite's runner;
+an empty list with `whole: false` needs no browser specs. To use it as the browser suite's
+selection, set `cloud_pre_push.suites.browser.select` (or `commands.browser_tests_for_changes`)
+to `shipline select browser`.
+
+## Settings
+
+The `browser` key of `shipline.json`:
+
+```json
+"browser": {
+  "specs": ["web/e2e"],
+  "tests": ["web/e2e/**/*.spec.ts"],
+  "sources": ["web/src", "web/design", "web/index.html"],
+  "shell": "web/index.html",
+  "router": "web/src/router.tsx",
+  "routes": {"/reports/*": "web/src/reports/index.tsx"},
+  "pages": {"/design/*.html": "web/design/*.html"},
+  "aliases": {"@/": "web/src/"},
+  "whole": ["web/playwright.config.ts", "web/e2e/global-setup.ts"],
+  "ignore": ["docs/**", "**/*.md"],
+  "texts": {"files": "web/src/locales/*/{namespace}.json", "calls": ["useTranslation"], "default": "common"},
+  "server": {"paths": ["server/**"], "command": "tools/shipline/server-specs"}
+}
+```
+
+| Key | What it names |
+| --- | --- |
+| `specs` | The folders of the specs and their helpers. Required. |
+| `tests` | Globs of the spec files under `specs`. By default `*.spec` and `*.test` files of TypeScript and JavaScript, and Cypress's `*.cy` files. `total` counts them. |
+| `sources` | The application's folders and files. Required. A file here that no page loads selects nothing (a unit test, say). |
+| `shell` | The application's entry: its `index.html` or main module. Every route runs inside it. |
+| `router` | The file that declares the routes. Shipline reads `path` and `index` keys of route objects (`{path: "/x", element: <X />}`, `lazy: () => import("./X")`, `children`) and `<Route path=... element=...>` elements, with nested paths joined and layout routes passed on to their children. A path may be a string, a constant or an enum member. |
+| `routes` | A route table, address pattern to entry module, beside the router or instead of it (file-based routing, a router Shipline cannot read). |
+| `pages` | Standalone entry pages: address to entry file. One `*` in both stands for the same text, so `"/design/*.html": "web/design/*.html"` names every design page. An HTML entry loads its scripts, styles and inline module imports. |
+| `aliases` | Import prefixes and the checkout paths they stand for, such as `@/` for `web/src/`, or a workspace package's name for its entry. Other bare imports are packages. |
+| `whole` | Globs of global setup: a change to one runs the whole suite. |
+| `ignore` | Globs of files that no spec can depend on. A change to one selects nothing. |
+| `texts` | Namespaced texts: `files` is a path pattern holding `{namespace}` once; `calls` are the functions whose first argument names a namespace (a string or a list of strings); `default` is the namespace of a call without one. |
+| `server` | `paths` are the server's globs. With `command`, a changed server file adds the specs the command names; without it, the whole suite runs. |
+
+Address patterns use `:name` for one segment, `:name?` for an optional one, `$name` and
+`[name]` likewise, and `*`, `**`, `$`, `:name*` or `[...name]` for the rest of the address.
+Path globs follow the rules of `hot_paths`.
+
+The server command is run from the checkout as `<command> <base> --files-from <file>`, the file
+listing the changed server files, and answers the same JSON shape. Its `tests` must be spec
+files; `whole: true`, a failure, or anything else that cannot be read runs the whole suite.
+
+## Where a spec starts
+
+Shipline follows the code that runs for a spec: the spec file, and every helper module it
+imports from outside `sources`. Each `goto(...)` or `visit(...)` call there is a start. Its
+address is resolved through the spec's own imports:
+
+- a string: `page.goto("/settings")`;
+- a template, each `${...}` part being one path segment: `` page.goto(`/results/${id}`) ``;
+- a constant, an enum member, or a `for (const where of [...])` over a list of addresses;
+- a call of a path builder: `page.goto(paths.results(id))`, where `paths.results` returns an
+  address, in the application or in the helpers;
+- a helper that ends in a `goto` of one of those: `open(page, id)` whose body calls
+  `page.goto(paths.results(id))`, or `visit(page, "/settings")` whose body calls
+  `page.goto(url)`. Helpers are followed through default arguments, namespace imports
+  (`helpers.visit(...)`), page objects (`new AboutPage(page).open()`) and fixtures
+  (`test.extend({page: async ({page}, use) => { await page.goto("/") ... }})`).
+
+An origin, a query and a fragment are ignored: `http://example-app.localhost/results/7?tab=x`
+starts on `/results/:id`. A destination that still cannot be resolved, such as
+`page.goto(process.env.TARGET)`, makes that one spec run for every change, and a reason names
+the file and line of the `goto`.
+
+## Where a spec can go
+
+Clicks do not navigate anywhere: links do. From each route a spec starts on, Shipline adds the
+routes whose address or path builder the route's modules reference: a `<Link to="/profile">`,
+`navigate(paths.settings())`, `href="/about"`. The application shell's references count for
+every route, since every screen shows it. And so on, transitively, from each route reached.
+
+- An address matches every route it can stand for. A catch-all route (`*`) stands only for an
+  address no other route takes, such as a link to a route the router lacks.
+- The router file's own paths are not references; the router's redirects
+  (`<Navigate to="/x" />`) are references of their route.
+- A path builder's own text is not a reference: `paths.ts`, imported by a screen for one
+  builder, does not make that screen reach every address it defines.
+- A standalone page is reached only by a spec that names its address, and its own links are
+  not followed: a spec that opens only standalone pages never runs for a file only the
+  application loads.
+
+## What a change selects
+
+A spec loads its own import closure, the closure of each route it can reach together with the
+shell's, and the closure of each standalone page it opens. A changed file selects the specs that
+load it:
+
+- A screen selects the specs that start on its route or can navigate there.
+- A file only the shell loads selects every spec of the application, and never a spec that only
+  opens a standalone page that does not load it.
+- A spec selects itself; a helper selects the specs that import it.
+- A text file matching `texts.files` selects the specs that load a module using its namespace,
+  even when one global module imports every text file. A namespace no module uses runs the
+  whole suite.
+- A server file selects what the server command names, or else the whole suite.
+- A deleted file selects nothing: whatever loaded it changed too.
+- `shipline.json`, a CI workflow, a `whole` file, a file outside `sources`, `specs` and
+  `server` that no spec loads, a file under `specs` that no spec imports (it may be global
+  setup), a non-code file under `sources` that no module imports (a page may fetch it by its
+  address) and a router or page that cannot be read run the whole suite.
+
+An import Shipline cannot follow, such as a computed `import(name)`, a missing file or a
+`.vue` or `.svelte` component, keeps that closure open: every file of `sources` may be in it.
+A changed source file that no closure holds then selects the specs whose closures are open.
+
+## Reading the reasons
+
+Each changed file gets one reason, in the file's order, followed by one for each spec that runs
+for every change:
+
+| Reason | Meaning |
+| --- | --- |
+| `web/src/pages/Results.tsx: held by route /results/:id; 3 specs` | The route's closure holds the file, and 3 specs can reach that route. |
+| `web/src/NavBar.tsx: held by the application shell; 14 specs` | Only the shell holds it: every spec of the application runs. |
+| `web/src/components/Button.tsx: held by route /, page /design/buttons.html; 2 specs` | Several routes and pages hold it. |
+| `web/e2e/helpers.ts: held by the specs that import it; 2 specs` | A helper. |
+| `web/e2e/home.spec.ts: a spec; 1 spec` | The spec itself. |
+| `web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs` | Selected by its namespace. |
+| `web/src/pages/Draft.tsx: may be loaded where an import is unknown (web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec` | An open closure. Make the import followable (an alias, a tracked file) to narrow it. |
+| `web/src/components/Unused.test.ts: no page or spec loads it; 0 specs` | No spec can reach it. |
+| `server/results/handler.go: server change, by the server command; 1 spec` | The server command's answer. |
+| `web/e2e/broken.spec.ts:4: a goto destination cannot be resolved; web/e2e/broken.spec.ts runs for every change` | Make that address resolvable to narrow the spec. |
+
+With `whole: true`, the one reason names the file and why it cannot be placed, such as
+`web/playwright.config.ts: global setup of the browser suite` or
+`web/src/router.tsx:3: a route path cannot be read`.
+
+## Limits
+
+Shipline reads code; it does not run it. Navigation to an address the application computes at
+run time (`navigate(location.state.from)`, `window.location.href = next`) is not followed, nor
+are addresses read from data files. Text calls are found by name only. Check a selection over
+the repository's history with `shipline select backtest`, which replays the last merged pull
+requests and reports any spec that failed on the default branch and would have been left out.
