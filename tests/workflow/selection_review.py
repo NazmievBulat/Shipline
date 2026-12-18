@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from workflow.test_break_134 import SCRIPTS, TS_FILES, WHOLE_REQUEST, Repo, _go_config, go_repo, needs_go
+from workflow.selection_break_134 import SCRIPTS, TS_FILES, WHOLE_REQUEST, Repo, _go_config, go_repo, needs_go
 
 needs_ts = pytest.mark.skipif(not __import__("shutil").which("tsc"), reason="TypeScript is not installed")
 sys.path.insert(0, str(SCRIPTS))
