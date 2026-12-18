@@ -839,6 +839,9 @@ RAISE_STEP = 2
 # A session that showed life and whose pull request has not changed this long is stalled.
 STALLED_SECONDS = {"review": 60 * 60, "worker": 90 * 60}
 CEILING = "cloud-ceiling.json"
+# The room `review_program` auto reads for reviews while the worker program is not `auto`: the
+# same measure, kept apart from the ceiling the pick reads for builds.
+REVIEW_CEILING = "cloud-review-ceiling.json"
 # Launches older than this are no longer needed to judge a rise.
 LAUNCHES_KEPT_SECONDS = 2 * HOUR
 # The description's first line once a ticket left the cloud, and how it begins.
@@ -917,6 +920,7 @@ TIMES = (
     "changed_at",
     "round_at",
     "queue_noted",
+    "review_queue_noted",
 )
 
 
@@ -961,12 +965,17 @@ def _whole(value: object) -> int | None:
 
 
 def update_ceiling(
-    state: object, flights: list[tuple[str, dict[str, object], bool]], setting: int, now: int
+    state: object,
+    flights: list[tuple[str, dict[str, object], bool]],
+    setting: int,
+    now: int,
+    noted: str = "queue_noted",
 ) -> dict[str, object]:
     """The ceiling after this look at each record, its name and whether it is in flight. A launch
     that shows no life 20 minutes after it started sets the ceiling to the others in flight, never
     below 1, once. While the cloud is full by the ceiling and every launch of the last hour
-    showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting."""
+    showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting. `noted`
+    is the record's key for that once: each measure keeps its own."""
     kept = state if isinstance(state, dict) else {}
     setting = max(1, setting)
     most = 2 * setting
@@ -1002,11 +1011,11 @@ def update_ceiling(
     }
     flying = [record for _, record, flight in flights if flight]
     queued = [record for record in flying if waiting(record, now)]
-    if any(not record.get("queue_noted") for record in queued):
+    if any(not record.get(noted) for record in queued):
         ceiling = min(ceiling, max(1, len(flying) - len(queued)))
         changed = now
         for record in queued:
-            record.setdefault("queue_noted", now)
+            record.setdefault(noted, now)
     else:
         recent = [
             launch for launch in launches.values() if now - int(launch["started_at"] or 0) < HOUR
@@ -1166,11 +1175,29 @@ def _flights_now(notes: Path, pulls: dict[str, dict[str, object]]) -> int:
     return count
 
 
-def _ceiling_state(notes: Path) -> object:
+def _ceiling_state(notes: Path, name: str = CEILING) -> object:
     try:
-        return json.loads((notes / CEILING).read_text())
+        return json.loads((notes / name).read_text())
     except OSError, ValueError:
         return {}
+
+
+def _review_ceiling_state(notes: Path) -> object:
+    """The ceiling a review's route and room read: the one the worker program `auto` measures,
+    or else the review room's own measure while `review_program` is auto."""
+    state = _ceiling_state(notes)
+    if isinstance(state, dict) and state.get("program") == "auto":
+        return state
+    if (notes / REVIEW_CEILING).exists():
+        return _ceiling_state(notes, REVIEW_CEILING)
+    return state
+
+
+def _drop_review_ceiling(notes: Path) -> None:
+    try:
+        (notes / REVIEW_CEILING).unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _rounds(number: str) -> list[tuple[int, str]]:
@@ -1420,6 +1447,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     if program != "auto" and config.review_program != "auto":
         # Only `auto` measures the cloud's room. A cloud reviewer it started still has its round
         # noted and ends, and a ceiling it kept is no longer shown.
+        _drop_review_ceiling(notes)
         for path in _records(notes):
             try:
                 record = json.loads(path.read_text())
@@ -1471,8 +1499,15 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             failed = 1
     kept = _ceiling_state(notes)
     # Only the worker program `auto` measures the ceiling. Under another, the pick reads it for
-    # builds as it was left, whatever `review_program` routes to the cloud.
-    state = update_ceiling(kept, flights, config.cloud_sessions, now) if program == "auto" else {}
+    # builds as it was left, and `review_program` auto measures the same cloud for reviews apart,
+    # from where `auto` left it, with its own queue mark.
+    if program == "auto":
+        state = update_ceiling(kept, flights, config.cloud_sessions, now)
+    else:
+        review = _ceiling_state(notes, REVIEW_CEILING)
+        if not (notes / REVIEW_CEILING).exists() and isinstance(kept, dict) and kept.get("program") == "auto":
+            review = kept
+        state = update_ceiling(review, flights, config.cloud_sessions, now, "review_queue_noted")
     for path, record, pull in looked:
         try:
             _write(path, record)
@@ -1502,14 +1537,16 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print(f"{path.name}: cannot move it: {error}", file=sys.stderr)
             failed = 1
+    state["in_flight"] = _flights_now(notes, pulls)
+    notes.mkdir(parents=True, exist_ok=True)
     if program != "auto":
+        _write(notes / REVIEW_CEILING, {**state, "program": program})
         if isinstance(kept, dict) and kept and kept.get("program") != program:
             _write(notes / CEILING, {**kept, "program": program})
         return failed
-    state["in_flight"] = _flights_now(notes, pulls)
     state["program"] = "auto"
-    notes.mkdir(parents=True, exist_ok=True)
     _write(notes / CEILING, state)
+    _drop_review_ceiling(notes)
     return failed
 
 
@@ -1603,7 +1640,10 @@ def main() -> int:
                 parser.error("the worker program is required")
             return _watch_room(notes, snapshot, args.url)
         pulls = json.loads(snapshot.read_text())
-        free = room(_ceiling_state(notes), _flights_now(notes, pulls), config.cloud_sessions)
+        # A review reads the room measured for reviews; a build the ceiling the pick reads.
+        reviewing = args.command == "room" or args.more[:1] == ["review"]
+        state = _review_ceiling_state(notes) if reviewing else _ceiling_state(notes)
+        free = room(state, _flights_now(notes, pulls), config.cloud_sessions)
         if args.command == "room":
             print(free)
             return 0

@@ -1801,3 +1801,135 @@ def test_review_program_leaves_the_ceiling_of_other_worker_programs_alone(
     state = json.loads((notes / "cloud-ceiling.json").read_text())
     assert state == {**kept, "program": program}
     assert cloud.places(notes) == ""
+
+
+def _refused_cloud(workflow: Workflow, notes: Path) -> dict[int, dict[str, object]]:
+    """`cloud_sessions` 2: cloud reviewer 9 came to life and runs, and cloud reviewer 8 was
+    launched 20 minutes ago and never came to life. The cloud is full."""
+    pulls: dict[int, dict[str, object]] = {}
+    for number, started, life in ((9, _NOW - 10 * _MINUTE, _NOW - 9 * _MINUTE),
+                                  (8, _NOW - 20 * _MINUTE, None)):
+        head = workflow.add_pull_request(number, draft=False)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = life
+        _keep(notes, number, _reviewer(started, **more))
+        pulls[number] = _pull(draft=False, head=head)
+    pulls[7] = _pull(draft=False, head=workflow.add_pull_request(7, draft=False))
+    return pulls
+
+
+def _review_room(workflow: Workflow, snapshot: Path) -> tuple[str, str]:
+    """What the tick's `review_route` reads: the route of a review, then the room."""
+    env = {"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"}
+    routed = workflow.run_python(
+        "cloud_workers.py", "route", str(workflow.repo), str(snapshot), "7", "review", "0", "0",
+        "0", "0", "-", env=env,
+    )
+    room = workflow.run_python("cloud_workers.py", "room", str(workflow.repo), str(snapshot), env=env)
+    assert routed.returncode == room.returncode == 0, routed.stderr + room.stderr
+    return routed.stdout.strip(), room.stdout.strip()
+
+
+@pytest.mark.parametrize("program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_measures_the_review_room_whatever_the_worker_program(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """Done means 2 holds under every worker program: a cloud that refused a reviewer has no room
+    for the next review, in the route and in the room `review_route` reads. Only the worker
+    program `auto` writes the ceiling the pick reads for builds."""
+    _automatic_review(workflow, cloud_sessions=2)
+    snapshot = _snapshot(workflow, _refused_cloud(workflow, notes))
+
+    watched = _watch(workflow, snapshot, _NOW, program)
+
+    assert watched[0] == 0, watched
+    assert not (notes / "cloud-8").exists(), "the reviewer with no life was not moved"
+    assert _review_room(workflow, snapshot) == ("claude", "0")
+    assert (notes / "cloud-ceiling.json").exists() == (program == "auto")
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_review_room_leaves_the_builds_queue_mark(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """The review room's own measurement marks a waiting launch under its own name: when the
+    worker program becomes `auto`, its ceiling still drops for that launch once."""
+    _automatic_review(workflow, cloud_sessions=4)
+    pulls = {}
+    for number, minutes, life in ((7, 25, None), (8, 10, 9), (9, 5, 4)):
+        head = workflow.add_pull_request(number)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = _NOW - life * _MINUTE
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, **more))
+        pulls[number] = _pull(head=head)
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, program)[0] == 0
+    assert "queue_noted" not in json.loads((notes / "cloud-7").read_text())
+    assert _review_room(workflow, snapshot)[1] == "0"
+    assert not (notes / "cloud-ceiling.json").exists()
+
+    assert _watch(workflow, snapshot, _NOW + _MINUTE, "auto")[0] == 0
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 2
+    assert not (notes / "cloud-review-ceiling.json").exists()
+
+
+def test_review_program_review_room_starts_from_the_ceiling_auto_measured(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """A switch from the worker program `auto` keeps the measured room for reviews; the
+    builds' ceiling is left as it was."""
+    _automatic_review(workflow, cloud_sessions=20)
+    head = workflow.add_pull_request(9, draft=False)
+    _keep(notes, 9, _reviewer(_NOW - 50 * _MINUTE, launch_head=head,
+                              first_report_at=_NOW - 49 * _MINUTE))
+    pulls = {9: _pull(draft=False, head=head),
+             7: _pull(draft=False, head=workflow.add_pull_request(7, draft=False))}
+    kept = {"ceiling": 1, "changed_at": _NOW - 600, "launches": [], "in_flight": 1,
+            "program": "auto"}
+    (notes / "cloud-ceiling.json").write_text(json.dumps(kept))
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, "claude")[0] == 0
+
+    assert _review_room(workflow, snapshot) == ("claude", "0")
+    assert json.loads((notes / "cloud-ceiling.json").read_text()) == {**kept, "program": "claude"}
+
+
+def test_review_program_claude_reads_the_builds_ceiling_again(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """Back to `review_program` claude, the review room's measurement goes: a review of a
+    ticket recorded `auto` reads the ceiling as before."""
+    _auto(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(9, draft=False)
+    _keep(notes, 9, _reviewer(_NOW - 10 * _MINUTE, launch_head=head,
+                              first_report_at=_NOW - 9 * _MINUTE))
+    snapshot = _snapshot(workflow, {
+        9: _pull(draft=False, head=head),
+        7: _pull(draft=False, head=workflow.add_pull_request(7, draft=False)),
+    })
+    (notes / "cloud-review-ceiling.json").write_text(json.dumps({"ceiling": 1, "launches": []}))
+
+    assert _watch(workflow, snapshot, _NOW, "claude")[0] == 0
+
+    assert not (notes / "cloud-review-ceiling.json").exists()
+    assert _review_room(workflow, snapshot) == ("cloud", "1")
+
+
+def test_review_program_routes_past_a_refused_cloud_under_the_worker_program_claude(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """The tick reads the review room after its watch: an eligible review goes to Codex."""
+    env = {**_automatic_review(workflow, cloud_sessions=2), "WORKFLOW_WORKER_PROGRAM": "claude"}
+    _refused_cloud(workflow, notes)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert not (notes / "cloud-7").exists()
