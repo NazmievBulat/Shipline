@@ -2190,6 +2190,8 @@ auto_route() {
     "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
 }
 
+# Where the reviewer of pull request N at its published head starts, in `route`: cloud, codex,
+# claude (local, or the Codex reviewer `conflict_review` names for a conflict resolution) or wait.
 review_route() {
   local number=$1 head=$2 worktree=$main/.claude/worktrees/ticket-$1 local_head room
   route=claude
@@ -2197,18 +2199,19 @@ review_route() {
     auto_route "$number" review || return 1
   fi
   [[ $SHIPLINE_REVIEW_PROGRAM == auto ]] || return 0
-  if [[ -d $worktree ]] && local_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null 9>&-) &&
-      [[ $local_head != "$head" ]] && git -C "$worktree" merge-base --is-ancestor "$head" "$local_head" 9>&- 2>/dev/null; then
+  # A reviewer of the local worktree's kept commits, or of a conflict resolution, starts on the
+  # machine as before, and `conflict_review` chooses its program. A Claude one waits while
+  # Claude is tight; a Codex one needs no Claude, and waits only while Codex is tight too.
+  if { [[ -d $worktree ]] && local_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null 9>&-) &&
+         [[ $local_head != "$head" ]] &&
+         git -C "$worktree" merge-base --is-ancestor "$head" "$local_head" 9>&- 2>/dev/null; } ||
+      [[ $(python3 -B "$here/conflict_review.py" sentence "$main/$SHIPLINE_STATE_FOLDER" "$number" \
+        9>&-) == "Review conflict resolution "* ]]; then
     route=claude
-    ((claude_tight == 0)) || route=wait
-    return 0
-  fi
-  # A conflict resolution's reviewer is local and chosen by `conflict_review`, as before: it
-  # waits while Claude is tight.
-  if [[ $(python3 -B "$here/conflict_review.py" sentence "$main/$SHIPLINE_STATE_FOLDER" "$number" \
-      9>&-) == "Review conflict resolution "* ]]; then
-    route=claude
-    ((claude_tight == 0)) || route=wait
+    if ((claude_tight)) && { ((codex_tight)) ||
+        ! python3 -B "$here/conflict_review.py" names-codex "$main/$SHIPLINE_STATE_FOLDER" "$number" 9>&-; }; then
+      route=wait
+    fi
     return 0
   fi
   [[ $route != cloud ]] && ((codex_tight == 0)) || return 0
@@ -2350,6 +2353,12 @@ while read -r number draft base; do
     ((local_starts_held == 0)) || continue
     reviewer=claude
     if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+      if ((shadow == 0)); then
+        # Its conflict's scope, as its start prepares it: the route reads who reviews it.
+        git_step python3 -B "$here/merge_driver.py" --prepare-hand-back "$number" 9>&- ||
+          { tick_failed; continue; }
+        [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]] || continue
+      fi
       hand_back_head=$(python3 "$here/tick_snapshot.py" view "$snapshot" "$number" 9>&- |
         jq -er '.headRefOid') || { tick_failed; continue; }
       review_route "$number" "$hand_back_head" || { tick_failed; continue; }

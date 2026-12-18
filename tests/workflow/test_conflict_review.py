@@ -1840,20 +1840,104 @@ def test_codex_conflict_reviewer_starts_outside_the_review_count(
     assert workflow.is_running("codex-7")
 
 
+def _tight_conflict(workflow: Workflow, prepared: bool = True, **settings: object) -> int:
+    """A small conflict's hand-back on a head that passed round 1, `review_program auto`, and
+    Claude tight. Without `prepared`, its scope is first written by the hand-back's start."""
+    head, _ = _codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        "body": "<!-- workflow-review round=1 result=passed -->\nReviewed.", "commit_id": head,
+        "state": "COMMENTED",
+    }]))
+    if not prepared:
+        (_folder(workflow) / "review-7.conflict.json").unlink()
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  **settings}))
+    now = 1792432800
+    workflow.usage(90, time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+    return now
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_starts_the_codex_conflict_reviewer_while_claude_is_tight(
+    workflow: Workflow, worker_program: str, prepared: bool,
+) -> None:
+    """`conflict_review` names Codex for this small conflict, so its reviewer needs no Claude:
+    Claude's usage holds it under no worker program, whether or not its scope was written yet."""
+    now = _tight_conflict(workflow, prepared)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC",
+                                            "WORKFLOW_WORKER_PROGRAM": worker_program})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert "waits for Claude" not in done.stdout
+    assert not (_folder(workflow) / "merge-review-7").exists()
+
+
+def test_review_program_routes_a_scope_its_start_would_drop_as_an_ordinary_review(
+    workflow: Workflow,
+) -> None:
+    """A scope left on a head that passed no round is dropped by the hand-back's start, and its
+    reviewer is an ordinary one: the route reads it the same, and the start does not wait for
+    Claude on a conflict that is no longer reviewed as one."""
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
+    (workflow.state / "reviews-7.json").write_text("[]")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (_folder(workflow) / "review-7.conflict.json").exists()
+    assert "waits for Claude" not in done.stdout
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    args = shlex.split(session_arguments(workflow.state, "codex-7")[-1])
+    assert any(word.startswith("Review pull request 7 ") for word in args)
+
+
+def test_review_program_holds_the_codex_conflict_reviewer_while_both_are_tight(
+    workflow: Workflow,
+) -> None:
+    """With Codex tight too, nothing new starts, and the tick says so."""
+    now = _tight_conflict(workflow)
+    (_folder(workflow) / "codex-quota").write_text(f"{now + 3 * 3600}\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+    assert "7 waits: Claude and Codex are both tight" in done.stdout
+
+
+def test_review_program_holds_a_conflict_grown_past_its_codex_reviewer_for_claude(
+    workflow: Workflow,
+) -> None:
+    """A resolution larger than `max_changed_lines` goes to the usual Claude reviewer, which
+    waits while Claude is tight."""
+    now = _tight_conflict(workflow, conflict_review={"program": "codex", "max_changed_lines": 1})
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    # The route only read the choice: the start notes it.
+    assert not (_folder(workflow) / "review-7.conflict-reviewer").exists()
+
+
 def test_review_program_waits_with_a_conflict_resolution_while_claude_is_tight(
     workflow: Workflow,
 ) -> None:
     """A conflict resolution's reviewer is chosen by `conflict_review` and stays local, as under
     `review_program` claude: with Claude tight its hand-back waits, and no Claude reviewer starts
     on a route meant for Codex."""
-    head, _ = _codex_conflict(workflow)
-    # The merge is begun on the published head, as the merge line begins it.
-    workflow.set_pull_request(7, "OPEN", head)
-    _program(workflow, "claude")
-    config = workflow.repo / "shipline.json"
-    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
-    now = 1792432800
-    workflow.usage(90, time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+    # The merge is begun on the published head, as the merge line begins it, and that head
+    # passed its round, as a conflict resolution's scope needs.
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
 
     done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
 
