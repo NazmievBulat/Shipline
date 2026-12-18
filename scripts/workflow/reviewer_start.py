@@ -79,7 +79,8 @@ def _publisher(folder: Path, runs: list[dict], review: dict) -> str | None:
 
 
 def report_rounds(folder: Path, snapshot: Path) -> int:
-    """Name a program once its session's round is published, even if the session ended."""
+    """Name a program once its session's round is published, even if the session ended. A round
+    that cannot be read is named again at the next tick; the other rounds go on."""
     active = json.loads(snapshot.read_text())
     failed = False
     for path in sorted((folder / "review-runs").glob("*.json")):
@@ -87,26 +88,28 @@ def report_rounds(folder: Path, snapshot: Path) -> int:
         if match is None:
             continue
         number, round_number = match.groups()
-        runs = json.loads(path.read_text())
         try:
-            reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
-        except (gate.Refused, gate.Waiting, OSError, ValueError):
-            print(f"cannot read review rounds of pull request {number}; the next tick tries again",
+            _report_round(folder, path, number, round_number, active)
+        except (gate.Refused, gate.Waiting, OSError, ValueError, KeyError, TypeError) as error:
+            print(f"cannot read review rounds of pull request {number}: {error}; the next tick tries again",
                   file=sys.stderr)
             failed = True
-            continue
-        for review in reviews:
-            if _published_round(review) == int(round_number) and (program := _publisher(folder, runs, review)):
-                queue_round(folder, number, int(round_number), program)
-                path.unlink()
-                break
-        else:
-            if number not in active:
-                state = gate.command("gh", "pr", "view", number, "--json", "state,headRefName,headRefOid",
-                                     "--jq", r'"\(.state) \(.headRefName) \(.headRefOid)"', check=False)
-                if state.returncode == 0 and state.stdout.partition(" ")[0] in {"CLOSED", "MERGED"}:
-                    path.unlink()
     return int(failed)
+
+
+def _report_round(folder: Path, path: Path, number: str, round_number: str, active: dict) -> None:
+    runs = json.loads(path.read_text())
+    reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
+    for review in reviews:
+        if _published_round(review) == int(round_number) and (program := _publisher(folder, runs, review)):
+            queue_round(folder, number, int(round_number), program)
+            path.unlink()
+            return
+    if number not in active:
+        state = gate.command("gh", "pr", "view", number, "--json", "state,headRefName,headRefOid",
+                             "--jq", r'"\(.state) \(.headRefName) \(.headRefOid)"', check=False)
+        if state.returncode == 0 and state.stdout.partition(" ")[0] in {"CLOSED", "MERGED"}:
+            path.unlink()
 
 
 def _clear(folder: Path, path: Path) -> None:

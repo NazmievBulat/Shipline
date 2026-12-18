@@ -1318,9 +1318,10 @@ def _review_done(
         return False
     if pull.get("isDraft") is True:
         if status in ("sent-back", "finished") or record.get("round_at"):
-            head = pull.get("headRefOid")
+            # The head the reviewer was launched on: the worker may have pushed since.
+            head = record.get("launch_head") or pull.get("headRefOid")
             started_at = _whole(record.get("started_at"))
-            if (not record.get("round_at") and started_at is not None
+            if (not record.get("round_at") and started_at is not None and _launched(record)
                     and record.get("launch_kept") != started_at and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
                 # The review listing can lag the draft transition. Keep the launch for the
                 # same reporter that follows local reviews after their sessions end.
@@ -1383,7 +1384,7 @@ def _keep_launch(notes: Path, record: dict[str, object], number: str) -> bool:
     try:
         record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
     except (OSError, ValueError) as error:
-        # The round's report names the unreadable runs; the record's own watch goes on.
+        # The reporter names the unreadable runs at each tick; the record's own watch goes on.
         print(f"cloud-{number}: cannot keep its launch: {error}", file=sys.stderr)
         return False
     record["launch_kept"] = started_at
@@ -1707,6 +1708,9 @@ def main() -> int:
                 record["round_before"] = max(
                     (found[0] for found in _rounds(args.number)), default=0
                 )
+                # Kept before the launch, as a local start is: a round may be published before
+                # the tick's watch next runs.
+                _keep_launch(notes, record, args.number)
             else:
                 record["built_before"] = built_by(notes, args.number)
             _write(path, record)
@@ -1726,6 +1730,9 @@ def main() -> int:
         if args.role == "review":
             # Its own round is one above every round published before it started.
             record["round_before"] = max((found[0] for found in _rounds(args.number)), default=0)
+            # Kept before the launch, as a local start is: a round may be published before the
+            # tick's watch next runs.
+            _keep_launch(notes, record, args.number)
         else:
             # The round before this launch's: if the session moves to the machine, its fix round
             # keeps that builder, as its own address leaves `cloud-built-N` (`builder`).
