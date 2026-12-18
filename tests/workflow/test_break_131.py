@@ -381,3 +381,290 @@ def test_a_round_line_is_told_once_and_moved_to_sent(workflow: Workflow) -> None
     told = sum("review-7 round 1: Codex" in message for message in workflow.sent())
     assert told == 1, workflow.sent()
     assert (notes / "review-rounds.sent/review-round-7-1.json").exists()
+
+
+# Round 2: attacks on the round-2 head (a capped reserve, cloud launches kept at reservation),
+# and edges the first round did not try.
+
+
+def _tree(folder: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(folder)): path.read_bytes()
+        for path in sorted(folder.rglob("*")) if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(("seven", "settings"), [(95, {}), (60, {"weekly_tight_percent": 50})])
+def test_r2_a_tight_weekly_window_alone_sends_the_review_to_codex(
+    workflow: Workflow, seven: int, settings: dict[str, int],
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto", **settings)
+    _claude(workflow, 10, seven=seven)
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
+def test_r2_a_screen_pull_request_with_the_worker_override_line_still_waits_for_claude(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto")
+    _claude(workflow, 95)
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    (workflow.state / "body-7").write_text(
+        "A bug fix.\n\nWorker: Codex (a bug fix with no new UI)\n"
+    )
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+
+
+def test_r2_a_screen_file_renamed_out_of_the_ui_folder_still_waits_for_claude(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto")
+    _claude(workflow, 95)
+    (workflow.state / "diff-7").write_text(
+        "diff --git a/ui/src/screen.tsx b/scripts/screen.tsx\n"
+        "similarity index 90%\nrename from ui/src/screen.tsx\nrename to scripts/screen.tsx\n"
+        "--- a/ui/src/screen.tsx\n+++ b/scripts/screen.tsx\n@@ -1 +1 @@\n"
+        "-<button>Old</button>\n+<button>New</button>\n"
+    )
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+def test_r2_a_shadow_tick_under_review_program_auto_changes_no_live_state(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto")
+    _claude(workflow, 95)
+    # A first real tick leaves the usual notes; the shadow tick after it must add none.
+    first = workflow.run_script("tick", "--shadow", env=_env())
+    assert first.returncode == 0, first.stdout + first.stderr
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    before = _tree(folder)
+
+    done = workflow.run_script("tick", "--shadow", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    after = _tree(folder)
+    assert not [name for name in after if name.startswith(("review-runs", "review-rounds"))]
+    assert not (folder / "codex-start.lock").exists()
+    assert after == before, sorted(set(after) ^ set(before))
+
+
+def test_r2_a_head_pushed_between_routing_and_start_reviews_the_new_head_next_tick(
+    workflow: Workflow,
+) -> None:
+    """A step that fails halfway: the tick routed a Codex reviewer on the old head, and the
+    worker pushed before the session started. The start refuses, keeps no round run for the old
+    head, and the next tick reviews the new head."""
+    old = workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto")
+    _claude(workflow, 95)
+    new = workflow.push_from_elsewhere(7)
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    refused = workflow.run_python(
+        "reviewer_start.py", str(folder), "7", old, "1", "0", workflow.branch(7), "codex",
+        env={**_env(), "WORKFLOW_DEFER_START": "1"},
+    )
+
+    assert refused.returncode != 0
+    assert not workflow.is_running("codex-7")
+    runs = folder / "review-runs/7-1.json"
+    assert not runs.exists() or all(run["head"] != old for run in json.loads(runs.read_text()))
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    kept = json.loads(runs.read_text())
+    assert kept[-1]["program"] == "Codex" and kept[-1]["head"] == new, kept
+
+
+def test_r2_codex_workers_zero_names_no_room_for_codex_and_starts_nothing(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto", codex_workers=0)
+    _claude(workflow, 95)
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert "7 waits: no room for Codex on the machine" in done.stdout
+
+
+def test_r2_codex_workers_one_with_the_default_reserve_still_builds_with_codex(
+    workflow: Workflow,
+) -> None:
+    """The default reserve (2) is capped to 0 with one Codex place: the tick's routing and the
+    start must agree that the one place is open to a Codex worker."""
+    workflow.add_pull_request(8)
+    _config(workflow, review_program="auto", codex_workers=1)
+    _claude(workflow, 95)
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-8"), done.stdout
+    assert workflow.run("codex-worker-occupancy").stdout.strip() == "1"
+
+
+def test_r2_a_running_codex_reviewer_on_the_only_place_holds_the_worker_without_failing(
+    workflow: Workflow,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(8)
+    _config(workflow, review_program="auto", codex_workers=1)
+    _claude(workflow, 95)
+
+    done = workflow.run_script("tick", env=_env())
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    assert not workflow.is_running("codex-8")
+
+
+def _queue_codex_round(workflow: Workflow, number: int, review_id: int) -> None:
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    done = workflow.run_python(
+        "reviewer_start.py", "--codex-published", str(folder), str(number), "1", str(review_id)
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_r2_two_rounds_are_told_in_one_check_in_and_both_moved(workflow: Workflow) -> None:
+    _queue_codex_round(workflow, 7, 41)
+    _queue_codex_round(workflow, 9, 42)
+    workflow.orchestrator("idle")
+
+    for elapsed in (180, 360):
+        done = workflow.run_script("wake", env={"WORKFLOW_NOW": str(_NOW + elapsed), "TZ": "UTC"})
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    messages = workflow.sent()
+    assert sum("review-7 round 1: Codex" in message for message in messages) == 1, messages
+    assert sum("review-9 round 1: Codex" in message for message in messages) == 1, messages
+    sent = workflow.repo / ".local/workflow/review-rounds.sent"
+    assert {path.name for path in sent.iterdir()} == {
+        "review-round-7-1.json", "review-round-9-1.json"
+    }
+    assert not list((workflow.repo / ".local/workflow/review-rounds.pending").glob("*.json"))
+
+
+def test_r2_two_wakes_at_once_tell_a_round_once(workflow: Workflow) -> None:
+    _queue_codex_round(workflow, 7, 41)
+    workflow.orchestrator("idle")
+    results: list[int] = []
+
+    def wake() -> None:
+        results.append(workflow.run_script(
+            "wake", env={"WORKFLOW_NOW": str(_NOW + 180), "TZ": "UTC"}
+        ).returncode)
+
+    threads = [threading.Thread(target=wake) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert all(code == 0 for code in results), results
+    told = sum("review-7 round 1: Codex" in message for message in workflow.sent())
+    assert told == 1, workflow.sent()
+
+
+def test_r2_a_round_queued_at_publication_is_not_renamed_by_a_later_start_record(
+    workflow: Workflow,
+) -> None:
+    """Codex's publication response named round 1. A Claude start kept for the same round
+    afterwards (a lost race, a manual start) must not rename it or tell it twice."""
+    head = workflow.add_pull_request(7, draft=False)
+    notes = workflow.repo / ".local/workflow"
+    _queue_codex_round(workflow, 7, 41)
+    _run_record(notes, 7, "Claude", head, _NOW + 600)
+    _published(workflow, head, _NOW + 900)
+
+    code, pending = _report(workflow)
+
+    assert code == 0
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
+    assert not (notes / "review-runs/7-1.json").exists()
+
+
+def test_r2_an_unreadable_runs_file_does_not_stop_another_round(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(9, draft=False)
+    workflow.add_pull_request(7, draft=False)
+    notes = workflow.repo / ".local/workflow"
+    (notes / "review-runs").mkdir(parents=True, exist_ok=True)
+    (notes / "review-runs/7-1.json").write_text("{not json")
+    path = notes / "review-runs/9-1.json"
+    path.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    (workflow.state / "reviews-9.json").write_text(json.dumps([{
+        "body": "<!-- workflow-review round=1 result=passed -->", "commit_id": head,
+        "state": "COMMENTED", "submitted_at": datetime.fromtimestamp(_NOW + 60, UTC).isoformat(),
+    }]))
+    snapshot = workflow.root / "pulls.json"
+    snapshot.write_text(json.dumps({"7": {}, "9": {}}))
+
+    done = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    pending = notes / "review-rounds.pending/review-round-9-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-9 round 1: Codex", done.stderr
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r2_review_program_does_not_cap_the_worker_program_codex(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """Out of scope: who builds a ticket. Under the worker program `codex`, `codex_workers`
+    never limited Codex workers (it is the worker program auto's count). Turning on
+    `review_program auto` must not start holding Codex builds back under that program."""
+    _codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    _config(workflow, review_program=review_program, codex_workers=1)
+
+    done = workflow.run_script("tick", env=_env("codex"))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-8"), done.stdout + done.stderr
+
+
+def test_r2_the_default_reserve_holds_a_seventh_build_under_the_worker_program_codex(
+    workflow: Workflow,
+) -> None:
+    """With default settings (`codex_workers` 8, `codex_review_reserve` 2) and no reviewer
+    running, the worker program `codex` builds a seventh ticket under `review_program claude`;
+    `review_program auto` must not hold it for a reserve of reviews."""
+    for number in range(1, 7):
+        _codex_worker(workflow, number)
+    workflow.add_pull_request(8)
+    _config(workflow, review_program="auto")
+
+    done = workflow.run_script("tick", env=_env("codex"))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-8"), done.stdout + done.stderr
