@@ -56,21 +56,25 @@ that file. A relative import of a stylesheet (`.css`, `.scss`, `.sass`, `.less`)
 too, and the stylesheet's own references are edges in turn. Those references are `url()`,
 `@import`, `@use`, `@forward`, `@plugin`, `@require`, `@config`, `@reference`, `@source`, and
 `from` in `composes` and `@value`. Sass partials, import-only files and index files count. The
-stylesheet is read with its strings and comments, so a comment cannot hide a reference. An SVG
-is an edge if it refers only to its own fragments or to inline data.
+stylesheet is read with its strings and comments, so a comment cannot hide a reference. In
+the indented `.sass` syntax a comment that starts a line runs through the lines indented under
+it. Strings in `@namespace` and `@charset` name no file. An SVG is an edge if it refers only to
+its own fragments or to inline data.
 
 These run the whole suite:
 
 - a stylesheet reference that is absolute, starts with `~`, or is untracked;
 - an unquoted reference, except in `url()` or `from global`, and any interpolation (`#{}`,
   `@{}`);
-- a quoted string that looks like a path (it holds `/` or ends in a file extension) and that
-  no followed reference reads;
+- a quoted string that no followed reference reads and that looks like a path (a segment beside
+  a `/`, or a file extension; a ratio such as `"16/9"` or a lone `"/"` does not) or holds
+  `url(`, a loading rule or a loading function, as in Less `~"url(x.png)"`;
+- a `/*` comment that does not start a line in `.sass`;
 - another loading function, such as `image-set()`, `image()`, `src()`, `data-uri()` or
   `:import()`;
 - a backslash escape or a backtick;
-- an SVG with an external `href`, `src` or `url()`, an entity, a character reference, a
-  script or a stylesheet;
+- an SVG with an external `href`, `src` or `url()`, an animation that sets `href` or `src`, an
+  entity, a character reference, a script or a stylesheet;
 - an import of a Vue or Svelte component, which can import anything;
 - any other computed or unresolved import.
 
@@ -79,11 +83,29 @@ So do loaders the graph cannot follow:
 - `import.meta.glob`, `require.context`, `createRequire`, and `new URL(…, import.meta.url)`;
 - a computed member of `require` or `module`, and a member named `require`, such as
   `module.require` or `module["require"]`;
-- `eval`, `Function` and `_load` read as a value through any object (`this._load` aside);
+- `eval`, `Function`, `_load`, `Worker`, `SharedWorker` and `importScripts` used as a value:
+  called, kept, passed, aliased, extended by a class or reached with `.call`, `.apply` or
+  `.bind`, bare or through the global object. Testing one (`typeof`, `!`, a comparison,
+  `instanceof`) is safe, as are other members such as `Function.prototype`, a type or
+  interface that names one, and a JSX component of the same name. A method of the same name
+  on another object, such as `redis.eval` or `this._load`, is not the loader;
+- the global object (`globalThis`, `window`, `self`, `global`, `top`, `parent`, `frames`,
+  `opener`, `defaultView`, `this` outside every function), `module`, `jest` and `vi` read by a
+  computed key or a key that names a loader, or kept, passed or aliased as a whole value, other
+  than as the target of `Object.defineProperty`, `Object.assign` or `spyOn`. A name the file
+  declares itself, such as `const self = this`, is its own;
+- a Jest or Vitest loader read as a value, as in `const {requireActual} = jest`;
+- a loader or a host object imported or exported under another name, as in
+  `import {Worker as W}` or `import e = globalThis.eval`;
+- a constructor reached from a value, as in `(() => 0).constructor`, other than a class's own
+  `this.constructor`, its `name` or a comparison with it;
+- an import of `module`, `vm`, `child_process` or `cluster`, which run a file or code by a
+  path or text the graph cannot follow;
 - a worker started from anything but a literal path;
 - `require` passed around as a value, taken as a parameter, or bound from another value.
 
-A worker started from a literal path is an import. A JavaScript file that uses `require`,
+A worker started from a literal path is an import, and so is a literal `importScripts`
+argument. A JavaScript file that uses `require`,
 `exports` or `module.exports` is a CommonJS module, not a global source.
 
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside

@@ -90,7 +90,14 @@ const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
 const declaration = /\.d\.[cm]?ts$/;
 const javascript = /\.[cm]?jsx?$/;
-const loaderNames = new Set(["require", "createRequire", "_load", "eval", "Function", "Worker", "SharedWorker"]);
+const loaderNames = new Set(["require", "createRequire", "_load", "eval", "Function", "Worker", "SharedWorker",
+  "importScripts"]);
+// Objects that carry the loaders: the global object under its names, and the test frameworks.
+const hostNames = new Set(["globalThis", "window", "self", "global", "jest", "vi", "module"]);
+const hostMembers = new Set(["globalThis", "window", "self", "global", "top", "parent", "frames", "opener",
+  "defaultView"]);
+// Built-in modules that run a file or code by a path or text the graph cannot follow.
+const runners = new Set(["module", "vm", "child_process", "cluster"]);
 const inertAssets = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp",
   ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm", ".wav", ".ogg", ".txt", ".csv"]);
 const styles = new Set([".css", ".scss", ".sass", ".less"]);
@@ -101,7 +108,7 @@ const unresolved = "a TypeScript import could not be resolved";
 // and `from` in composes and @value name files, and each relative reference to a tracked
 // file is an edge. Anything else that can load a file, a reference that cannot be placed, or
 // a quoted string that looks like a path and that no followed reference consumed, throws.
-function scanStyle(text, lineComments) {
+function scanStyle(text, lineComments, blockComments = true) {
   if (/[\\`]|#\{|@\{/.test(text)) throw new Error(unresolved);
   let code = "";
   const strings = [];
@@ -109,6 +116,7 @@ function scanStyle(text, lineComments) {
   for (let at = 0; at < text.length;) {
     const rest = text.slice(at);
     if (rest.startsWith("/*")) {
+      if (!blockComments) throw new Error(unresolved);
       const end = text.indexOf("*/", at + 2);
       if (end < 0) throw new Error(unresolved);
       code += " ";
@@ -140,12 +148,38 @@ function scanStyle(text, lineComments) {
   return {code, strings, raws};
 }
 
+// In the indented syntax, a comment that starts a line runs on through the lines indented
+// under it, and ends there rather than at */.
+function sassComments(text) {
+  let depth = null;
+  return text.split("\n").map(line => {
+    const indent = line.length - line.trimStart().length;
+    if (depth !== null && (!line.trim() || indent > depth)) return "";
+    depth = null;
+    if (/^\s*\/[/*]/.test(line)) {
+      depth = indent;
+      return "";
+    }
+    return line;
+  }).join("\n");
+}
+
+// Functions and rules that load a file or build a reference the scan cannot read.
+const styleLoaders = /(?:image-set|cross-fade|data-uri|image-size|image-width|image-height|load-css|svg-gradient)\s*\(|(?<![\w-])(?:image|src)\s*\(|:import\s*\(/i;
+const styleRules = "import|use|forward|plugin|require|config|reference|source";
+
+// A string that names a file: a path with a segment beside a slash, or a name with an extension.
+// A ratio such as "16/9" and a lone "/" name none.
+function pathLike(value) {
+  if (/^\s*\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?\s*$/.test(value)) return false;
+  return /[\w.~@-]\/|\/[\w.~@-]/.test(value) || /\.[a-z][a-z0-9]{0,5}$/i.test(value);
+}
+
 function styleReferences(file, text) {
   const suffix = path.extname(file).toLowerCase();
-  const {code, strings, raws} = scanStyle(text, suffix !== ".css");
-  if (/(?:image-set|cross-fade|data-uri|image-size|image-width|image-height|load-css|svg-gradient)\s*\(|(?<![\w-])(?:image|src)\s*\(|:import\s*\(/i.test(code)) {
-    throw new Error(unresolved);
-  }
+  const sass = suffix === ".sass";
+  const {code, strings, raws} = scanStyle(sass ? sassComments(text) : text, suffix !== ".css", !sass);
+  if (styleLoaders.test(code)) throw new Error(unresolved);
   const found = [];
   const consumed = new Set();
   const string = /\u0002(\d+)\u0002/g;
@@ -155,8 +189,8 @@ function styleReferences(file, text) {
     if (match[2] !== undefined) consumed.add(Number(match[2]));
     found.push([match[1] !== undefined ? raws[Number(match[1])] : strings[Number(match[2])], false]);
   }
-  const end = suffix === ".sass" ? "[^;{}\\n]*" : "[^;{}]*";
-  for (const match of code.matchAll(new RegExp("@(import|use|forward|plugin|require|config|reference|source)\\b(" + end + ")", "gi"))) {
+  const end = sass ? "[^;{}\\n]*" : "[^;{}]*";
+  for (const match of code.matchAll(new RegExp("@(" + styleRules + ")(?![\\w-])(" + end + ")", "gi"))) {
     const rule = match[1].toLowerCase();
     const quoted = [...match[2].matchAll(string)].map(item => Number(item[1]));
     if (!quoted.length && !/url\s*\(/i.test(match[2])) throw new Error(unresolved);
@@ -166,7 +200,11 @@ function styleReferences(file, text) {
       if (rule === "import" || position === 0) found.push([strings[index], rule !== "plugin" && rule !== "config"]);
     });
   }
-  for (const match of code.matchAll(/(?:composes\s*:|@value\b)([^;{}]*)/gi)) {
+  // @namespace and @charset name a namespace and an encoding, not a file.
+  for (const match of code.matchAll(/@(?:namespace|charset)(?![\w-])[^;{}]*/gi)) {
+    for (const item of match[0].matchAll(string)) consumed.add(Number(item[1]));
+  }
+  for (const match of code.matchAll(/(?:(?<![\w-])composes\s*:|@value(?![\w-]))([^;{}]*)/gi)) {
     if (!/\bfrom\b/i.test(match[1])) continue;
     const from = /\bfrom\s+(?:\u0002(\d+)\u0002|(global))\s*$/i.exec(match[1]);
     if (!from) throw new Error(unresolved);
@@ -175,8 +213,12 @@ function styleReferences(file, text) {
       found.push([strings[Number(from[1])], false]);
     }
   }
+  // A string no followed reference consumed can still reach the output as a reference, as in
+  // Less ~"url(x.png)" or Sass unquote("url(x.png)"), so one that names a file or holds a
+  // reference throws.
+  const reference = new RegExp("url\\s*\\(|@(?:" + styleRules + ")(?![\\w-])", "i");
   strings.forEach((value, index) => {
-    if (!consumed.has(index) && (value.includes("/") || /\.[a-z][a-z0-9]{0,5}$/i.test(value))) {
+    if (!consumed.has(index) && (pathLike(value) || reference.test(value) || styleLoaders.test(value))) {
       throw new Error(unresolved);
     }
   });
@@ -204,7 +246,9 @@ function styleReferences(file, text) {
 
 // An SVG that refers only to its own fragments, or to inline data, loads nothing else.
 function checkSvg(text) {
+  // An animation that sets href, as in <set attributeName="href" to="x.png"/>, loads its value.
   if (/<!ENTITY|<\?xml-stylesheet|@import|<script|<foreignObject|xi:include|\\|&(?!(?:amp|lt|gt|quot|apos);)/i.test(text) ||
+      /attributeName\s*=\s*["']?\s*(?:xlink:)?(?:href|src)\b/i.test(text) ||
       /(?:image-set|cross-fade)\s*\(|(?<![\w-])(?:image|src)\s*\(/i.test(text)) {
     throw new Error(unresolved);
   }
@@ -307,6 +351,10 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       throw new Error("a TypeScript import is computed at runtime");
     }
     const name = specifier.text;
+    if (!typeOnly && isBuiltin(name) && runners.has(name.replace(/^node:/, "").split("/")[0])) {
+      // module, vm, child_process and cluster run a file or code the graph cannot follow.
+      throw new Error("a TypeScript import is computed at runtime");
+    }
     // A suite may contain both ESM and CJS loaders. Include edges in both modes.
     let resolved = false;
     for (const mode of [ts.ModuleKind.ESNext, ts.ModuleKind.CommonJS]) {
@@ -383,33 +431,152 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
        !(ts.isParameter(parent) && parent.parent.body) &&
        !(ts.isVariableDeclaration(parent) && parent.initializer));
   }
+  // The name of an import-equals, as in import e = globalThis.eval, reads a value.
+  function importEquals(node) {
+    while (ts.isQualifiedName(node.parent)) node = node.parent;
+    return ts.isImportEqualsDeclaration(node.parent) && node.parent.moduleReference === node;
+  }
   // A name that declares or types something, rather than reading a value.
   function declaresName(node) {
     const parent = node.parent;
-    return ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent) ||
+    return ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) ||
+      (ts.isQualifiedName(parent) && !importEquals(node)) ||
       ts.isTypeOfExpression(outer(node)[1]) ||
       (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) ||
+      // interface I extends Worker, class C implements Worker
+      (ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent) &&
+       (ts.isInterfaceDeclaration(parent.parent.parent) || parent.parent.token === ts.SyntaxKind.ImplementsKeyword)) ||
+      // A component, as in <Worker/>, is called with its props, not constructed.
+      ((ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent) || ts.isJsxClosingElement(parent)) &&
+       parent.tagName === node) ||
       (parent.name === node && (ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) ||
         ts.isPropertySignature(parent) || ts.isMethodSignature(parent) || ts.isPropertyAssignment(parent) ||
         ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent) || ts.isClassDeclaration(parent) ||
         ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent) || ts.isFunctionDeclaration(parent) ||
-        ts.isEnumMember(parent) || ts.isImportClause(parent)));
+        ts.isEnumMember(parent) || ts.isImportClause(parent) || ts.isVariableDeclaration(parent) ||
+        ts.isParameter(parent)));
   }
-  // eval, Function and _load read as a value, through any object, run code or load modules the
-  // graph cannot follow; this._load is a method of the object itself. A worker constructor
-  // loads the module its literal path names; any other use of it is computed.
+  // A value that is only tested, compared or discarded, never kept, passed or called.
+  function tested(node) {
+    const [self, parent] = outer(node);
+    const kind = ts.SyntaxKind;
+    if (ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent) || ts.isExpressionStatement(parent) ||
+        (ts.isPrefixUnaryExpression(parent) && parent.operator === kind.ExclamationToken) ||
+        ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
+         parent.expression === self) ||
+        (ts.isConditionalExpression(parent) && parent.condition === self)) {
+      return true;
+    }
+    if (!ts.isBinaryExpression(parent)) return false;
+    const operator = parent.operatorToken.kind;
+    return [kind.EqualsEqualsToken, kind.EqualsEqualsEqualsToken, kind.ExclamationEqualsToken,
+            kind.ExclamationEqualsEqualsToken].includes(operator) ||
+      ((operator === kind.InstanceOfKeyword || operator === kind.InKeyword) && parent.right === self) ||
+      (operator === kind.AmpersandAmpersandToken && parent.left === self);
+  }
+  // `this` outside every function and class is the global object, or the module's exports.
+  function topLevelThis(node) {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (ts.isFunctionLike(parent) && !ts.isArrowFunction(parent)) return false;
+      if (ts.isClassLike(parent)) return false;
+    }
+    return true;
+  }
+  // Names the file binds itself, as in const self = this. An ambient `declare const window`
+  // names the global, and an import such as {jest} from "@jest/globals" names the framework.
+  const locals = new Set();
+  (function bind(node) {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node) ||
+         ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) &&
+        node.name && ts.isIdentifier(node.name) &&
+        !(ts.isVariableDeclaration(node) && ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient)) {
+      locals.add(node.name.text);
+    }
+    ts.forEachChild(node, bind);
+  })(source);
+  function host(name) {
+    return hostNames.has(name) && !locals.has(name);
+  }
+  // The global object under any of its names, or a test framework object.
+  function hostObject(node) {
+    node = bare(node);
+    if (ts.isIdentifier(node)) return host(node.text);
+    if (node.kind === ts.SyntaxKind.ThisKeyword) return topLevelThis(node);
+    return ts.isPropertyAccessExpression(node) && hostMembers.has(node.name.text) && hostObject(node.expression);
+  }
+  // Calls that take a host object only to change or watch one of its properties.
+  function propertyCall(call) {
+    const callee = bare(call.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const object = bare(callee.expression);
+    return (named(object, "Object") && ["defineProperty", "defineProperties", "assign"].includes(callee.name.text)) ||
+      ((named(object, "jest") || named(object, "vi")) && ["spyOn", "replaceProperty"].includes(callee.name.text));
+  }
+  // A key that reaches a loader, another name of the global object, or a constructor.
+  function loaderKey(key) {
+    return loaderNames.has(key) || hostNames.has(key) || hostMembers.has(key) || frameworkLoaders.has(key) ||
+      key === "constructor";
+  }
+  // A host object read for a named member is safe: the member itself is checked where it is
+  // named. Read by a computed key, kept, passed or aliased, it hands its loaders on.
+  function guardHost(node) {
+    if (ts.isIdentifier(node) && declaresName(node)) return;
+    const [self, parent] = outer(node);
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === self) {
+      // jest.requireActual kept as a value rather than called.
+      const [member, use] = outer(parent);
+      if ((named(bare(node), "jest") || named(bare(node), "vi")) && frameworkLoaders.has(parent.name.text) &&
+          !(ts.isCallExpression(use) && use.expression === member)) {
+        resolve(undefined);
+      }
+      return;
+    }
+    if (ts.isElementAccessExpression(parent) && parent.expression === self) {
+      const key = parent.argumentExpression;
+      if (!ts.isStringLiteralLike(key) || loaderKey(key.text)) resolve(undefined);
+      return;
+    }
+    if (tested(self) || (ts.isCallExpression(parent) && parent.arguments[0] === self && propertyCall(parent))) return;
+    resolve(undefined);
+  }
+  // A constructor reached from a value, as in (() => 0).constructor, can be Function. A class's
+  // own this.constructor, its name and a comparison with it are safe.
+  function guardConstructor(node) {
+    const object = bare(node.expression);
+    if (object.kind === ts.SyntaxKind.ThisKeyword && !topLevelThis(object)) return;
+    const [self, parent] = outer(node);
+    if ((ts.isPropertyAccessExpression(parent) && parent.expression === self && parent.name.text === "name") ||
+        tested(self)) {
+      return;
+    }
+    resolve(undefined);
+  }
+  // eval, Function, _load and the worker constructors, named bare or through a host object.
+  // A method of the same name on an object of its own, as in redis.eval or this._load, is not
+  // the loader. A worker constructor and importScripts load the modules their literal paths
+  // name; any other use of a loader that is not only tested is computed.
   function guardLoader(node) {
     const [self, parent] = outer(node);
     let target = self;
     if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
-      if (node.text === "_load" && bare(parent.expression).kind === ts.SyntaxKind.ThisKeyword) return;
+      const worker = node.text === "Worker" || node.text === "SharedWorker";
+      if (!worker && !hostObject(parent.expression)) return;
       target = outer(parent)[0];
     } else if (declaresName(node)) {
       return;
     }
+    const use = target.parent;
+    if (ts.isPropertyAccessExpression(use) && use.expression === target) {
+      // Function.prototype, Worker.create: a member of the loader that does not call it.
+      if (!["call", "apply", "bind", "constructor"].includes(use.name.text)) return;
+      resolve(undefined);
+    }
+    if (tested(target)) return;
     if (node.text === "Worker" || node.text === "SharedWorker") {
-      const creation = target.parent;
-      resolve(ts.isNewExpression(creation) && creation.expression === target ? creation.arguments?.[0] : undefined);
+      resolve(ts.isNewExpression(use) && use.expression === target ? use.arguments?.[0] : undefined);
+    } else if (node.text === "importScripts" && ts.isCallExpression(use) && use.expression === target) {
+      if (!use.arguments.length) resolve(undefined);
+      for (const argument of use.arguments) resolve(argument);
     } else {
       resolve(undefined);
     }
@@ -458,6 +625,19 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
     } else if (named(node, "createRequire")) {
       // Imported, aliased or read from the module object, it makes a require of its own.
       resolve(undefined);
+    } else if ((ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) && node.propertyName &&
+               node.propertyName.text !== node.name.text &&
+               (loaderNames.has(node.propertyName.text) || hostNames.has(node.propertyName.text))) {
+      // A loader or a host object under a name of its own, which no guard would know.
+      resolve(undefined);
+    } else if ((ts.isIdentifier(node) && host(node.text)) ||
+               (node.kind === ts.SyntaxKind.ThisKeyword && topLevelThis(node)) ||
+               (ts.isPropertyAccessExpression(node) && hostMembers.has(node.name.text) && hostObject(node))) {
+      guardHost(node);
+    } else if ((ts.isPropertyAccessExpression(node) && node.name.text === "constructor") ||
+               (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) &&
+                node.argumentExpression.text === "constructor")) {
+      guardConstructor(node);
     } else if (ts.isElementAccessExpression(node) &&
                ((ts.isStringLiteralLike(node.argumentExpression) && loaderNames.has(node.argumentExpression.text)) ||
                 (!ts.isStringLiteralLike(node.argumentExpression) &&

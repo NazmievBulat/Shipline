@@ -807,6 +807,22 @@ STYLE_REACH = [
     ("icss-import",
      {"web/src/a.module.css": ':import("./colors.css") { primary: primary; }\n.a { color: primary; }\n',
       "web/src/colors.css": ":export { primary: red; }\n"}, "a.module.css", "web/src/colors.css"),
+    # Review seven: a reference inside a string, an indented-syntax comment, SMIL.
+    ("less-escaped-url",
+     {"web/src/a.less": '.a { background: ~"url(bg.png)"; }\n', "web/src/bg.png": "png\n"}, "a.less", "web/src/bg.png"),
+    ("scss-unquote-url",
+     {"web/src/a.scss": '.a { background: unquote("url(bg.png)"); }\n', "web/src/bg.png": "png\n"}, "a.scss", "web/src/bg.png"),
+    ("scss-string-import",
+     {"web/src/a.scss": '$x: "@import \'other\'";\n', "web/src/_other.scss": "$c: red;\n"}, "a.scss", "web/src/_other.scss"),
+    ("sass-indented-open-comment",
+     {"web/src/app.sass": '/* Section: theme\n@use "vars"\n.a\n  color: vars.$c\n// end */\n',
+      "web/src/_vars.sass": "$c: red\n"}, "app.sass", "web/src/_vars.sass"),
+    ("svg-smil-set-href",
+     {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"><image width="1" height="1"><set attributeName="href" to="other.png"/></image></svg>\n',
+      "web/src/other.png": "png\n"}, "logo.svg", "web/src/other.png"),
+    ("svg-smil-animate-values",
+     {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"><use><animate attributeName="xlink:href" values="other.svg#a" dur="1s"/></use></svg>\n',
+      "web/src/other.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>\n'}, "logo.svg", "web/src/other.svg"),
 ]
 
 STYLE_NARROW = [
@@ -821,6 +837,17 @@ STYLE_NARROW = [
     ("svg-xlink-ns", {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#a"/></svg>\n'}, "logo.svg"),
     ("svg-xml-decl", {"web/src/logo.svg": '<?xml version="1.0" encoding="UTF-8"?>\n<!-- Generator: Adobe Illustrator -->\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0"/></svg>\n'}, "logo.svg"),
     ("svg-sodipodi", {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" sodipodi:docname="logo.svg"><path d="M0 0"/></svg>\n'}, "logo.svg"),
+    # Review seven: strings and at-rules that name no file.
+    ("breadcrumb-slash", {"web/src/app.css": '.crumb + .crumb::before { content: "/"; padding: 0 .5rem; }\n'}, "app.css"),
+    ("namespace-quoted", {"web/src/app.css": '@namespace svg "http://www.w3.org/2000/svg";\n'}, "app.css"),
+    ("less-var-source-prefix", {"web/src/a.less": '@source-color: #333;\n.a { color: @source-color; }\n'}, "a.less"),
+    ("less-var-config-prefix", {"web/src/a.less": '@config-gutter: 8px;\n.a { margin: @config-gutter; }\n'}, "a.less"),
+    ("less-var-value-prefix", {"web/src/a.less": '@value-gap: 8px;\n.a { margin: @value-gap; }\n'}, "a.less"),
+    ("tailwind4-theme-font", {"web/src/app.css": '@theme {\n  --font-display: "Satoshi", "sans-serif";\n}\n'}, "app.css"),
+    ("charset", {"web/src/app.css": '@charset "UTF-8";\nbody { margin: 0; }\n'}, "app.css"),
+    ("aspect-string-ratio", {"web/src/app.scss": '$ratios: ("16/9": 56.25%, "4/3": 75%);\n'}, "app.scss"),
+    ("grid-areas", {"web/src/app.css": '.g { grid-template-areas: "head head" "side main"; }\n'}, "app.css"),
+    ("sass-indented-comment", {"web/src/app.sass": '// colours\n  of the theme\n.a\n  color: red // main\n', }, "app.sass"),
 ]
 
 LOADER_REACH = [
@@ -836,11 +863,63 @@ LOADER_REACH = [
     ("module-constructor-load", 'declare const module: any;\nexport const v = module.constructor._load("../src/value", null, false);\n', None),
     ("esm-syntax-cjs-module-computed", 'declare const module: any;\nconst k = "req" + "uire";\nexport const v = module[k]("../src/value");\n', CJS_TSCONFIG),
     ("esm-syntax-module-computed-default", 'declare const module: any;\nconst k = "req" + "uire";\nexport const v = module[k]("../src/value");\n', None),
+    # Review seven: a loader under another name, by a string or computed key, through a host
+    # object or a constructor, and the runtimes that run a file by path.
+    ("import-alias-worker", 'import {Worker as W} from "node:worker_threads";\nconst f = "../src/value.js";\nexport const w = new W(f);\n', None),
+    ("export-alias-worker", 'const f = "../src/value.js";\nexport {Worker as W};\nexport const w = new Worker(f);\n', None),
+    ("destructure-string-key-eval", 'const {"eval": e} = globalThis as any;\nexport const v = e("import(\'../src/value.js\')");\n', None),
+    ("destructure-computed-key-function", 'const {["Function"]: F} = globalThis as any;\nexport const v = F("return import(\'../src/value.js\')")();\n', None),
+    ("destructure-string-key-require", 'declare const module: any;\nconst {"require": r} = module;\nexport const v = r("../src/value");\n', None),
+    ("reflect-get-eval", 'const e = Reflect.get(globalThis, "eval");\nexport const v = e("import(\'../src/value.js\')");\n', None),
+    ("global-computed-key", 'const k = "ev" + "al";\nexport const v = (globalThis as any)[k]("import(\'../src/value.js\')");\n', None),
+    ("global-alias", 'const g: any = globalThis;\nexport const v = g.eval("import(\'../src/value.js\')");\n', None),
+    ("global-comma", 'export const v = (0, globalThis as any).eval("import(\'../src/value.js\')");\n', None),
+    ("global-argument", 'const run = (g: any) => g.eval("import(\'../src/value.js\')");\nexport const v = run(globalThis);\n', None),
+    ("window-top-alias", 'declare const window: any;\nconst t = window.top;\nexport const v = t.eval("import(\'../src/value.js\')");\n', None),
+    ("window-window-eval", 'declare const window: any;\nexport const v = window.window.eval("import(\'../src/value.js\')");\n', None),
+    ("eval-call-member", 'export const v = eval.call(null, "import(\'../src/value.js\')");\n', None),
+    ("constructor-function", 'export const v = (() => 0).constructor("return import(\'../src/value.js\')")();\n', None),
+    ("constructor-element", 'export const v = (() => 0)["constructor"]("return import(\'../src/value.js\')")();\n', None),
+    ("constructor-alias", 'const F = Object.getPrototypeOf(async () => 0).constructor;\nexport const v = F("return import(\'../src/value.js\')")();\n', None),
+    ("class-extends-worker", 'class W extends Worker {}\nconst f = "../src/value.js";\nexport const w = new W(f);\n', None),
+    ("import-equals-eval", 'import e = globalThis.eval;\nexport const v = e("import(\'../src/value.js\')");\n', None),
+    ("import-equals-worker", 'import W = globalThis.Worker;\nconst f = "../src/value.js";\nexport const w = new W(f);\n', None),
+    ("import-equals-function", 'import F = globalThis.Function;\nexport const v = F("return import(\'../src/value.js\')")();\n', None),
+    ("builtin-module-computed", 'import Module from "node:module";\nconst k = "_lo" + "ad";\nexport const v = (Module as any)[k]("../src/value", null, false);\n', None),
+    ("module-constructor-computed", 'declare const module: any;\nconst k = "_lo" + "ad";\nexport const v = module.constructor[k]("../src/value", null, false);\n', None),
+    ("vm-run", 'import vm from "node:vm";\nexport const v = vm.runInThisContext("1");\n', None),
+    ("vm-require", 'declare const require: any;\nexport const v = require("vm").runInThisContext("1");\n', None),
+    ("child-process-fork", 'import {fork} from "node:child_process";\nimport path from "node:path";\nexport const c = fork(path.join(__dirname, "../src/value.js"));\n', None),
+    ("child-process-dynamic", 'export const c = import("child_process");\n', None),
+    ("cluster-fork", 'import cluster from "node:cluster";\nexport const c = cluster.fork();\n', None),
+    ("jest-alias-require-actual", 'import {jest as j} from "@jest/globals";\nexport const v = j.requireActual("../src/value");\n', None),
+    ("jest-destructure-require-actual", 'declare const jest: any;\nconst {requireActual} = jest;\nexport const v = requireActual("../src/value");\n', None),
+    ("jest-element-require-actual", 'declare const jest: any;\nexport const v = jest["requireActual"]("../src/value");\n', None),
+    ("jest-alias-value", 'declare const jest: any;\nconst j = jest;\nexport const v = j.requireActual("../src/value");\n', None),
+    ("vi-alias-import", 'declare const vi: any;\nconst {importActual} = vi;\nexport const v = importActual("../src/value");\n', None),
+    ("jest-loader-value", 'declare const jest: any;\nconst load = jest.requireActual;\nexport const v = load("../src/value");\n', None),
 ]
 
 LOADER_NARROW = [
     ("declare-fn-require-param", 'declare function wrap(require: (id: string) => unknown): void;\nexport const x = 1;\n'),
     ("fn-type-require-param", 'export type Loader = (require: (id: string) => unknown) => void;\n'),
+    # Review seven: ordinary code that names a loader without running one.
+    ("instanceof-function", 'export function next<T>(value: T | ((p: T) => T), prev: T): T {\n  return value instanceof Function ? value(prev) : value;\n}\n'),
+    ("function-prototype", 'export const call = Function.prototype.call.bind(Object.prototype.hasOwnProperty);\n'),
+    ("ioredis-eval", 'declare const redis: {eval(s: string, n: number): Promise<unknown>};\nexport const r = () => redis.eval("return 1", 0);\n'),
+    ("jexl-eval", 'declare const jexl: any;\nexport const r = () => jexl.eval("a + 1", {a: 1});\n'),
+    ("temporal-worker-create", 'declare const Worker: {create(o: object): Promise<unknown>};\nexport const w = () => Worker.create({taskQueue: "q"});\n'),
+    ("interface-extends-worker", 'export interface TypedWorker extends Worker { post(n: number): void }\nexport const x = 1;\n'),
+    ("interface-extends-function", 'export interface Callable extends Function { tag: string }\nexport const x = 1;\n'),
+    ("feature-detect-worker", 'export const ok = typeof window !== "undefined" && !!window.Worker;\n'),
+    ("super-load", 'class A { _load() { return 1; } }\nexport class B extends A { _load() { return super._load() + 1; } }\n'),
+    ("define-window-property", 'Object.defineProperty(window, "matchMedia", {writable: true, value: () => ({matches: false})});\nexport const x = 1;\n'),
+    ("spy-on-window", 'declare const jest: any;\nexport const spy = jest.spyOn(window, "alert");\n'),
+    ("global-member", 'globalThis.fetch = async () => new Response("{}");\nexport const href = window.location.href;\n'),
+    ("jest-mock-call", 'declare const jest: any;\njest.mock("../src/value");\nexport const f = jest.fn();\n'),
+    ("this-constructor-name", 'export class AppError extends Error {\n  constructor(m: string) { super(m); this.name = this.constructor.name; }\n}\n'),
+    ("constructor-compare", 'export const plain = (o: object) => o.constructor === Object;\n'),
+    ("element-access", 'const table: Record<string, () => number> = {a: () => 1};\nconst k = "a";\nexport const v = table[k]();\n'),
 ]
 
 
@@ -882,6 +961,53 @@ def test_every_loader_form_is_followed_or_runs_whole(tmp_path: Path, text: str, 
 @needs_ts
 @pytest.mark.parametrize("text", [c[1] for c in LOADER_NARROW], ids=[c[0] for c in LOADER_NARROW])
 def test_a_declaration_named_like_a_loader_stays_narrow(tmp_path: Path, text: str) -> None:
+    made = _browser_repo(tmp_path, {GLOB_SPEC: text})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
+
+
+@needs_ts
+def test_a_script_a_followed_worker_imports_is_followed_or_runs_whole(tmp_path: Path) -> None:
+    helper = ('(function (root) { var api = {x: 1};\n'
+              '  if (typeof module === "object" && module.exports) module.exports = api; else root.helper = api;\n'
+              '})(this);\n')
+    made = _browser_repo(tmp_path, {
+        "web/src/worker.js": ('importScripts("./helper.js");\n'
+                              'self.onmessage = function () { postMessage(self.helper.x); };\n'
+                              'if (typeof module === "object") module.exports = {};\n'),
+        "web/src/helper.js": helper,
+        "web/specs/page.spec.ts": 'import "../src/helper.js";\nexport const url = "/";\n',
+        GLOB_SPEC: 'export const w = new Worker("../src/worker.js");\n',
+        "web/tsconfig.json": '{"compilerOptions":{"baseUrl":".","allowJs":true,"paths":{"@/*":["./src/*"]}}}',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/helper.js": helper.replace("x: 1", "x: 2")})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or GLOB_SPEC in answer["tests"], answer
+
+
+@needs_ts
+def test_a_component_named_like_a_loader_stays_narrow(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {
+        "web/tsconfig.json": '{"compilerOptions":{"baseUrl":".","jsx":"preserve","paths":{"@/*":["./src/*"]}}}',
+        "web/src/Worker.tsx": 'export function Worker(p: {name: string}) { return <li>{p.name}</li>; }\n',
+        "web/src/List.tsx": 'import {Worker} from "./Worker";\nexport const List = () => <ul><Worker name="a"/></ul>;\n',
+        GLOB_SPEC: 'import {List} from "../src/List";\nexport const l = List;\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("text", [
+    'export function bind(this: unknown) {\n  const self = this;\n  return [self].map(item => String(item));\n}\n',
+    'const modules = ["a", "b"];\nexport const names = modules.map(module => module.toUpperCase());\n',
+], ids=["self-variable", "module-parameter"])
+def test_a_local_named_like_the_global_object_stays_narrow(tmp_path: Path, text: str) -> None:
     made = _browser_repo(tmp_path, {GLOB_SPEC: text})
     base = made.git("rev-parse", "HEAD")
     made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
