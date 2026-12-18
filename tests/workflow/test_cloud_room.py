@@ -1774,9 +1774,10 @@ def test_review_program_gives_a_codex_reviewer_its_reserve_beside_uncounted_buil
     assert "Codex count full (3/2)" in held.stderr
 
 
+@pytest.mark.parametrize("left_by", ["same", "auto"])
 @pytest.mark.parametrize("program", ["cloud", "claude", "codex"])
 def test_review_program_leaves_the_ceiling_of_other_worker_programs_alone(
-    workflow: Workflow, program: str,
+    workflow: Workflow, program: str, left_by: str,
 ) -> None:
     """Under a worker program other than `auto`, the cloud's ceiling stays as it was: the pick
     reads it for builds, whose count `review_program` does not change."""
@@ -1788,12 +1789,15 @@ def test_review_program_leaves_the_ceiling_of_other_worker_programs_alone(
         head = workflow.add_pull_request(number)
         _keep(notes, number, _worker(_NOW - minutes * _MINUTE, launch_head=head))
         pulls[number] = _pull(head=head)
-    kept = {"ceiling": 12, "changed_at": _NOW - 7200, "launches": [], "program": program}
+    kept = {"ceiling": 12, "changed_at": _NOW - 7200, "launches": [], "in_flight": 2,
+            "program": program if left_by == "same" else "auto"}
     (notes / "cloud-ceiling.json").write_text(json.dumps(kept))
+    if left_by == "auto":
+        assert cloud.places(notes) == "2 in flight, ceiling 12"
 
     watched = _watch(workflow, _snapshot(workflow, pulls), _NOW, program)
 
     assert watched[0] == 0, watched
     state = json.loads((notes / "cloud-ceiling.json").read_text())
-    assert state == kept
+    assert state == {**kept, "program": program}
     assert cloud.places(notes) == ""
