@@ -23,7 +23,7 @@ def setup(path: str, config: dict) -> bool:
 
 def package_matches(package: str, globs: list[str]) -> bool:
     # Like Go's `./internal/...`, `./internal/**` covers `./internal` itself and `./**` covers `.`.
-    return matches(package, globs) or matches(package.rstrip("/") + "/", globs)
+    return matches(package, globs) or matches(package + "/", [glob for glob in globs if glob.endswith("/**")])
 
 
 def graph(root: Path, config: dict, files: set[str]) -> Graph:

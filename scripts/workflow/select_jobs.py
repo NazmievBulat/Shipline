@@ -123,11 +123,13 @@ class Selection:
         mapped = sources & graph.owners.keys()
         if not mapped:
             return None, None
+        # A source no test imports, such as an app entry point or one of several data
+        # readers, is still unmapped even when another source reaches a test.
+        for source in sorted(mapped):
+            if not graph.reached({source}):
+                return None, f"no {kind} test imports {source}"
         # A data path may also be an embed or a direct import.
-        if reached := graph.reached(mapped):
-            return reached, None
-        # A source no test imports, such as an app entry point, is still unmapped.
-        return None, f"no {kind} test imports {path}"
+        return graph.reached(mapped), None
 
     def suite(self, kind: str) -> Answer:
         config = getattr(self.config, kind)
@@ -262,13 +264,21 @@ def _whole(root: Path, base: str | None) -> str | None:
         return f"whole run for {event}"
     if os.getenv("GITHUB_REF") == "refs/heads/main":
         return "whole run on main"
-    # In a pull request's merge checkout the request is on the pull request head, a later parent.
-    commits = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
-    if any(ci_proof.whole_requested(git(root, "log", "-1", "--format=%B", "--end-of-options", sha))
-           for sha in commits[:1] + commits[2:]):
-        return "the commit requests whole suites"
     if not base:
         return "no change base was supplied"
+    try:
+        base = commit(root, base)
+    except Unavailable:
+        return "the change base is not a commit"
+    commits = git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    if event == "pull_request" and len(commits) > 2 and commits[1] == base:
+        # GitHub's merge checkout: the gate's request is on the pull request head, the second parent.
+        commits = commits[:1] + commits[2:]
+    else:
+        commits = commits[:1]
+    if any(ci_proof.whole_requested(git(root, "log", "-1", "--format=%B", "--end-of-options", sha))
+           for sha in commits):
+        return "the commit requests whole suites"
     return None
 
 
