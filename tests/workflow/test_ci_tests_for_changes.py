@@ -989,3 +989,11 @@ def test_a_failed_set_up_of_the_merged_tree_refuses_and_removes_it(workflow: Wor
     )
     assert _where(workflow) == []
     assert _worktrees(workflow) == [str(workflow.repo)]
+
+
+# The built-in browser selector's cases (`select_browser.py`) run in this file's CI shard: the
+# shard list in `.github/workflows/ci.yml` names each test file.
+from workflow import browser_selection_cases  # noqa: E402
+
+globals().update({name: case for name, case in vars(browser_selection_cases).items()
+                  if name.startswith("test_")})

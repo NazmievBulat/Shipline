@@ -1,4 +1,4 @@
-"""`shipline select browser`: the browser specs a change can reach, by the routes they visit.
+"""Cases of `shipline select browser`: the browser specs a change can reach, by the routes they visit.
 
 The fixture is a small single-page app in `fixtures/browser-app`: a shell (`index.html`,
 `main.tsx`, `App.tsx` and a bar that links to /about), a router of five routes, a standalone
