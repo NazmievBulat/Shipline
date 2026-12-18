@@ -59,6 +59,13 @@ push slots (`~/.local/state/workflow/pushes`), the time of the last start of any
 GitHub budget, the flow page, and the CI demand for the runner balancer
 (`~/.local/state/workflow/ci-demand.json`, which names the repository whose tick wrote it last).
 
+# Ticket start dependencies
+
+Put `After #605` on its own line in a draft ticket's description to hold its start while
+pull request 605 is open. Use one line per dependency. The tick combines these lines with
+rules such as `609 after 605` in `.local/workflow/start-plan` and names the open pull
+requests in the start status. Merging or closing a dependency clears its wait.
+
 # Dependency watch
 
 `shipline dependency-watch` fetches main, archives its fetched head into a private temporary
@@ -195,6 +202,15 @@ when it begins and once when it ends, and `session list` shows both allowances. 
 Cloud starts bypass the local memory and load checks. The tick waits when the
 5-hour usage exceeds 85% with more than an hour until reset, or usage is unreadable;
 under `auto` the usage switch above decides instead.
+
+`share_limit` controls how many running tickets may hold each file. With a limit of 3,
+a third ticket may start and a fourth waits. A directory named by a ticket holds the
+paths inside it. Each `hot_paths` pattern has a limit of one, and a pull request
+waiting in the merge train still holds its hot paths. A ticket with the configured
+blocker priority bypasses these limits and counts as a holder once it starts. A wait
+at either limit names the file, or the hot path pattern, and its holders in
+`start-status.json` and the wake check-in.
+
 An existing cloud reservation prevents a local worker or reviewer from starting.
 A launch refused before Claude was invoked is retried on a later tick, keeping
 its reservation. A missing View address after invocation is ambiguous: the tick
@@ -288,7 +304,7 @@ installation folder, even if the checkout has a file of the same name.
 | `data` | data-selection | Data path globs, schema globs and explicit reader globs. | none |
 | `dependency_watch` | dependency-watch | Snapshot dependency audits: prepare command lines, audits with run, format (bun-audit or pip-audit), optional cwd and lock_files, and minimum_severity (high by default). {root} is the snapshot path; commands run without a shell. Omitted means nothing to watch. | none |
 | `go` | go-selection | The Go module root and paths that run the whole Go suite. | none |
-| `hot_paths` | paths | GitHub path patterns whose matching tickets run separately and merge back to back within their priority. | `[]` |
+| `hot_paths` | paths | GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority. | `[]` |
 | `hunts.area_settings` | area_settings | Settings added to or overriding shared settings for a configured hunt area. | `{}` |
 | `hunts.areas` | areas | Area names mapped to lists of screen paths; omitted means one hunt runs at a time, on every screen. | `{}` |
 | `hunts.plans` | name | The checkout path of hunt plans named in a hunt sentence. | none |
@@ -320,6 +336,7 @@ installation folder, even if the checkout has a file of the same name.
 | `runner.planner_label` | name | The planner runner label; derived as `<label>-planner` when omitted. | none |
 | `runner.prefix` | name | The word naming runner images, services, network and containers; omitted means no runner figures. | none |
 | `session_prefix` | session-prefix | The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none. | none |
+| `share_limit` | positive-count | Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits. | `1` |
 | `state_folder` | name | The folder of workflow notes in the main checkout and each worktree. | `".local/workflow"` |
 | `ticket_repository` | repository | An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old. | none |
 | `tight_percent` | percent | Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other. | `85` |

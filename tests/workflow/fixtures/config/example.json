@@ -121,6 +121,7 @@
       "push_checkout": "tools/shipline/push-checkout",
       "push_checks": "tools/shipline/push-checks"
     },
+    "share_limit": 1,
     "hot_paths": [
       "src/example_app/models.py",
       "web/src/pages/**"
