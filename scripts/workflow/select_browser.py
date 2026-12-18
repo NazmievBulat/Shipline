@@ -53,8 +53,8 @@ _PAGES = (".html", ".htm")
 _OPAQUE = (".vue", ".svelte", ".astro", ".mdx")
 _EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
 _RUNTIME = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
-DEFAULT_TESTS = ["**/*.spec.ts", "**/*.test.ts", "**/*.spec.tsx", "**/*.test.tsx",
-                 "**/*.spec.js", "**/*.test.js", "**/*.spec.mjs", "**/*.cy.ts", "**/*.cy.js"]
+# Playwright's and Cypress's names, in every script kind.
+DEFAULT_TESTS = [f"**/*.{kind}{extension}" for kind in ("spec", "test", "cy") for extension in CODE]
 NAVIGATION = ("goto", "visit")
 # Calls that keep an address as it is, or one part of it.
 _PASSING = ("encodeURIComponent", "encodeURI", "String", "generatePath")
@@ -1025,14 +1025,81 @@ def addresses(shape: Shape) -> list[list[str]]:
     origin = re.match(r"(?:https?:)?//[^/]*", text)
     if origin:
         text = text[origin.end():] or "/"
+    fragment = re.search(r"#!?(/[^?#]*)", text)
     for mark in "?#":
         if mark in text:
             text = text[:text.index(mark)]
+    if fragment:
+        # A hash router reads its address from the fragment; the path stands too.
+        return [*addresses((text or "/",)), _segments(fragment.group(1))]
     if text.startswith("\0") and not origin:
         # A leading part may be an origin or one segment.
         rest = text[1:]
         return [_segments(rest), _segments(text)] if rest.startswith("/") or not rest else [_segments(text)]
     return [_segments(text)]
+
+
+# A link relative to the route that renders it, kept apart from addresses as `(RELATIVE, text)`.
+RELATIVE = "\1relative"
+_LINK_NAMES = ("to", "href")
+_LINK_CALLS = ("navigate", "push", "replace", "redirect")
+
+
+def _relative_link(text: str) -> bool:
+    return bool(re.fullmatch(r"(?:\.{1,2}/)*(?:\.{1,2}|[\w~.$:\0-]+(?:/[\w~.$:\0-]+)*)/?", text)) and "//" not in text
+
+
+def _link_place(tokens: list, index: int) -> bool:
+    """Whether the expression at `index` is a link's destination: `to="x"`, `href: "x"`,
+    `to={"x"}` or `navigate("x")`."""
+    before = [tokens[at] for at in range(max(index - 3, 0), index)]
+    if len(before) >= 2 and _is(before[-1], "=", ":") and before[-2].kind == "name" and before[-2].value in _LINK_NAMES:
+        return True
+    if len(before) == 3 and _is(before[2], "{") and _is(before[1], "=") and before[0].kind == "name" \
+            and before[0].value in _LINK_NAMES:
+        return True
+    return len(before) >= 2 and _is(before[-1], "(") and before[-2].kind == "name" and before[-2].value in _LINK_CALLS
+
+
+def _operand_end(module: "Module", index: int) -> int | None:
+    """Where an operand of `+` that starts at `index` ends: a string, a template or a name with
+    its members and calls."""
+    tokens = module.tokens
+    if index >= len(tokens):
+        return None
+    if tokens[index].kind == "string":
+        return index + 1
+    if tokens[index].kind == "tpl<":
+        return module.pair[index] + 1
+    if tokens[index].kind != "name":
+        return None
+    at = index + 1
+    while at < len(tokens):
+        if _is(tokens[at], ".", "?.") and at + 1 < len(tokens) and tokens[at + 1].kind == "name":
+            at += 2
+        elif _is(tokens[at], "(") and at in module.pair:
+            at = module.pair[at] + 1
+        else:
+            break
+    return at
+
+
+def resolve_relative(text: str, base: "Pattern") -> set[Shape]:
+    """The addresses a relative link may stand for from a route: against the route and each of
+    its parents, as a router may count `..` by routes or by segments."""
+    rest = [part for part in text.split("/") if part not in ("", ".", "..")]
+    prefix = [HOLE if kind != "text" else value for kind, value in base.parts]
+    found = set()
+    for size in range(len(prefix) + 1):
+        parts: list = []
+        for segment in prefix[:size] + rest:
+            parts.append("/")
+            if segment is HOLE:
+                parts.append(HOLE)
+            else:
+                parts.extend(HOLE if piece == "\0" else piece for piece in re.split("(\0)", segment) if piece)
+        found.add(tuple(parts) or ("/",))
+    return found
 
 
 @dataclass(frozen=True)
@@ -1778,7 +1845,7 @@ class Project:
             module = self.module(path)
             if isinstance(module, Module):
                 found |= self._referenced_in(module, 0, len(module.tokens), self.builders(module))
-        answer = frozenset(shape for shape in found if address_like(shape))
+        answer = frozenset(shape for shape in found if address_like(shape) or shape[:1] == (RELATIVE,))
         self.references[path] = answer
         return answer
 
@@ -1796,8 +1863,12 @@ class Project:
             if index in ignored or module.in_statement(index):
                 index += 1
                 continue
+            if token.kind in ("string", "name", "tpl<"):
+                found |= self._composed(module, index)
             if token.kind == "string":
                 found.add((token.value,))
+                if _relative_link(token.value) and (token.value.startswith(".") or _link_place(tokens, index)):
+                    found.add((RELATIVE, token.value))
             elif token.kind == "tpl<":
                 found |= self.value(module, index, module.pair[index] + 1,
                                     self.scope_at(module, index, None)) or frozenset()
@@ -1816,6 +1887,27 @@ class Project:
             index += 1
         return found
 
+    def _composed(self, module: Module, start: int) -> set[Shape]:
+        """The addresses `a + "/b"` stands for, when an operand starts at `start`."""
+        tokens = module.tokens
+        if start > 0 and _is(tokens[start - 1], "+", "."):
+            return set()
+        end = _operand_end(module, start)
+        if end is None or end >= len(tokens) or not _is(tokens[end], "+"):
+            return set()
+        while end is not None and end < len(tokens) and _is(tokens[end], "+"):
+            end = _operand_end(module, end + 1)
+        if end is None:
+            return set()
+        shapes = self.value(module, start, end, self.scope_at(module, start, None)) or frozenset()
+        found = {shape for shape in shapes if address_like(shape)}
+        for shape in shapes:
+            text = _text(shape)
+            if not address_like(shape) and _relative_link(text.replace("\0", "x")) and (
+                    text.startswith(".") or _link_place(tokens, start)):
+                found.add((RELATIVE, text))
+        return found
+
     # -- texts -----------------------------------------------------------------------------
 
     def namespaces(self, path: str) -> set[str] | None:
@@ -1827,6 +1919,19 @@ class Project:
         found: set[str] = set()
         tokens = module.tokens
         for index, token in enumerate(tokens):
+            if token.kind == "string" and (key := re.match(r"([\w.-]+):(?!//)\S", token.value)):
+                # `t("results:title")`: a key that names its namespace.
+                found.add(key.group(1))
+            elif token.kind == "name" and token.value == "ns" and index + 1 < len(tokens) and \
+                    _is(tokens[index + 1], "=", ":") and not (index > 0 and _is(tokens[index - 1], ".")):
+                # `<Trans ns="results">` and `{ns: "results"}`; any other value may name any namespace.
+                following = tokens[index + 2] if index + 2 < len(tokens) else None
+                if following is not None and _is(following, "{") and index + 3 < len(tokens):
+                    following = tokens[index + 3] if module.pair.get(index + 2) == index + 4 else None
+                if following is None or following.kind != "string":
+                    return None
+                found.add(following.value)
+                continue
             if not (token.kind == "name" and token.value in texts.get("calls", ()) and index + 1 < len(tokens)
                     and _is(tokens[index + 1], "(") and not (index > 0 and _is(tokens[index - 1], "."))):
                 continue
@@ -1864,6 +1969,7 @@ class Selector:
         self._reach: dict[str, Reach] = {}
         self._page_closures: dict[str, Closure] = {}
         self._shell_links: frozenset | None = None
+        self._basenames: list[str] | None = None
 
     # -- routes, pages, shell --------------------------------------------------------------
 
@@ -1943,7 +2049,7 @@ class Selector:
             skip = children + ([node["path"]] if node["path"] else [])
             node["entries"] = self._route_entries(module, node["span"], skip)
             node["links"] = frozenset(shape for shape in project._referenced_in(module, *node["span"], skip)
-                                      if address_like(shape))
+                                      if address_like(shape) or shape[:1] == (RELATIVE,))
         for node in ordered:
             if not (node["path"] or node["index"]):
                 continue
@@ -1953,8 +2059,9 @@ class Selector:
             while current is not None:
                 entries |= current["entries"]
                 current = current["parent"]
-            links |= node["links"]
             address = node["address"]
+            for shape in node["links"]:
+                links |= resolve_relative(shape[1], pattern(address)) if shape[:1] == (RELATIVE,) else {shape}
             if address in routes:
                 existing = routes[address]
                 routes[address] = Route(existing.pattern, existing.entries | entries, existing.references | links)
@@ -2054,7 +2161,7 @@ class Selector:
     @property
     def shell_links(self) -> frozenset:
         if self._shell_links is None:
-            self._shell_links = self._links(self.shell)
+            self._shell_links = self._links(self.shell, pattern("/"))
         return self._shell_links
 
     def route_closure(self, route: Route) -> Closure:
@@ -2062,17 +2169,53 @@ class Selector:
             self._route_closures[route.pattern.text] = self.project.closure(route.entries)
         return self._route_closures[route.pattern.text]
 
-    def _links(self, closure: Closure) -> frozenset:
+    @property
+    def basenames(self) -> list[str]:
+        """The address prefixes a router is mounted under (`basename`), from the router and the shell."""
+        if self._basenames is None:
+            found = set()
+            places = set(self.shell.files)
+            if self.config.get("router"):
+                places.add(self.config["router"])
+            for path in sorted(places):
+                module = self.project.module(path) if path.endswith(CODE) else None
+                if not isinstance(module, Module):
+                    continue
+                tokens = module.tokens
+                for index, token in enumerate(tokens[:-2]):
+                    if token.kind == "name" and token.value == "basename" and _is(tokens[index + 1], ":", "=") \
+                            and tokens[index + 2].kind == "string" and tokens[index + 2].value.strip("/"):
+                        found.add("/" + tokens[index + 2].value.strip("/"))
+            self._basenames = sorted(found)
+        return self._basenames
+
+    def based(self, shape: Shape) -> list[Shape]:
+        """An address as it is, and without a router's base."""
+        variants = [shape]
+        text = _text(shape)
+        origin = re.match(r"(?:https?:)?//[^/]*", text)
+        path = text[origin.end():] if origin else text
+        for base in self.basenames:
+            if path == base or path.startswith((base + "/", base + "?", base + "#")):
+                rest = path[len(base):] or "/"
+                variants.append(tuple(HOLE if part == "\0" else part for part in re.split("(\0)", "/" + rest.lstrip("/")) if part))
+        return variants
+
+    def _links(self, closure: Closure, base: Pattern) -> frozenset:
         router = self.config.get("router")
         found: set = set()
         for path in sorted(closure.files):
             if path != router:
                 found |= self.project.referenced(path)
-        return frozenset(found)
+        relative = {shape for shape in found if shape[:1] == (RELATIVE,)}
+        for shape in relative:
+            found |= resolve_relative(shape[1], base)
+        return frozenset(found - relative)
 
     def route_links(self, route: Route) -> frozenset:
         if route.pattern.text not in self._route_links:
-            self._route_links[route.pattern.text] = self._links(self.route_closure(route)) | route.references
+            self._route_links[route.pattern.text] = self._links(self.route_closure(route), route.pattern) | \
+                route.references
         return self._route_links[route.pattern.text]
 
     # -- specs ------------------------------------------------------------------------------
@@ -2102,16 +2245,21 @@ class Selector:
         start_routes: set[Pattern] = set()
         pages: set[str] = set()
         app = False
-        for shape in shapes:
+        unmatched = []
+        for shape in sorted(shapes, key=_text):
             if not address_like(shape, origin=True) and not _text(shape).startswith("\0"):
                 shape = ("/",) + shape
             opened = matching(shape, list(page_patterns))
             if opened:
                 pages |= {page_patterns[item] for item in opened}
                 continue
-            found = matching(shape, patterns)
+            found = set()
+            for variant in self.based(shape):
+                found |= set(matching(variant, patterns))
             app = True
-            start_routes |= set(found)
+            start_routes |= found
+            if not found:
+                unmatched.append(shape)
         reached: set[Pattern] = set()
         if app:
             pending = deque(start_routes)
@@ -2136,6 +2284,11 @@ class Selector:
             unknown.extend(closure.unknown)
         everything = [f"{place}: a goto destination cannot be resolved; {spec} runs for every change"
                       for place in unresolved]
+        everything += [f"{spec}: {_text(shape).replace(chr(0), '*')} matches no route or page; "
+                       f"{spec} runs for every change" for shape in unmatched]
+        if not shapes and not unresolved:
+            # Its navigation is where the selector cannot see it: a package, or a runner's setting.
+            everything.append(f"{spec}: no goto destination is found; {spec} runs for every change")
         answer = Reach(own.files, held, list(dict.fromkeys(unknown)), everything, {item.text for item in reached}, pages, app)
         self._reach[spec] = answer
         return answer
@@ -2169,6 +2322,8 @@ class Selector:
 
         if whole:
             return full(whole)
+        if not total:
+            return full("no spec matches the tests globs under specs")
         if not changed:
             return {"whole": False, "tests": [], "total": total, "reasons": ["no changed files"]}
         config = self.config
@@ -2250,7 +2405,9 @@ class Selector:
             return None, (f"{path}: no spec imports it, and the runner may load it by configuration; "
                           "name it under whole or ignore")
         if path.endswith(CODE):
-            return set(), "no page or spec loads it"
+            if any(self.reach(spec).everything for spec in self.specs):
+                return set(), "no route, page or spec loads it, beyond the specs that run for every change"
+            return set(), "no route, page or spec loads it"
         return None, f"{path}: no module imports it, and a page may fetch it by its address"
 
     def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
@@ -2380,7 +2537,7 @@ class _Runner:
         if found is None or found[0] != "decl":
             return
         target, declaration, where = found[1], found[2], found[3]
-        if project.app(target.path) or declaration.span is None or declaration.span[0] not in target.deferred:
+        if declaration.span is None or declaration.span[0] not in target.deferred:
             return
         thing = project.declared(target, declaration, where, 0)
         if following < len(tokens) and _is(tokens[following], ".", "?.") and following + 2 < len(tokens) and \

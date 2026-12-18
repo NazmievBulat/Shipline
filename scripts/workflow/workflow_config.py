@@ -986,7 +986,8 @@ def _browser_selection(value: Any, name: str) -> dict[str, Any] | None:
         paths(key)
     for key in ("shell", "router"):
         if key in value:
-            require(path(value[key]) and "*" not in value[key], key, "a checkout path")
+            require(path(value[key]) and "*" not in value[key] and not value[key].endswith("/"), key,
+                    "a checkout path of a file")
     for key, mirrored in (("routes", False), ("pages", True), ("aliases", False)):
         if key not in value:
             continue
@@ -994,8 +995,8 @@ def _browser_selection(value: Any, name: str) -> dict[str, Any] | None:
         require(isinstance(entries, dict) and bool(entries), key, "a nonempty object")
         for given, target in entries.items():
             if key == "aliases":
-                require(isinstance(given, str) and bool(given.strip()) and given.isprintable()
-                        and not given.startswith((".", "/")) and path(target), key,
+                require(isinstance(given, str) and bool(re.fullmatch(r"[^\s./\\][^\s\\]*", given))
+                        and given.isprintable() and path(target), key,
                         "an object of import prefixes to checkout paths")
             else:
                 require(address(given) and path(target), key, "an object of addresses to checkout paths")
@@ -1015,7 +1016,7 @@ def _browser_selection(value: Any, name: str) -> dict[str, Any] | None:
             isinstance(call, str) and re.fullmatch(r"[A-Za-z_$][\w$]*", call) for call in calls
         ), "texts.calls", "a nonempty list of function names")
         if "default" in texts:
-            require(isinstance(texts["default"], str) and bool(texts["default"]) and "/" not in texts["default"],
+            require(isinstance(texts["default"], str) and bool(re.fullmatch(r"[\w.-]+", texts["default"])),
                     "texts.default", "a namespace name")
     if "server" in value:
         server = value["server"]

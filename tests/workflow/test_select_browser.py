@@ -236,7 +236,7 @@ def test_the_reasons_name_what_held_each_change(tmp_path: Path) -> None:
         "web/e2e/helpers.ts: held by the specs that import it; 2 specs",
         "web/e2e/home.spec.ts: a spec; 1 spec",
         "web/src/components/Button.tsx: held by route /, page /design/buttons.html; 2 specs",
-        "web/src/components/Unused.test.ts: no page or spec loads it; 0 specs",
+        "web/src/components/Unused.test.ts: no route, page or spec loads it; 0 specs",
         "web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs",
     ]
 
@@ -487,8 +487,9 @@ def test_dollar_segments_are_parameters(tmp_path: Path) -> None:
                         "/profile": "web/src/pages/Profile.tsx"}}
     (root / "web/src/router.tsx").write_text("export const router = null;\n")
 
+    # No route of this table holds /, so the spec that starts there runs for every change.
     assert _picked(root, "web/src/components/Chart.tsx", config=table) == [
-        "web/e2e/helper.spec.ts", "web/e2e/results.spec.ts"]
+        "web/e2e/helper.spec.ts", "web/e2e/home.spec.ts", "web/e2e/results.spec.ts"]
 
 
 def test_an_unexpected_reader_error_gives_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -501,3 +502,126 @@ def test_an_unexpected_reader_error_gives_whole(tmp_path: Path, monkeypatch: pyt
     answer = _select(root, "web/src/pages/Profile.tsx")
     assert answer == {"whole": True, "tests": [], "total": 5,
                       "reasons": ["the selector could not read the sources"]}
+
+
+def _router(routes: str, options: str = "") -> str:
+    return ('import {createBrowserRouter} from "react-router-dom";\n'
+            'import {Home} from "./pages/Home";\nimport {Settings} from "./pages/Settings";\n'
+            'import {Profile} from "./pages/Profile";\nimport {About} from "./pages/About";\n'
+            'import {Advanced} from "./pages/Advanced";\n'
+            'const Results = () => import("./pages/Results");\n'
+            f"export const router = createBrowserRouter([\n{routes},\n"
+            '{path: "/results/:id", lazy: Results}\n'
+            f"]{options});\n")
+
+
+ADVANCED = {"web/src/pages/Advanced.tsx": "export function Advanced() { return <p>advanced</p>; }\n"}
+
+
+@pytest.mark.parametrize("router, address", [
+    # The router's own base, and an address a hash router reads from its fragment.
+    (_router('{path: "/", element: <Home />}, {path: "/settings", element: <Settings />},'
+             '{path: "/profile", element: <Profile />}, {path: "/about", element: <About />},'
+             '{path: "*", element: <About />}', ', {basename: "/app"}'), "/app/settings"),
+    (_router('{path: "/", element: <Home />}, {path: "/settings", element: <Settings />},'
+             '{path: "/profile", element: <Profile />}, {path: "/about", element: <About />}'), "/#/settings"),
+], ids=["basename", "hash"])
+def test_a_router_base_and_a_hash_address_reach_their_route(tmp_path: Path, router: str, address: str) -> None:
+    root = _app(tmp_path, {**ADVANCED, "web/src/router.tsx": router,
+                           "web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
+                           f'test("s", async ({{page}}) => {{ await page.goto("{address}"); }});\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_an_address_no_route_or_page_matches_makes_its_spec_run_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
+                           'test("s", async ({page}) => { await page.goto("/nowhere/at/all"); });\n'})
+
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer["tests"] == ["web/e2e/settings.spec.ts"]
+    assert "web/e2e/settings.spec.ts: /nowhere/at/all matches no route or page; " \
+           "web/e2e/settings.spec.ts runs for every change" in answer["reasons"]
+
+
+@pytest.mark.parametrize("helper, specifier, config", [
+    # A helper kept with the application's sources, and one in a workspace package the
+    # selector cannot read.
+    ("web/src/testing/e2e.ts", "../src/testing/e2e", CONFIG),
+    ("packages/e2e-kit/index.ts", "@example-app/e2e-kit", CONFIG),
+], ids=["sources", "package"])
+def test_a_spec_whose_navigation_the_selector_cannot_see_runs_for_every_change(
+        tmp_path: Path, helper: str, specifier: str, config: dict) -> None:
+    root = _app(tmp_path, {
+        helper: 'export async function openSettings(page) { await page.goto("/settings"); }\n',
+        "web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
+        f'import {{openSettings}} from "{specifier}";\n'
+        'test("s", async ({page}) => { await openSettings(page); });\n'})
+
+    assert "web/e2e/settings.spec.ts" in _select(root, "web/src/pages/Settings.tsx", config=config)["tests"]
+
+
+def test_a_helper_kept_with_the_sources_is_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/testing/e2e.ts": 'export async function openSettings(page) { await page.goto("/settings"); }\n',
+        "web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
+        'import {openSettings} from "../src/testing/e2e";\n'
+        'test("s", async ({page}) => { await page.goto("/about"); await openSettings(page); });\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("link", ['<Link to="advanced">More</Link>', '<Link to="./advanced">More</Link>',
+                                  '<Link to="../settings/advanced">More</Link>',
+                                  '<Link to={BASE + "/advanced"}>More</Link>'],
+                         ids=["bare", "dot", "parent", "composed"])
+def test_relative_and_composed_links_reach_their_route(tmp_path: Path, link: str) -> None:
+    root = _app(tmp_path, {
+        **ADVANCED,
+        "web/src/router.tsx": _router(
+            '{path: "/", element: <Home />}, {path: "/settings", element: <Settings />},'
+            '{path: "/settings/advanced", element: <Advanced />},'
+            '{path: "/profile", element: <Profile />}, {path: "/about", element: <About />}'),
+        "web/src/pages/Settings.tsx": 'import {Link} from "react-router-dom";\nconst BASE = "/settings";\n'
+        f"export function Settings() {{ return {link}; }}\n"})
+
+    assert _picked(root, "web/src/pages/Advanced.tsx") == ["web/e2e/settings.spec.ts"]
+
+
+def test_the_default_spec_names_cover_every_script_kind(tmp_path: Path) -> None:
+    visit = 'describe("s", () => { it("s", () => { cy.visit("/settings"); }); });\n'
+    names = ["web/e2e/a.cy.tsx", "web/e2e/b.cy.jsx", "web/e2e/c.spec.jsx", "web/e2e/d.test.jsx",
+             "web/e2e/e.spec.mts", "web/e2e/f.test.cjs"]
+    root = _app(tmp_path, dict.fromkeys(names, visit))
+    answer = _select(root, "web/src/pages/Settings.tsx")
+    assert set(names) <= set(answer["tests"])
+    assert answer["total"] == len(SPECS) + len(names)
+
+
+def test_no_spec_gives_whole(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+
+    answer = _select(root, "web/src/pages/Settings.tsx", config={**CONFIG, "tests": ["e2e/**/*.spec.ts"]})
+    assert answer["whole"] and answer["reasons"] == ["no spec matches the tests globs under specs"]
+
+
+@pytest.mark.parametrize("use", ['t("results:title")', '<Trans ns="results" i18nKey="title" />',
+                                 'useTranslation(["home", "results"])'], ids=["key", "attribute", "list"])
+def test_a_namespace_named_in_a_key_or_an_ns_attribute_is_used(tmp_path: Path, use: str) -> None:
+    root = _app(tmp_path, {
+        "web/src/pages/Settings.tsx": 'import {useTranslation, Trans} from "react-i18next";\n'
+        'export function Settings() { const {t} = useTranslation("home"); '
+        f"return <p>{{{use}}}</p>; }}\n"})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/locales/en/results.json")
+
+
+def test_a_change_no_spec_loads_says_which_specs_run_anyway(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/pages/Spare.tsx": "export const spare = 1;\n",
+                           "web/e2e/settings.spec.ts": 'import {test} from "@playwright/test";\n'
+                           'test("s", async ({page}) => { await page.goto(process.env.START); });\n'})
+
+    answer = _select(root, "web/src/pages/Spare.tsx")
+    assert answer["tests"] == ["web/e2e/settings.spec.ts"]
+    assert answer["reasons"][0] == ("web/src/pages/Spare.tsx: no route, page or spec loads it, "
+                                    "beyond the specs that run for every change; 0 specs")
