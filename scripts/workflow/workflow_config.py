@@ -559,7 +559,7 @@ class Config:
     cloud_sessions: int = option('count', 20, 'Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it.', example=20, optional=True, position=28)
     cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
-    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept for Codex reviews. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=35)
+    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept for Codex reviews, at most one fewer than codex_workers. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=35)
     codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, shell=(54, 'CODEX_WORKERS'), position=29)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(

@@ -995,6 +995,71 @@ def test_cloud_send_back_keeps_round_attribution_when_reviews_are_late(
     assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
 
 
+@pytest.mark.parametrize("program", ["auto", "claude"])
+def test_a_cloud_review_launch_outranks_an_earlier_codex_start_after_a_merge(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A Codex start kept for round 1 never published; a cloud reviewer started later did, and
+    the pull request merged before a tick saw it in flight. The round is Claude's."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    _keep(notes, 7, _reviewer(_NOW + 600, launch_head=head, first_report_at=_NOW + 660))
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 900, UTC).isoformat(),
+    }]))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head, state="MERGED")})
+    assert _watch(workflow, snapshot, _NOW + 1200, program)[0] == 0
+    assert _watch(workflow, snapshot, _NOW + 1380, program)[0] == 0
+    snapshot.write_text("{}")
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+    assert not runs.exists()
+    # The record of the merged pull request stays; its launch is kept once, not every tick.
+    assert _watch(workflow, snapshot, _NOW + 1560, program)[0] == 0
+    assert not runs.exists()
+
+
+def test_a_cloud_launch_kept_out_of_order_still_loses_to_a_later_start(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW + 300}]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW + 60))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 120)[0] == 0
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 900, UTC).isoformat(),
+    }]))
+    snapshot = _snapshot(workflow, {})
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
+
+
+def test_an_unreadable_run_file_does_not_stop_a_cloud_reviewer_watch(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
+
+    _watch(workflow, _snapshot(workflow, {7: _pull(draft=True, head=head)}), _NOW + 180)
+
+    assert not (notes / "cloud-7").exists()
+
+
 def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Workflow) -> None:
     head = workflow.add_pull_request(7, draft=False)
     env = _auto(workflow)
@@ -1042,6 +1107,20 @@ def test_review_program_uses_reserved_places_before_worker_places(workflow: Work
     assert workflow.run("stop", "ticket-8").returncode == 0
     overflow = workflow.run("start", "review", "10", "codex", env=defer)
     assert overflow.returncode == 0, overflow.stdout + overflow.stderr
+
+
+@pytest.mark.parametrize(("workers", "reserve", "kept"), [(2, 2, 1), (2, 5, 1), (1, 2, 0), (3, 1, 1)])
+def test_review_reserve_always_leaves_a_codex_worker_place(
+    workflow: Workflow, workers: int, reserve: int, kept: int,
+) -> None:
+    workflow.add_pull_request(8)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_review_reserve": reserve, "codex_workers": workers}))
+
+    assert workflow.run("codex-worker-occupancy").stdout.strip() == str(kept)
+    started = workflow.run("start", "worker", "8", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert started.returncode == 0, started.stdout + started.stderr
 
 
 def test_review_program_does_not_start_a_codex_reviewer_on_a_draft(workflow: Workflow) -> None:

@@ -65,7 +65,9 @@ def _publisher(folder: Path, runs: list[dict], review: dict) -> str | None:
     head = review.get("commit_id") or ""
     if review.get("state") == "PENDING" or not isinstance(head, str) or not _HEAD.fullmatch(head):
         return None
-    for run in reversed(runs):
+    # The latest start before the round, whatever order the starts were kept in.
+    order = sorted(range(len(runs)), key=lambda index: (runs[index]["at"], index), reverse=True)
+    for run in (runs[index] for index in order):
         if submitted < run["at"]:
             continue
         if head == run["head"] or gate.command(

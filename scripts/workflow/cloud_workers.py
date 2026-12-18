@@ -1321,13 +1321,16 @@ def _review_done(
             head = pull.get("headRefOid")
             started_at = _whole(record.get("started_at"))
             if (not record.get("round_at") and started_at is not None
-                    and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+                    and record.get("launch_kept") != started_at and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
                 # The review listing can lag the draft transition. Keep the launch for the
                 # same reporter that follows local reviews after their sessions end.
                 from reviewer_start import record_run
 
                 round_number = str(int(str(record.get("round_before") or 0)) + 1)
-                record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
+                try:
+                    record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
+                except (OSError, ValueError) as error:
+                    print(f"{path.name}: cannot keep its launch: {error}", file=sys.stderr)
             path.unlink()
             print(f"{path.name}: review sent back; the worker takes the pull request")
             return True
@@ -1363,12 +1366,38 @@ def _review_done(
     return True
 
 
+def _keep_launch(notes: Path, record: dict[str, object], number: str) -> bool:
+    """Keeps a launched cloud reviewer's start among the round's runs, once a launch, as a local
+    start is kept: the reporter then names the program that started last before the round, even
+    when the pull request closes before a tick sees the cloud reviewer's round. Whether the
+    record changed."""
+    head = record.get("launch_head")
+    started_at = _whole(record.get("started_at"))
+    if (_role(record) != "review" or not _launched(record) or record.get("round_at")
+            or started_at is None or record.get("launch_kept") == started_at
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        return False
+    from reviewer_start import record_run
+
+    round_number = str(int(str(record.get("round_before") or 0)) + 1)
+    try:
+        record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
+    except (OSError, ValueError) as error:
+        # The round's report names the unreadable runs; the record's own watch goes on.
+        print(f"cloud-{number}: cannot keep its launch: {error}", file=sys.stderr)
+        return False
+    record["launch_kept"] = started_at
+    return True
+
+
 def _note_round(
     notes: Path, record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
 ) -> bool:
-    """Notes a reviewer's round published since its start, once; whether it was noted."""
+    """Notes a reviewer's round published since its start, once, and keeps its launch among
+    the round's runs; whether the record changed."""
+    kept = _keep_launch(notes, record, number)
     if _role(record) != "review" or not in_flight(record, pull):
-        return False
+        return kept
     before = int(str(record.get("round_before") or 0))
     newer = [found for found in _rounds(number) if found[0] > before]
     if newer:
@@ -1377,7 +1406,7 @@ def _note_round(
         round_number, result = max(newer)
         queue_round(notes, number, round_number, "Claude (cloud)")
         record.update(round_at=now, round_result=result)
-    return bool(newer)
+    return bool(newer) or kept
 
 
 def _watch_room(notes: Path, snapshot: Path, program: str) -> int:

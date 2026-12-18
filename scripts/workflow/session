@@ -934,15 +934,24 @@ codex_counts() {
   printf '%s %s\n' "$workers" "$reviews"
 }
 
+# The reserve in force: it always leaves at least one of `codex_workers` to Codex workers.
+codex_review_reserve() {
+  local reserve=$SHIPLINE_CODEX_REVIEW_RESERVE limit=$SHIPLINE_CODEX_WORKERS
+  ((reserve < limit)) || reserve=$((limit > 0 ? limit - 1 : 0))
+  echo "$reserve"
+}
+
 codex_worker_occupancy() {
-  local workers=$1 reviews=$2 reserve=$SHIPLINE_CODEX_REVIEW_RESERVE
+  local workers=$1 reviews=$2 reserve
+  reserve=$(codex_review_reserve)
   echo "$((workers + (reviews > reserve ? reviews : reserve)))"
 }
 
 codex_room_short() {
   local kind=$1 workers reviews
   read -r workers reviews < <(codex_counts)
-  local count=$((workers + reviews)) limit=$SHIPLINE_CODEX_WORKERS reserve=$SHIPLINE_CODEX_REVIEW_RESERVE
+  local count=$((workers + reviews)) limit=$SHIPLINE_CODEX_WORKERS reserve
+  reserve=$(codex_review_reserve)
   if ((count >= limit)); then
     reason="Codex count full ($count/$limit)"
   elif [[ $kind == worker ]] && (($(codex_worker_occupancy "$workers" "$reviews") >= limit)); then
