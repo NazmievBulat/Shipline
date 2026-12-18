@@ -50,10 +50,13 @@ named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve impor
 uses TypeScript's resolver with the project's path aliases and follows static imports,
 re-exports, literal dynamic imports, `require` and `require.resolve`, and the module named by
 a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`.
-A relative import of a tracked file the compiler does not resolve, such as a stylesheet or
-an image, is an edge to that file. Computed or unresolved imports use the whole suite, and
-so do loaders the graph cannot follow: `import.meta.glob`, `require.context`,
-`createRequire`, `new URL(…, import.meta.url)`, and `require` passed around as a value. A JavaScript file that uses
+A relative import of a tracked file that cannot import anything in turn is an edge to that
+file: an image other than SVG, a font, media, `.txt`, `.csv`, or a stylesheet with no
+`@import`, `@use`, `@forward`, `composes` or `url()`. Computed or unresolved imports use the
+whole suite, including a Vue or Svelte component, and so do loaders the graph cannot follow:
+`import.meta.glob`, `require.context`, any use of `createRequire`,
+`new URL(…, import.meta.url)`, a member named `require` such as `module.require`, and
+`require` passed around as a value. A JavaScript file that uses
 `require`, `exports` or `module.exports` is a CommonJS module, not a global source.
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
 the import graph as setup or data. Run setup using trusted tooling and keep the compiler
@@ -74,11 +77,13 @@ Each reader counts as if it had changed itself, unless another selector claims i
 
 One rule decides which selector claims a file, in the suites and in the job matrix alike. A
 `.go` file is Go's, and a TypeScript or JavaScript file is TypeScript's, where that selector
-is configured and its module or `ts.roots` hold the file. Otherwise the file's language and
-each configured selector whose module or `ts.roots` hold it all claim it. So an SQL seed or
-a shell script belongs to the module or roots around it, a JavaScript asset in the Go module
-outside every TypeScript root is Go's as well, and a module at the checkout root does not
-claim TypeScript files that `ts.roots` hold.
+is configured and its module or `ts.roots` hold the file. Another selector whose folder
+holding the file is nearer, deeper in the checkout, claims it as well. Otherwise the file's
+language and each configured selector whose module or `ts.roots` hold it all claim it. So an
+SQL seed or a shell script belongs to the module or roots around it, and a JavaScript asset
+in the Go module is Go's as well, even under `ts.roots` of `.`. A module at the checkout root
+does not claim TypeScript files that `ts.roots` hold, and TypeScript roots inside the module
+keep their own TypeScript files.
 
 - A reader that a selector's graph holds selects the tests that import it. If no test
   imports it, that selector runs whole.
@@ -91,8 +96,9 @@ claim TypeScript files that `ts.roots` hold.
 - A reader that another selector claims is left to that selector.
 
 In the job matrix, every reader must reach a job, as it would if it changed alone, or the
-whole matrix runs. A data file inside a selector's module or roots with no reader in its
-graph runs that selector's jobs, as it runs its suite whole.
+whole matrix runs. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+whole matrix. A data file inside a selector's module or roots with no reader in its graph
+runs that selector's jobs, as it runs its suite whole.
 
 The suites and the matrix differ in one way. A suite runs whole for any changed file its
 graph does not hold, whatever its language, so a Go-only change runs the TypeScript suite

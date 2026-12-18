@@ -517,3 +517,96 @@ def test_a_stylesheet_import_is_an_edge_to_the_stylesheet(tmp_path: Path) -> Non
     made.commit({"web/src/style.css": "body { color: red }\n"})
     answer = made.answer("ts", base)
     assert answer["tests"] == ["web/specs/reader.spec.ts"] and not answer["whole"], answer
+
+
+# Round four, review three.
+
+
+@needs_ts
+@pytest.mark.parametrize("asset", [
+    ("web/src/Comp.vue", '<script lang="ts">\nimport {value} from "./value";\nexport default {value};\n</script>\n',
+     "../src/Comp.vue"),
+    ("web/src/app.css", '@import "./theme.css";\n', "../src/app.css"),
+], ids=["vue", "css-import"])
+def test_an_asset_that_can_import_runs_the_typescript_suite_whole(tmp_path: Path, asset: tuple) -> None:
+    name, text, specifier = asset
+    made = _browser_repo(tmp_path, {
+        "web/src/types.d.ts": 'declare module "*.vue";\ndeclare module "*.css";\n',
+        name: text, "web/src/theme.css": "body {}\n",
+        "web/specs/glob.spec.ts": f'import "{specifier}";\nexport const ok = 1;\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n", "web/src/theme.css": "body { color: red }\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import could not be resolved"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("loader", [
+    'declare const module: any;\nexport const v = module.require("../src/value");\n',
+    'declare const require: any;\nexport const v = require.main.require("../src/value");\n',
+    'export const v = (globalThis as any).require("../src/value");\n',
+    'import {createRequire as cr} from "node:module";\nconst load = cr(__filename);\nexport const v = load("../src/value");\n',
+], ids=["module-require", "main-require", "global-require", "create-require-alias"])
+def test_any_other_require_runs_the_typescript_suite_whole(tmp_path: Path, loader: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": loader})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import is computed at runtime"], answer
+
+
+@needs_ts
+def test_require_in_a_type_query_is_not_a_loader(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts":
+                                    'declare const require: any;\ntype R = typeof require.resolve;\nexport const r: R | null = null;\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    assert made.answer("ts", base)["tests"] == ["web/specs/page.spec.ts"]
+
+
+@needs_go
+def test_a_reader_that_is_ci_configuration_runs_the_whole_matrix(tmp_path: Path) -> None:
+    workflow = "on: pull_request\njobs:\n  db:\n    runs-on: ubuntu-latest\n    steps:\n      - run: psql < data/seed.sql\n"
+    files = {**GO_FILES, "data/seed.sql": "select 1;\n", ".github/workflows/db.yml": workflow,
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "seed.sql"\n'}
+    config = _go_config(**{"CI: go": {"go": ["./**"]}, "CI: integration": {"paths": ["integration/**"]},
+                           "CI: meta": {"paths": [".github/**"]}})
+    config["data"] = {"paths": ["data/**"]}
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/seed.sql": "select 2;\n"})
+    plan = made.answer("jobs", base)
+    assert plan["whole"] and plan["reasons"] == [
+        "selection or CI configuration changed: .github/workflows/db.yml reads data/seed.sql"], plan
+
+
+@needs_both
+def test_a_script_file_in_the_go_module_under_a_root_ts_tree_keeps_the_go_jobs(tmp_path: Path) -> None:
+    """`ts.roots` of `.` holds everything, but the Go module is the nearer tree."""
+    files = {**GO_FILES, **TS_FILES, "server/web/static/app.js": "console.log(1);\n",
+             "server/web/web.go": "package web\n",
+             "server/web/web_test.go": 'package web\nimport (\n"os"\n"testing"\n)\n'
+                                       'func TestA(t *testing.T) { _, _ = os.ReadFile("static/app.js") }\n'}
+    config = _go_config(**{"CI: go": {"go": ["./**"]}, "CI: browser": {"ts": ["web/specs/**"]}})
+    config["ts"] = {"roots": ["."], "tsconfig": "web/tsconfig.json"}
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/web/static/app.js": "console.log(2);\n"})
+    assert made.answer("go", base)["whole"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "CI: go" in _names(plan), plan
+
+
+@needs_both
+def test_typescript_roots_inside_the_go_module_keep_typescript_files_typescript_s(tmp_path: Path) -> None:
+    """The nearer tree decides: roots inside the module leave a TypeScript change to the
+    browser jobs."""
+    files = {**GO_FILES, **{f"server/{name}": text for name, text in TS_FILES.items()}}
+    config = _go_config(**{"CI: go": {"go": ["./**"]}, "CI: browser": {"ts": ["server/web/specs/**"]}})
+    config["ts"] = {"roots": ["server/web"], "tsconfig": "server/web/tsconfig.json"}
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/web/src/value.ts": "export const value = 9;\n"})
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"CI: browser"}, plan

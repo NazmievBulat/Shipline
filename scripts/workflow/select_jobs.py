@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from functools import cached_property
 from graphlib import TopologicalSorter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import ci_proof
 import select_data
@@ -122,10 +122,20 @@ class Selection:
         language = {kind for kind, suffixes in _LANGUAGES.items() if suffix in suffixes}
         if not tree:
             return language
-        trees = {kind for kind in _LANGUAGES if getattr(self.config, kind) and (
-            under(source, self.config.go["module"]) if kind == "go"
-            else select_ts.roots(source, self.config.ts))}
-        return (language & trees) or (language | trees)
+        # The depth of the nearest folder of each selector that holds the file; `.` is 0.
+        folders = {"go": [self.config.go["module"]] if self.config.go else [],
+                   "ts": self.config.ts["roots"] if self.config.ts else []}
+        depth = {kind: max(0 if folder == "." else len(PurePosixPath(folder).parts)
+                           for folder in held)
+                 for kind in _LANGUAGES if (held := [folder for folder in folders[kind]
+                                                     if under(source, folder)])}
+        owned = language & depth.keys()
+        if not owned:
+            return language | depth.keys()
+        # A nearer tree of another selector, such as the Go module under roots of `.`, claims
+        # the file as well.
+        nearest = max(depth[kind] for kind in owned)
+        return owned | {kind for kind, level in depth.items() if level > nearest}
 
     def impact(self, kind: str, path: str, sources: set[str], *,
                unclaimed: bool = True) -> tuple[set[str] | None, str | None]:
@@ -288,6 +298,11 @@ class Selection:
                 readers = self.data_readers.get(path)
                 if readers is not None and not readers:
                     return full(f"unmapped data input: {path}")
+                # A reader that is selection or CI configuration, or a schema, runs the whole
+                # matrix, as it would if it changed alone.
+                for reader in sorted((readers or set()) - {path}):
+                    if reason := self.whole_for("data", reader):
+                        return full(f"{reason} reads {path}")
                 direct = self._direct(parts, kinds, path, {path} | (readers or set()))
                 if not direct:
                     return full(f"change reaches no configured job: {path}")
