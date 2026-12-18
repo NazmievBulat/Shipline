@@ -33,6 +33,8 @@ allow one holder each. Blockers bypass both limits. A start also follows the lin
     hold all          nothing starts by itself
 
 A line not understood holds every start too, as `hold all` does, until it is written so it is.
+A line `After #605` in a ticket's description also holds that ticket while 605 is open.
+These dependencies are combined with `after` rules in the start plan.
 
 It starts, by getting the label `workflow` (the next tick's worker start does the rest). Each
 start is routed as that worker start will route it (the ticket's recorded program, else the
@@ -132,6 +134,7 @@ OWNER_MARK = "Start: owner only"
 PATH = re.compile(r"[^\s`'\"<>|*?:/-][^\s`'\"<>|*?:]*")
 FILES_HEADING = re.compile(r"^#{1,6}[ \t]+Files[ \t]*:?[ \t]*$", re.IGNORECASE)
 ANY_HEADING = re.compile(r"^#{1,6}[ \t]")
+DESCRIPTION_AFTER = re.compile(r"After #([0-9]+)")
 PLAN_AFTER = re.compile(r"([0-9]+)[ \t]+after[ \t]+([0-9]+)")
 PLAN_HOLD = re.compile(r"hold[ \t]+([0-9]+|all)")
 
@@ -188,12 +191,13 @@ def heading_files(body: str) -> list[str]:
     paths: list[str] = []
     inside = False
     for line in body.splitlines():
-        if FILES_HEADING.match(line.strip()):
+        line = line.strip()
+        if FILES_HEADING.match(line):
             inside = True
             continue
-        if inside and ANY_HEADING.match(line.strip()):
+        if inside and ANY_HEADING.match(line):
             break
-        if not inside or not line.strip():
+        if not inside or not line or DESCRIPTION_AFTER.fullmatch(line):
             continue
         quoted = re.findall(r"`([^`]+)`", line)
         words = quoted or [re.sub(r"^\s*(?:[-*+]|[0-9]+[.)])\s+", "", line).split()[0]]
@@ -369,8 +373,14 @@ class Files:
         number, head = str(pull["number"]), pull["headRefOid"]
         body = pull.get("body") or ""
         kept = self.kept(number)
-        if kept and kept[1][-1] == head and (kept[1][0] == "diff" or kept[1][1] == digest(body)):
-            return kept[0]
+        if kept and kept[1][-1] == head:
+            kind = kept[1][0]
+            if kind == "diff" or (
+                kept[1][1] == digest(body)
+                # Older heading records may have read an After line as a file.
+                and (kind != "heading" or kept[0] == heading_files(body))
+            ):
+                return kept[0]
         if number in fetched:
             try:
                 if paths := self.diff(number):
@@ -850,8 +860,17 @@ class Queue:
         number = str(pull["number"])
         if number in self.held:
             return f"hold {number} in start-plan"
-        if waits := sorted(self.after.get(number, set()) & set(self.open_pulls), key=int):
-            return f"{number} after {', '.join(waits)} in start-plan"
+        planned = self.after.get(number, set()) & self.open_pulls.keys()
+        described = {
+            match[1].lstrip("0")
+            for line in (pull.get("body") or "").splitlines()
+            if (match := DESCRIPTION_AFTER.fullmatch(line.strip()))
+        } & self.open_pulls.keys()
+        if waits := sorted(planned | described, key=int):
+            sources = "start-plan" if planned else "description"
+            if planned and described:
+                sources += " and description"
+            return f"{number} after {', '.join(waits)} in {sources}"
         if pull.get("baseRefName") != "main":
             base = pull.get("baseRefName")
             branches = {other.get("headRefName"): n for n, other in self.open_pulls.items()}

@@ -57,9 +57,10 @@
 #      (`cloud_workers.py wake`).
 #   9. After the starts of step 6, the next draft without the label gets it when one may start
 #      (`ticket_starts.py`: by priority, then the older ticket, within the per-file and hot-path
-#      limits, which blockers bypass). The `start-plan` still applies. A start on the machine
-#      needs 10 minutes of room and 5 minutes since the last start, at most one a tick. A cloud
-#      start needs room in the cloud and in the usage window, up to `cloud_starts_per_tick` (6).
+#      limits, which blockers bypass). The `start-plan` and the `After #N` lines of its description
+#      still apply. A start on the machine needs 10 minutes of room and 5 minutes since the last
+#      start, at most one a tick. A cloud start needs room in the cloud and in the usage window,
+#      up to `cloud_starts_per_tick` (6).
 #      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
