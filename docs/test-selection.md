@@ -153,7 +153,8 @@ that graph even when nothing names it.
 
 The scan sees names, not paths built at run time: a reader that lists a folder, as in
 `os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
-another file happens to name is placed by that file alone.
+another file happens to name is placed by that file alone, and one that a Go package embeds
+or a TypeScript module imports is placed by that graph alone.
 
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
 Each reader counts as if it had changed itself, unless another selector claims it.
