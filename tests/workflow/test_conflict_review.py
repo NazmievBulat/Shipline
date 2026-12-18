@@ -1838,3 +1838,27 @@ def test_codex_conflict_reviewer_starts_outside_the_review_count(
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-7")
+
+
+def test_review_program_waits_with_a_conflict_resolution_while_claude_is_tight(
+    workflow: Workflow,
+) -> None:
+    """A conflict resolution's reviewer is chosen by `conflict_review` and stays local, as under
+    `review_program` claude: with Claude tight its hand-back waits, and no Claude reviewer starts
+    on a route meant for Codex."""
+    head, _ = _codex_conflict(workflow)
+    # The merge is begun on the published head, as the merge line begins it.
+    workflow.set_pull_request(7, "OPEN", head)
+    _program(workflow, "claude")
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    now = 1792432800
+    workflow.usage(90, time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("review-7"), done.stdout
+    assert not workflow.is_running("codex-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+    assert "7 waits for Claude: its usage is tight" in done.stdout

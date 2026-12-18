@@ -1490,6 +1490,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
                 for key in ("launch_head", "life_at") if isinstance(first, dict) else ():
                     if key not in record and first.get(key):
                         record[key] = first[key]
+                # A start kept ahead of the clock is lowered once, as a record under `auto` is.
+                lowered = first.get("started_at") if isinstance(first, dict) else None
+                if type(lowered) is int and type(record.get("started_at")) is int and lowered < record["started_at"]:
+                    record["started_at"] = lowered
                 note_life(record, pull, now)
                 seen_only.append((mark, record))
                 looked.append((path, record, pull))
@@ -1566,7 +1570,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     if program != "auto":
         state["queued"] = sorted(mark for mark, record in seen_only if record.get("review_queue_noted"))
         state["seen"] = {
-            mark: {key: record[key] for key in ("launch_head", "life_at") if record.get(key)}
+            mark: {key: record[key] for key in ("launch_head", "life_at", "started_at") if record.get(key)}
             for mark, record in seen_only
         }
         _write(notes / REVIEW_CEILING, {**state, "program": program})

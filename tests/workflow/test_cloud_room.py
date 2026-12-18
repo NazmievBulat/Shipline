@@ -2028,7 +2028,7 @@ def test_review_program_review_room_keeps_a_workers_first_life(
 
     state = json.loads((notes / "cloud-review-ceiling.json").read_text())
     assert state["seen"] == {f"cloud-7 {_NOW - 30 * _MINUTE}": {
-        "launch_head": _HEAD, "life_at": _NOW - 25 * _MINUTE}}
+        "launch_head": _HEAD, "life_at": _NOW - 25 * _MINUTE, "started_at": _NOW - 30 * _MINUTE}}
     assert state["ceiling"] == 2
 
 
@@ -2078,3 +2078,22 @@ def test_review_program_spends_no_routing_reads_on_a_reviewed_stacked_head(
     assert done.returncode == 0, done.stdout + done.stderr
     assert not workflow.is_running("codex-7")
     assert not workflow.calls("gh pr diff 7")
+
+
+@pytest.mark.parametrize("program", ["auto", "claude"])
+def test_review_program_review_room_keeps_one_launch_after_the_clock_is_set_back(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A launch kept ahead of the clock is one launch across ticks, in the review room as in
+    the ceiling of `auto`."""
+    _automatic_review(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW + 10 * _MINUTE, launch_head=head))
+    snapshot = _snapshot(workflow, {7: _pull(head=head)})
+
+    for minute in range(5):
+        assert _watch(workflow, snapshot, _NOW + minute * _MINUTE, program)[0] == 0
+
+    name = "cloud-ceiling.json" if program == "auto" else "cloud-review-ceiling.json"
+    launches = json.loads((notes / name).read_text())["launches"]
+    assert [launch["started_at"] for launch in launches] == [_NOW]

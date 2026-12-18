@@ -2203,6 +2203,14 @@ review_route() {
     ((claude_tight == 0)) || route=wait
     return 0
   fi
+  # A conflict resolution's reviewer is local and chosen by `conflict_review`, as before: it
+  # waits while Claude is tight.
+  if [[ $(python3 -B "$here/conflict_review.py" sentence "$main/$SHIPLINE_STATE_FOLDER" "$number" \
+      9>&-) == "Review conflict resolution "* ]]; then
+    route=claude
+    ((claude_tight == 0)) || route=wait
+    return 0
+  fi
   [[ $route != cloud ]] && ((codex_tight == 0)) || return 0
   if ((claude_tight == 0)); then
     room=$(python3 -B "$here/cloud_workers.py" room "$main" "$snapshot" 9>&-) || return 1
