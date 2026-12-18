@@ -222,6 +222,48 @@ def test_a_whole_run_on_the_tree_keeps_its_proof_over_a_sample(workflow: Workflo
     assert json.loads(done.stdout) == [["CI: sweeps", "success"]]
 
 
+def test_main_runs_a_configured_sampled_job_itself_after_a_whole_gate_run(
+    workflow: Workflow,
+) -> None:
+    # Main's own CI plans every shard of a configured job, so its receipt never inherits it.
+    (workflow.repo / "shipline.json").write_text(
+        json.dumps({"sampled_shards": {"CI: sweeps": {}, "fuzz": {}}})
+    )
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI result", **ok},
+            {"name": "CI: sweeps", **ok},
+            {"name": "fuzz (1 of 2)", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [
+        ["CI result", "success"], ["CI: sweeps", "sampled"], ["fuzz (1 of 2)", "sampled"],
+    ]
+
+
+def test_each_proof_source_names_only_the_shards_of_its_own_run(workflow: Workflow) -> None:
+    # On the prefix-only path the pull request's checks also carry the gate run's checks.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        plan = {"id": 1, "name": "CI: what to run", **ok}
+        gate = [plan, {"id": 7, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        pull = [*gate, {"id": 4, "name": "sweeps (sampled shard 4 of 9)", **ok}]
+        proof = p.receipt(g.squash_proof("a" * 40, "b" * 40, {
+            "ci": ({"id": 20}, pull), "ci_suite": ({"id": 30}, gate),
+        }))
+        print(json.dumps([source["sampled"] for source in proof["sources"]]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["sweeps: shard 4 of 9"], ["sweeps: shard 7 of 9"]]
+
+
 def test_the_proof_never_lists_a_sampled_check_as_a_job(workflow: Workflow) -> None:
     # A repository's own `run_proof` may not know the sampled suffix.
     done = _python(workflow, """
