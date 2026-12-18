@@ -52,13 +52,13 @@ The `browser` key of `shipline.json`:
 | --- | --- |
 | `specs` | The folders of the specs and their helpers. Required. |
 | `tests` | Globs of the spec files under `specs`. By default the `*.spec`, `*.test` and `*.cy` files of every TypeScript and JavaScript kind (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`). `total` counts them; with none, the whole suite runs. |
-| `sources` | The application's folders and files. Required. Code here that no route or page loads but a test or story loads selects nothing (a component only a unit test imports, say); a test or story file selects nothing; other code that no screen, spec, test or story loads, even through other code, runs the whole suite, since a tool may load it by configuration (`vite.config.ts`, `setupProxy.js` and what it imports): name such files under `whole` or `ignore`. |
+| `sources` | The application's folders and files. Required. Code here that no route or page loads but a test or story loads selects nothing (a component only a unit test imports, say); a test or story file selects nothing; other code that no screen, spec, test or story loads, even through other code, runs the whole suite, since a tool may load it by configuration (`setupProxy.js` and what it imports), and so does code that a configuration module beside the sources loads (`web/vite.config.ts` importing `web/src/dev/proxy.ts`), even when a unit test loads it too: name such files under `whole` or `ignore`. |
 | `shell` | The application's entry: its `index.html` or main module. Every route runs inside it. |
 | `router` | The file that declares the routes. Shipline reads `path` and `index` keys of route objects (`{path: "/x", element: <X />}`, `lazy: () => import("./X")`, `children`) and `<Route path=... element=...>` elements, with nested paths joined and layout routes passed on to their children. A path may be a string, a constant or an enum member. |
 | `routes` | A route table, address pattern to entry module, beside the router or instead of it (file-based routing, a router Shipline cannot read). |
 | `pages` | Standalone entry pages: address to entry file. One `*` in both stands for the same text, so `"/design/*.html": "web/design/*.html"` names every design page. An HTML entry loads its scripts, styles and inline module imports. |
-| `aliases` | Import prefixes and the checkout paths they stand for, such as `@/` for `web/src/`. A package under `sources` or `specs` is found by the `name` its tracked `package.json` gives, without an alias. Other bare imports are packages, which Shipline does not read: name a package of spec helpers here so its helpers are followed. A bare import shaped like an alias (`@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder) that no alias names is an unknown import. |
-| `whole` | Globs of global setup: a change to one runs the whole suite. |
+| `aliases` | Import prefixes and the checkout paths they stand for, such as `@/` for `web/src/`. A package under `sources` or `specs` is found by the `name` its tracked `package.json` gives, without an alias. Other bare imports are packages, which Shipline does not read: name a package of spec helpers here so its helpers are followed. A bare import shaped like an alias (`@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder) that no alias names is an unknown import, and so is one of a package that no tracked `package.json` lists when any does (`@app/components/Button` from a `tsconfig.json` path). |
+| `whole` | Globs of global setup: a change to one, or to a file one imports (the `baseURL` a `playwright.config.ts` reads from `e2e/env.ts`), runs the whole suite. |
 | `ignore` | Globs of files that no spec can depend on. A change to one selects nothing. |
 | `texts` | Namespaced texts: `files` is a path pattern holding `{namespace}` once; `calls` are the functions whose first argument names a namespace (a string or a list of strings); `default` is the namespace of a call without one. A module also uses a namespace its keys name (`t("results:title")`) or an `ns` attribute or option gives (`<Trans ns="results">`); an `ns` that is not a string counts as every namespace. An `i18nKey`, an `i18n.t(...)` call or a `t(...)` imported from a package (`import {t} from "i18next"`) whose key names no namespace uses `default`, and with no `default` every namespace. `getFixedT` takes the language first and the namespace second. |
 | `server` | `paths` are the server's globs. With `command`, a changed server file adds the specs the command names; without it, the whole suite runs. |
@@ -94,8 +94,9 @@ address is resolved through the spec's own imports:
 
 Code under `specs` that no spec imports is what a runner loads by its configuration, around or
 before every spec: a Cypress support file's `beforeEach(() => cy.visit("/settings"))`, a
-Playwright set-up project's `page.goto("/settings")`. Its starts are every spec's, and a
-destination there it cannot resolve makes every spec run for every change.
+Playwright set-up project's `page.goto("/settings")`. Its starts are every spec's, what it
+imports every spec loads, and a destination there it cannot resolve makes every spec run for
+every change.
 `Cypress.Commands.add(...)` defines a command and is followed only where a spec calls it.
 
 An origin, a query and a fragment are ignored: `http://example-app.localhost/results/7?tab=x`
@@ -123,8 +124,9 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
 Clicks do not navigate anywhere: links do. From each route a spec starts on, Shipline adds the
 routes whose address or path builder the route's modules reference: a `<Link to="/profile">`,
 `navigate(paths.settings())`, `href="/about"`, `BASE + "/advanced"`. A relative link
-(`<Link to="advanced">`, `"../profile"`) in a `to` or `href`, or as the first argument of
-`navigate`, `push`, `replace` or `redirect`, stands for that path under the route and under
+(`<Link to="advanced">`, `"../profile"`) in a `to`, `href` or `pathname`, or as the first
+argument of `navigate`, `push`, `replace`, `redirect` or a name given to `useNavigate()`
+(`const go = useNavigate(); go("details")`), stands for that path under the route and under
 each of its parents; a string starting with `./` or `../` counts wherever it is. The application shell's references count for
 every route, since every screen shows it. And so on, transitively, from each route reached.
 
@@ -136,6 +138,8 @@ every route, since every screen shows it. And so on, transitively, from each rou
   loads on its own (a module of child routes), are the routes'. With a route table and no
   router, only a pattern import of entries (`import.meta.glob("./pages/*.tsx")`) is the
   routes'.
+- A route's element may be a component the router file declares itself; the modules it renders,
+  through other such components too, are that route's entries.
 - The router file's own paths are not references; the router's redirects
   (`<Navigate to="/x" />`) are references of their route.
 - A path builder's own text is not a reference: `paths.ts`, imported by a screen for one
@@ -167,8 +171,9 @@ load it:
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that
   imports it selects itself; a module gathering the files of several namespaces does not count.
-- A deleted module selects nothing when a changed file named it at the change base (its
-  name, or its folder's for an `index` module): the import that loaded it changed too, and that
+- A deleted module selects nothing when a changed module, page or stylesheet (not an ignored
+  one) named it at the change base as an import does (its name, or its folder's for an `index`
+  module, ending a quoted path: `"./Old"`): the import that loaded it changed too, and that
   file's own change places it. A pattern import (`import.meta.glob("./widgets/*.tsx")`, a
   template `import()`) that named it did not change, so a deleted module it matches selects the
   specs that load the importer. A deleted module no changed file named, or any deleted module
@@ -176,8 +181,9 @@ load it:
   configuration. Any other deleted file counts as changed, since it may have been read by its
   address or path.
 - A module a bundler loads by its address, `new Worker(new URL("./worker.ts", import.meta.url))`,
-  counts as imported, and so does what a stylesheet loads: `@import`, `@use`, `@forward` and
-  `url(...)`, with or without the extension, a Sass partial (`_name.scss`) or a folder's `index`
+  counts as imported, and so does what a stylesheet loads: `@import` (each file of a list, and
+  with Less options such as `(reference)`), `@use`, `@forward`, a CSS module's
+  `composes: x from "./y.css"` and `url(...)`, with or without the extension, a Sass partial (`_name.scss`) or a folder's `index`
   or `_index`. A relative `@import`, `@use` or `@forward` that names no tracked file keeps the
   closure open; a package's (`~x`, or a bare name no file answers) is not read.
 - `import.meta.glob(...)`, with type arguments or as `globEager`, loads the files it names; a

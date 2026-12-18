@@ -764,7 +764,11 @@ _ADMIN = {
 def test_an_address_only_a_catch_all_matches_makes_its_spec_run_for_every_change(
     tmp_path: Path, router: str
 ) -> None:
-    root = _app(tmp_path, {**_ADMIN, "web/src/router.tsx": router})
+    files = {**_ADMIN, "web/src/router.tsx": router}
+    if "admin/routes" not in router:
+        # Left beside the sources, a module no screen loads is one a tool may load.
+        del files["web/src/admin/routes.tsx"]
+    root = _app(tmp_path, files)
 
     answer = _select(root, "web/src/admin/Users.tsx")
     assert "web/e2e/admin.spec.ts" in answer["tests"], answer
@@ -1090,8 +1094,8 @@ def test_code_only_tool_loaded_code_imports_gives_whole(tmp_path: Path) -> None:
 
     answer = _select(root, "web/src/proxy/rules.js")
     assert answer["whole"]
-    assert answer["reasons"] == ["web/src/proxy/rules.js: no screen, spec, test or story loads it, and a tool "
-                                 "may load it by configuration; name it under whole or ignore"]
+    assert answer["reasons"] == ["web/src/proxy/rules.js: loaded by web/src/setupProxy.js, which a tool may load "
+                                 "by configuration; name it under whole or ignore"]
 
 
 def test_an_optional_segment_before_a_splat_is_a_catch_all(tmp_path: Path) -> None:
@@ -1101,3 +1105,131 @@ def test_an_optional_segment_before_a_splat_is_a_catch_all(tmp_path: Path) -> No
 
     # /app/admin/users matches only `/:lang?/*`, which matches every address.
     assert "web/e2e/admin.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
+
+
+def test_a_file_global_setup_imports_runs_the_whole_suite(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/playwright.config.ts": 'import {baseURL} from "./e2e/env";\nexport default {use: {baseURL}};\n',
+        "web/e2e/env.ts": 'export const baseURL = "/";\n',
+        "web/e2e/home.spec.ts": 'import {test} from "@playwright/test";\nimport {baseURL} from "./env";\n'
+                                'test("h", async ({page}) => { await page.goto(baseURL); });\n'})
+
+    answer = _select(root, "web/e2e/env.ts")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/e2e/env.ts: loaded by the global setup of the browser suite "
+                                 "(web/playwright.config.ts)"]
+
+
+def test_a_file_the_set_up_code_imports_selects_every_spec(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/support/e2e.ts": 'import {resetDb} from "./db";\nbeforeEach(() => { resetDb(); });\n',
+        "web/e2e/support/db.ts": "export function resetDb() { return 1; }\n",
+        "web/e2e/home.spec.ts": 'import {test} from "@playwright/test";\nimport {resetDb} from "./support/db";\n'
+                                'test("h", async ({page}) => { await page.goto("/"); });\n'})
+
+    assert _picked(root, "web/e2e/support/db.ts") == SPECS
+    assert _select(root, "web/e2e/support/e2e.ts")["whole"]
+
+
+def test_a_route_element_rendered_through_two_local_components_is_held(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace(
+        "export const router", "const Inner = () => <Settings />;\n"
+        "const Account = () => <div><Profile /><Inner /></div>;\n\nexport const router").replace(
+        '{path: "/about", element: <About />}', '{path: "/about", element: <About />},\n  {path: "/account", element: <Account />}')
+    root = _app(tmp_path, {"web/src/router.tsx": router,
+                           "web/e2e/account.spec.ts": 'import {test} from "@playwright/test";\n'
+                           'test("a", async ({page}) => { await page.goto("/account"); });\n'})
+
+    assert "web/e2e/account.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("sheet", [
+    '.form { composes: base from "../styles/base.module.css"; }\n',
+    '@import "../styles/reset.css", "../styles/base.module.css";\n',
+    '@import (reference) "../styles/base.module.css";\n',
+], ids=["composes", "list", "less-options"])
+def test_every_stylesheet_load_is_followed(tmp_path: Path, sheet: str) -> None:
+    root = _app(tmp_path, {"web/src/styles/base.module.css": ".base { color: red; }\n",
+                           "web/src/styles/reset.css": "a { color: red; }\n",
+                           "web/src/pages/profile.css": sheet,
+                           "web/src/pages/Home.tsx": (APP / "web/src/pages/Home.tsx").read_text().replace(
+                               'import {Link}', 'import "../styles/base.module.css";\nimport {Link}'),
+                           "web/src/pages/Profile.tsx": 'import "./profile.css";\nexport function Profile() { return null; }\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/styles/base.module.css")
+
+
+def test_a_deleted_module_is_placed_only_by_a_changed_import_of_it(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/global-setup.ts": "export default async function setup() {}\n",
+                           "docs/testing.md": "The set-up is `e2e/global-setup.ts`.\n",
+                           "web/src/pages/a.ts": "export const a = 1;\n"})
+    base = _committed(root)
+    (root / "web/e2e/global-setup.ts").unlink()
+    (root / "web/src/pages/a.ts").unlink()
+    (root / "docs/testing.md").write_text("No set-up now; a page.\n")
+    config = {**CONFIG, "ignore": ["docs/**"]}
+
+    for name in ("web/e2e/global-setup.ts", "web/src/pages/a.ts"):
+        answer = _select(root, name, "docs/testing.md", config=config, base=base)
+        assert answer["whole"], answer
+
+
+def test_code_a_tool_configuration_loads_runs_the_whole_suite_even_with_a_unit_test(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/vite.config.ts": 'import {proxy} from "./src/dev/proxy";\nexport default {proxy};\n',
+                           "web/src/dev/proxy.ts": "export const proxy = {};\n",
+                           "web/src/dev/proxy.test.ts": 'import {proxy} from "./proxy";\n'})
+
+    answer = _select(root, "web/src/dev/proxy.ts")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/dev/proxy.ts: loaded by web/vite.config.ts, which a tool may load by "
+                                 "configuration; name it under whole or ignore"]
+
+
+def test_a_bare_import_no_package_json_lists_is_unknown(tmp_path: Path) -> None:
+    settings = (APP / "web/src/pages/Settings.tsx").read_text().replace(
+        'import {Link}', 'import {Button} from "@app/components/Button";\nimport {Link}')
+    root = _app(tmp_path, {"web/package.json": json.dumps({"name": "example-app", "dependencies": {
+        "react": "1", "react-dom": "1", "react-router-dom": "1", "react-i18next": "1", "i18next": "1"},
+        "devDependencies": {"@playwright/test": "1", "vitest": "1"}}), "web/src/pages/Settings.tsx": settings})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/components/Button.tsx")
+    # A listed package is not read.
+    assert _picked(root, "web/src/pages/Profile.tsx") == ["web/e2e/settings.spec.ts"]
+
+
+@pytest.mark.parametrize("link", ['const go = useNavigate();\n  go("profile");',
+                                  'return <Link to={{pathname: "profile"}}>x</Link>;'],
+                         ids=["navigate-alias", "pathname"])
+def test_a_relative_link_through_a_navigate_alias_or_a_pathname_is_followed(tmp_path: Path, link: str) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace('{path: "/about", element: <About />}',
+                                                             '{path: "/about", element: <About />, children: '
+                                                             '[{path: "profile", element: <Profile />}]}')
+    root = _app(tmp_path, {"web/src/router.tsx": router,
+                           "web/src/pages/About.tsx": 'import {Link, useNavigate} from "react-router-dom";\n'
+                           f"export function About() {{\n  {link}\n  return null;\n}}\n"})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize("case", ["holes", "relative", "optional"])
+def test_hostile_addresses_are_answered_quickly(tmp_path: Path, case: str) -> None:
+    extra = {}
+    if case == "holes":
+        extra["web/e2e/home.spec.ts"] = ('import {test} from "@playwright/test";\nconst v = process.argv[0];\n'
+                                         'test("h", async ({page}) => { await page.goto(`/' + "${v}x" * 14
+                                         + '${v}y`); });\n')
+        extra["web/src/router.tsx"] = (APP / "web/src/router.tsx").read_text().replace(
+            '{path: "/about"', '{path: "/' + "x" * 40 + '", element: <About />},\n  {path: "/about"')
+    elif case == "relative":
+        extra["web/src/pages/About.tsx"] = f'const far = "{"../" * 40000}!";\nexport function About() {{ return far; }}\n'
+    else:
+        extra["web/src/router.tsx"] = (APP / "web/src/router.tsx").read_text().replace(
+            '{path: "/about"', '{path: "/' + "/".join(f":p{n}?" for n in range(26)) + '/end", element: <About />},\n'
+            '  {path: "/about"')
+        extra["web/e2e/home.spec.ts"] = ('import {test} from "@playwright/test";\n'
+                                         'test("h", async ({page}) => { await page.goto("/' + "a/" * 14 + 'b"); });\n')
+    root = _app(tmp_path, extra)
+    started = time.monotonic()
+
+    _select(root, "web/src/pages/Profile.tsx")
+    assert time.monotonic() - started < 5
