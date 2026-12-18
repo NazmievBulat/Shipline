@@ -201,8 +201,8 @@ a third ticket may start and a fourth waits. A directory named by a ticket holds
 paths inside it. Each `hot_paths` pattern has a limit of one, and a pull request
 waiting in the merge train still holds its hot paths. A ticket with the configured
 blocker priority bypasses these limits and counts as a holder once it starts. A wait
-at either limit names the path and its holders in `start-status.json` and the wake
-check-in.
+at either limit names the file, or the hot path pattern, and its holders in
+`start-status.json` and the wake check-in.
 
 An existing cloud reservation prevents a local worker or reviewer from starting.
 A launch refused before Claude was invoked is retried on a later tick, keeping
