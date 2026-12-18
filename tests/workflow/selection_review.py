@@ -1262,9 +1262,10 @@ _PACKAGE_JOBS = {"leaf": {"go": ["./leaf"]}, "user": {"go": ["./user"]}, "ext": 
 
 
 @needs_go
-def test_a_go_fixture_the_module_does_not_build_stays_data(tmp_path: Path) -> None:
-    """Go skips `testdata`, so a `.go` fixture there is no package: it is data like the golden
-    file it names, and the change stays with the test that names that file."""
+def test_a_go_fixture_in_testdata_that_names_data_is_a_reader(tmp_path: Path) -> None:
+    """Go skips `testdata`, but a test behind a build tag can still import a package there, and
+    the default graph cannot tell. A `.go` file that names the data is a reader, so Go runs
+    whole rather than risk dropping it."""
     files = {**GO_FILES,
              "server/leaf/leaf_test.go": ('package leaf\nimport "testing"\n'
                                           'func TestG(t *testing.T) { _ = "testdata/golden.json" }\n'),
@@ -1274,10 +1275,27 @@ def test_a_go_fixture_the_module_does_not_build_stays_data(tmp_path: Path) -> No
                                   "data": {"paths": ["server/**/testdata/**"]}})
     base = made.git("rev-parse", "HEAD")
     made.commit({"server/leaf/testdata/golden.json": '{"a":1}\n'})
+    assert made.answer("go", base)["whole"]
+    assert "server/leaf/testdata/input.go" in made.answer("data", base)["tests"]
+
+
+@needs_go
+def test_a_testdata_helper_only_a_tagged_test_imports_is_not_dropped(tmp_path: Path) -> None:
+    files = {**GO_FILES, "fixtures/a.json": "{}\n",
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "a.json"\n',
+             "server/e2e/e2e.go": "package e2e\n",
+             "server/e2e/e2e_test.go": ('//go:build integration\n\npackage e2e\nimport (\n\t"testing"\n'
+                                        '\t"example-app/e2e/testdata/helpers"\n)\n'
+                                        'func TestE(t *testing.T) { _ = helpers.F }\n'),
+             "server/e2e/testdata/helpers/h.go": 'package helpers\nconst F = "a.json"\n'}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS, e2e={"go": ["./e2e"]}),
+                                  "data": {"paths": ["fixtures/**", "server/**/testdata/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"fixtures/a.json": '{"a":1}\n'})
     answer = made.answer("go", base)
-    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+    assert answer["whole"] or "./e2e" in answer["tests"], answer
     plan = made.answer("jobs", base)
-    assert not plan["whole"] and _names(plan) == {"leaf", "ext", "root"}, plan
+    assert plan["whole"] or "e2e" in _names(plan), plan
 
 
 @needs_go

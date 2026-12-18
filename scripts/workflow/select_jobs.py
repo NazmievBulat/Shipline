@@ -81,7 +81,7 @@ class Selection:
     def data_readers(self) -> dict[str, set[str]]:
         config = self.config.data or {}
         changed = select_data.data_paths(self.changed, config)
-        return select_data.readers(self.root, self.files, changed, config, self.go_module, self.go_builds)
+        return select_data.readers(self.root, self.files, changed, config)
 
     @cached_property
     def loose_readers(self) -> dict[str, set[str]]:
@@ -91,15 +91,7 @@ class Selection:
         config = self.config.data or {}
         data = select_data.data_paths(self.changed, config)
         loose = {path for path in self.changed - data if not self.claims(path)}
-        return select_data.readers(self.root, self.files, loose, config, self.go_module, self.go_builds)
-
-    @property
-    def go_module(self) -> str | None:
-        return self.config.go["module"] if self.config.go else None
-
-    def go_builds(self, source: str) -> bool:
-        """Whether the Go graph builds the file; an unreadable graph cannot show it does not."""
-        return isinstance(self.go_graph, str) or source in self.go_graph.owners
+        return select_data.readers(self.root, self.files, loose, config)
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -227,7 +219,7 @@ class Selection:
                 # The data selector returns reader paths. Count the distinct readers across
                 # configured data files, including files deleted in the proposed change.
                 data = select_data.data_paths(self.files | self.changed, config)
-                readers = select_data.readers(self.root, self.files, data, config, self.go_module)
+                readers = select_data.readers(self.root, self.files, data, config)
                 total = len(set().union(*readers.values()))
             if self.whole:
                 return Answer(set(), total, self.whole, True)
