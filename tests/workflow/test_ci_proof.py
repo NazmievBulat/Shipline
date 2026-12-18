@@ -193,6 +193,7 @@ def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: 
             {"name": "CI: huge (sampled shard 1 of 999999999)", **ok},
             {"name": "CI: empty (sampled shard 1 of 0)", **ok},
             {"name": "CI: past (sampled shard 5 of 3)", **ok},
+            {"name": "CI: long (sampled shard " + "9" * 5000 + " of 9)", **ok},
         ])]))
     """)
     assert done.returncode == 0, done.stderr
@@ -201,6 +202,7 @@ def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: 
         ["CI: huge", "sampled"],
         ["CI: empty", "sampled"],
         ["CI: past", "sampled"],
+        ["CI: long", "sampled"],
         ["CI: sweeps", "sampled"],
         ["fuzz (1 of 3)", "sampled"],
         ["fuzz (2 of 3)", "sampled"],
@@ -319,7 +321,8 @@ def test_the_proof_names_only_shards_a_matrix_can_hold(workflow: Workflow) -> No
                  {"id": 4, "name": "huge (sampled shard 257 of 257)", **ok},
                  {"id": 5, "name": "empty (sampled shard 1 of 0)", **ok},
                  {"id": 6, "name": "zero (sampled shard 0 of 9)", **ok},
-                 {"id": 7, "name": "past (sampled shard 5 of 3)", **ok}]
+                 {"id": 7, "name": "past (sampled shard 5 of 3)", **ok},
+                 {"id": 9, "name": "long (sampled shard 1 of " + "9" * 5000 + ")", **ok}]
         source = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": ({"id": 20}, parts)}))
         print(json.dumps(source["sources"][0]))
     """)

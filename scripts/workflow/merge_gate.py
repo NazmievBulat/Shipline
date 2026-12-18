@@ -359,7 +359,9 @@ def _sampled_shard(name: str) -> tuple[str, int, int] | None:
     suffix = workflow_config.SAMPLED_SHARD_SUFFIX.search(name)
     if suffix is None:
         return None
-    number, total = map(int, re.findall(r"[0-9]+", suffix[0]))
+    # A number longer than any shard total is not a shard: 0 keeps it out of every matrix.
+    number, total = (int(digits) if len(digits) <= 3 else 0
+                     for digits in re.findall(r"[0-9]+", suffix[0]))
     return name[:suffix.start()], number, total
 
 
