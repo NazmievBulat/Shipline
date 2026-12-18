@@ -133,28 +133,31 @@ installation separate from untrusted checkout contents.
 Set `data.paths` to data globs and `data.schemas` to schemas whose changes require whole
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
 paths constructed at runtime. Shipline also scans every tracked file for the changed file's
-path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`), `shipline.json`
-and symbolic links, whose tracked targets are scanned on their own. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
-files and CI configuration can all be readers. A data file that names another, such as an
-index of scenarios, is not a reader itself: its own readers become readers of the file it
-names. A file a data glob matches is data in this way, unless it is code that is loaded by
-package or module rather than by its file name: a Go, TypeScript or JavaScript file, or a
-file in another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
-`.php` and the like). Such a file, for instance a loader beside its scenarios, is a reader of
-what it names as well as passing the change on. That includes every Go file, even a fixture
-under `testdata` or a `//go:build ignore` generator: a test behind a build tag can import a
-`testdata` package, and no graph shows that. As a reader that its graph does not hold, such a
-file runs its selector whole. In the job matrix every job then runs, or, where a job's `paths`
-cover the file, that job and every job of its selector. To keep Go narrow, write a data glob
-that leaves `.go` files out, such as `server/**/testdata/**/*.json`. A note, a snapshot, and
-a shell or SQL script stay data. A CI workflow is a reader even when a data glob matches it. In the job matrix, a changed data
-file that a graph holds, such as a loader or a file a Go package embeds, is placed through
-that graph even when nothing names it.
+path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`, and a `README`,
+`LICENSE`, `NOTICE`, `CHANGELOG`, `AUTHORS` or `COPYING` without a suffix), `shipline.json`
+and symbolic links, whose tracked targets are scanned on their own.
+
+Every file that names a changed data file, or that `data.readers` declares, is a reader, wherever
+it is and whether a data glob matches it or not: code, scripts, build files such as a `Makefile`
+or `Dockerfile`, compose files, configuration, CI configuration and files of any other kind. The
+one exception is plain data that a data glob matches and that `data.readers` does not declare:
+JSON (`.json`, `.jsonl`, `.ndjson`, `.json5`, `.jsonc`, `.geojson`), `.csv`, `.tsv`, `.txt`,
+`.golden`, `.snap`, `.feature`, images, PDFs and documentation. Plain data reads nothing. A
+plain data file that names another, such as an index of scenarios, passes the change on: the
+files that name it become readers of the file it names, and the graph that holds it and the jobs
+whose `paths` cover it are reached as well. Any other kind is a reader, so a kind Shipline does
+not know can only widen a selection. YAML, TOML and XML are readers, since compose files and
+build configuration use them. A file a data glob matches that is not plain data, such as a
+loader or a seed script beside its scenarios, is data and a reader at once. Changed itself, it
+is placed as code, by its graph and its `paths` jobs, and the files that name it are its
+readers. A CI workflow is a reader even when a data glob matches it.
 
 The scan sees names, not paths built at run time: a reader that lists a folder, as in
 `os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
 another file happens to name is placed by that file alone, and one that a Go package embeds
-or a TypeScript module imports is placed by that graph alone.
+or a TypeScript module imports is placed by that graph alone. A plain data file that names the
+changed file, but that nothing names and no graph or job holds, is a dead end: it is not a
+reader, so it does not widen the selection.
 
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
 Each reader counts as if it had changed itself, unless another selector claims it.
@@ -183,12 +186,14 @@ keep their own TypeScript files.
   matrix runs.
 - A reader that another selector claims is left to that selector.
 
-In the job matrix, every reader must reach a job, as it would if it changed alone, or the
-whole matrix runs. A changed file that is not data and that no selector claims, such as a
-migration outside every module and root, runs the jobs whose `paths` match it, or the whole
-matrix if none do. In the job matrix it is also scanned for readers by name, as data is, and
-the jobs its readers reach run as well. Those readers only add jobs; a reader that is CI
-configuration adds none. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+In the job matrix, every reader is placed as it would be if it changed alone: it must reach a
+job, or the whole matrix runs, and the jobs it reaches run. A change to data therefore never
+runs less than a change to one of its readers. A changed file that is not data and that no
+selector claims, such as a migration outside every module and root, runs the jobs whose
+`paths` match it, or the whole matrix if none do. In the job matrix every changed file that
+is not data, and every reader that is not data, is also scanned for readers by name, as data
+is, and the jobs those readers reach run as well. An example is a CI script that runs a seed
+inside the Go module. Those readers only add jobs; a reader that is CI configuration adds none. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
 runs that selector's jobs, as it runs its suite whole.
 

@@ -1,20 +1,26 @@
 """Locate readers of changed data without running repository code."""
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from selection import Unavailable, inside, languages, matches, matching, under
+from selection import Unavailable, inside, matches, matching, under
 from workflow_config import FILE
 
-# Documentation names files without reading them. Every other tracked file can read data: code,
-# scripts, build files, compose files and CI configuration alike.
+# Documentation names files without reading them, so it is never a reader.
 _DOCUMENTS = {".md", ".markdown", ".rst", ".adoc"}
-# Languages that load code by package or module rather than by file name. A file a data glob
-# matches is data: it passes a change on to the files that name it. A file in one of these
-# languages is code as well, since nothing names it, and reads what it names itself.
-_MODULES = {".py", ".pyi", ".rb", ".java", ".kt", ".kts", ".scala", ".groovy", ".clj", ".cs", ".fs",
-            ".vb", ".rs", ".php", ".ex", ".exs", ".erl", ".swift", ".dart", ".lua", ".pm", ".hs",
-            ".ml", ".r", ".jl"}
+_DOCUMENT_NAMES = {"readme", "license", "licence", "notice", "changelog", "authors", "copying"}
+# Plain data: formats that hold values and run nothing. A file of one of these kinds that a data
+# glob matches is data only: it passes a change on to the files that name it. Every other file
+# that names a changed data file is a reader, whether a data glob matches it or not: code,
+# scripts, build files, configuration and any unknown kind alike, so a new kind can only widen.
+_PLAIN = _DOCUMENTS | {".json", ".jsonl", ".ndjson", ".json5", ".jsonc", ".geojson", ".csv",
+                       ".tsv", ".txt", ".golden", ".snap", ".feature", ".png", ".jpg", ".jpeg",
+                       ".gif", ".webp", ".ico", ".pdf"}
+
+
+def document(path: str) -> bool:
+    name = PurePosixPath(path)
+    return name.suffix.lower() in _DOCUMENTS or (not name.suffix and name.name.lower() in _DOCUMENT_NAMES)
 
 
 def schema(path: str, config: dict) -> bool:
@@ -53,23 +59,26 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
     return found
 
 
-def _reads(source: str, data: list[str]) -> bool:
-    # CI configuration that names a changed file must run the whole matrix, data glob or not.
-    if not matches(source, data) or under(source, ".github/workflows"):
-        return True
-    # Code is imported by package or module, not by its file name, so a loader beside its
-    # scenarios reads them itself. That holds for every Go file too, even a fixture under
-    # `testdata`: a test behind a build tag can import it, and no graph shows that.
-    return bool(languages(source)) or Path(source).suffix.lower() in _MODULES
+def declared(path: str, config: dict) -> bool:
+    return any(matches(path, globs) for globs in config.get("readers", {}).values())
+
+
+def plain(path: str, config: dict) -> bool:
+    """Whether a data file only passes a change on, and reads nothing itself."""
+    return (matches(path, config.get("paths", [])) and not under(path, ".github/workflows")
+            and (document(path) or PurePosixPath(path).suffix.lower() in _PLAIN)
+            and not declared(path, config))
 
 
 def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
-    """Each data path's readers, through any data files that name it in turn."""
+    """Each path's readers: every file that names it or is declared to read it, and in turn
+    every file that names one of those that a data glob matches. A plain data file among them,
+    such as an index of scenarios, only passes the change on; `plain` tells it apart."""
     if not paths:
         return {}
     data = config.get("paths", [])
     candidates = sorted(path for path in files
-                        if path != FILE and Path(path).suffix.lower() not in _DOCUMENTS)
+                        if path != FILE and not document(path))
     edges: dict[str, set[str]] = {}
     frontier = set(paths)
     while frontier:
@@ -89,10 +98,7 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[
         reached, seen, pending = set(), {path}, [path]
         while pending:
             for source in edges.get(pending.pop(), ()):
-                # Code that a data glob also matches reads what it names, besides passing the
-                # change on as data.
-                if _reads(source, data):
-                    reached.add(source)
+                reached.add(source)
                 if matches(source, data) and source not in seen:
                     seen.add(source)
                     pending.append(source)

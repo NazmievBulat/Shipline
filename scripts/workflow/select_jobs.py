@@ -69,6 +69,7 @@ class Selection:
         self.whole = whole
         self.inventory = inventory
         self.live_checkout = live_checkout or root
+        self._namers: dict[str, set[str]] = {}
 
     @cached_property
     def files(self) -> set[str]:
@@ -77,21 +78,33 @@ class Selection:
             self.whole = self.whole or "a path cannot be represented safely in the selection"
         return files
 
-    @cached_property
-    def data_readers(self) -> dict[str, set[str]]:
-        config = self.config.data or {}
-        changed = select_data.data_paths(self.changed, config)
-        return select_data.readers(self.root, self.files, changed, config)
+    def namers(self, paths: set[str]) -> dict[str, set[str]]:
+        """The files that name each path or are declared to read it, through data that names
+        it in turn. Found once per path, so a file reads the same whether it changed itself or
+        is the reader of a change."""
+        if missing := paths - self._namers.keys():
+            self._namers.update(select_data.readers(self.root, self.files, missing, self.config.data or {}))
+        return {path: self._namers[path] for path in paths}
+
+    def data(self, path: str) -> bool:
+        return bool(self.config.data) and bool(select_data.data_paths({path}, self.config.data))
+
+    def plain(self, path: str) -> bool:
+        """A data file that only passes a change on to the files that name it, such as an index
+        of scenarios. Every other file that names a changed data file reads it."""
+        return bool(self.config.data) and select_data.plain(path, self.config.data)
 
     @cached_property
-    def loose_readers(self) -> dict[str, set[str]]:
-        """Readers, found by name as for data, of changed files that are not data and that no
-        selector claims. In the job matrix their jobs run besides the file's own `paths` jobs; a
-        suite runs whole for such a file."""
-        config = self.config.data or {}
-        data = select_data.data_paths(self.changed, config)
-        loose = {path for path in self.changed - data if not self.claims(path)}
-        return select_data.readers(self.root, self.files, loose, config)
+    def data_readers(self) -> dict[str, set[str]]:
+        return self.namers({path for path in self.changed if self.data(path)})
+
+    def loose(self, path: str) -> set[str]:
+        """Readers, found by name as for data, of a file that is not data, such as a script a
+        CI step runs or a seed that Go code loads. In the job matrix their jobs run besides the
+        file's own jobs."""
+        if self.data(path):
+            return set()
+        return self.namers({path})[path] - {path}
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -189,7 +202,9 @@ class Selection:
         for source in sorted(sources - mapped):
             # A source the graph does not hold, that this selector claims or, outside the job
             # matrix, that no selector claims, is unmapped as it would be if it changed alone.
-            if source == path:
+            if source == path or self.plain(source):
+                # Data, such as an index that names the changed file, reads nothing itself:
+                # only its language, or the graph that holds it, places it.
                 unmapped = kind in self.claims(source, tree=False)
             else:
                 claimed = self.claims(source)
@@ -219,7 +234,8 @@ class Selection:
                 # The data selector returns reader paths. Count the distinct readers across
                 # configured data files, including files deleted in the proposed change.
                 data = select_data.data_paths(self.files | self.changed, config)
-                readers = select_data.readers(self.root, self.files, data, config)
+                readers = {path: {reader for reader in found if not self.plain(reader)}
+                           for path, found in self.namers(data).items()}
                 total = len(set().union(*readers.values()))
             if self.whole:
                 return Answer(set(), total, self.whole, True)
@@ -291,6 +307,52 @@ class Selection:
                     direct.add(part.name)
         return direct
 
+    def _own(self, parts: list[JobPart], kinds: set[str], path: str) -> set[str]:
+        """The jobs a file that is not plain data reaches as a change of its own: its graph and
+        `paths` jobs. A file outside the data globs that no selector claims, such as a migration
+        a Go test reads, also reaches the jobs of the readers that name it. They only add jobs:
+        its own jobs still decide whether it reaches any, and a reader that is CI configuration,
+        or that reaches no job, such as a Makefile, adds none."""
+        direct = self._direct(parts, kinds, path, {path})
+        if not direct:
+            return direct
+        for reader in sorted(self.loose(path)):
+            if not self.whole_for("data", reader):
+                direct |= self._direct(parts, kinds, reader, {reader})
+        return direct
+
+    def _place(self, parts: list[JobPart], kinds: set[str], path: str,
+               readers: set[str] | None) -> set[str] | str:
+        """The jobs a changed path reaches, or why the whole matrix runs. Each reader is placed
+        here as it would be if it had changed itself, so a change to data never reaches less
+        than a change to one of its readers."""
+        if reason := self.whole_for("data", path):
+            return reason
+        readers = (readers or set()) - {path}
+        # Plain data, such as a scenario or an index of scenarios, needs a reader that is not
+        # plain data, or a graph that holds it or a plain file naming it, such as a loader or an
+        # embed. Nothing else shows what reads it.
+        if self.plain(path) and not any(not self.plain(reader) for reader in readers) \
+                and not any(self.built(source) for source in {path} | readers):
+            return f"unmapped data input: {path}"
+        # A reader that is selection or CI configuration, or a schema, runs the whole matrix,
+        # as it would if it changed alone.
+        for reader in sorted(readers):
+            if reason := self.whole_for("data", reader):
+                return f"{reason} reads {path}"
+        direct = (self._direct(parts, kinds, path, {path} | readers) if self.data(path)
+                  else self._own(parts, kinds, path))
+        if not direct:
+            return f"change reaches no configured job: {path}"
+        # Each reader that is not plain data must reach a job of its own, as it would if it
+        # changed itself, even when another reader already reaches one.
+        for reader in sorted(reader for reader in readers if not self.plain(reader)):
+            reached = self._own(parts, kinds, reader)
+            if not reached:
+                return f"change reaches no configured job: {reader} reads {path}"
+            direct |= reached
+        return direct
+
     def jobs(self) -> dict:
         parts = job_parts(self.config.jobs or {})
 
@@ -315,39 +377,15 @@ class Selection:
             self.files
             if self.whole:
                 return full(self.whole)
+            # One scan finds the files naming every changed file and every reader of one.
+            self.namers(self.changed | {reader for readers in self.data_readers.values()
+                                        for reader in readers if not self.data(reader)})
             selected = set()
             for path in sorted(self.changed):
-                if reason := self.whole_for("data", path):
-                    return full(reason)
-                readers = self.data_readers.get(path)
-                # A data path that a graph builds, such as a loader beside its scenarios, is
-                # placed through that graph even when nothing names it.
-                if readers is not None and not readers and not self.built(path):
-                    return full(f"unmapped data input: {path}")
-                # A reader that is selection or CI configuration, or a schema, runs the whole
-                # matrix, as it would if it changed alone.
-                for reader in sorted((readers or set()) - {path}):
-                    if reason := self.whole_for("data", reader):
-                        return full(f"{reason} reads {path}")
-                direct = self._direct(parts, kinds, path, {path} | (readers or set()))
-                if not direct:
-                    return full(f"change reaches no configured job: {path}")
-                # Each reader of a changed data file must reach a job of its own, as it would
-                # if it changed itself, even when another reader already reaches one.
-                for reader in sorted((readers or set()) - {path}):
-                    reached = self._direct(parts, kinds, reader, {reader})
-                    if not reached:
-                        return full(f"change reaches no configured job: {reader} reads {path}")
-                    direct |= reached
-                # A file outside every tree that is not data, such as a migration a Go test
-                # reads, also reaches the jobs of the readers that name it. They only add jobs:
-                # its own paths still decide whether it reaches any, and a reader that is CI
-                # configuration, or that reaches no job, such as a Makefile, adds none.
-                if readers is None:
-                    for reader in sorted(self.loose_readers.get(path, set()) - {path}):
-                        if not self.whole_for("data", reader):
-                            direct |= self._direct(parts, kinds, reader, {reader})
-                selected.update(direct)
+                reached = self._place(parts, kinds, path, self.data_readers.get(path))
+                if isinstance(reached, str):
+                    return full(reached)
+                selected.update(reached)
             order = TopologicalSorter()
             by_job: dict[str, list[JobPart]] = {}
             for part in parts:
