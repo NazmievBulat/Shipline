@@ -1219,3 +1219,22 @@ def test_the_gate_answers_at_once_for_a_huge_shard_count(tmp_path: Path) -> None
     started = __import__("time").perf_counter()
     answer = _gate(made, [("CI: server tests (1 of 999999999999)", "success")])
     assert answer and __import__("time").perf_counter() - started < 5, answer
+
+
+# Round five.
+
+
+def test_code_inside_a_data_glob_is_a_reader_of_the_data_it_names(tmp_path: Path) -> None:
+    """`scenarios/` holds the scenario, the TypeScript and Go code that loads it, and an index
+    of scenarios. The code is read through the import graph, never by its own name, so it reads
+    the scenario itself; the index is data and passes the change on to whatever names it."""
+    files = {"scenarios/basic.json": "{}\n", "scenarios/index.json": '["basic.json"]\n',
+             "scenarios/load.ts": 'export const file = "basic.json";\n',
+             "scenarios/load.go": 'package scenarios\nconst File = "basic.json"\n',
+             "tools/list.sh": "cat scenarios/index.json\n"}
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app",
+                                  "data": {"paths": ["scenarios/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"scenarios/basic.json": '{"a":1}\n'})
+    answer = made.answer("data", base)
+    assert answer["tests"] == ["scenarios/load.go", "scenarios/load.ts", "tools/list.sh"], answer

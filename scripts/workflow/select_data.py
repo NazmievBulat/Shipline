@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from selection import Unavailable, inside, matches, matching
+from selection import Unavailable, inside, languages, matches, matching
 from workflow_config import FILE
 
 # Documentation names files without reading them. Every other tracked file can read data: code,
@@ -73,9 +73,12 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[
         reached, seen, pending = set(), {path}, [path]
         while pending:
             for source in edges.get(pending.pop(), ()):
-                if not matches(source, data):
+                # Go or TypeScript code that a data glob also matches, such as a loader beside
+                # its scenarios, is imported by package or module, not by its file name. It
+                # reads what it names itself, besides passing the change on as data.
+                if not matches(source, data) or languages(source):
                     reached.add(source)
-                elif source not in seen:
+                if matches(source, data) and source not in seen:
                     seen.add(source)
                     pending.append(source)
         found[path] = reached

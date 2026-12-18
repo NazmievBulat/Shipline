@@ -16,11 +16,12 @@ import select_data
 import select_go
 import select_ts
 import workflow_config
-from selection import Answer, Graph, Unavailable, commit, diff, git, matches, relative, tracked, under
+from selection import (
+    LANGUAGES, Answer, Graph, Unavailable, commit, diff, git, languages, matches, relative, tracked, under,
+)
 
 SKIP_NOTE = "Shipline job skipped"
 SELECTORS = ("go", "ts", "data")
-_LANGUAGES = {"go": {".go"}, "ts": {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}}
 
 
 @dataclass(frozen=True)
@@ -128,8 +129,7 @@ class Selection:
         TypeScript root around it is Go's as well, and a Go file outside the module is still
         Go's. Every rule that asks which selector a file is left to uses this one answer.
         """
-        suffix = Path(source).suffix.lower()
-        language = {kind for kind, suffixes in _LANGUAGES.items() if suffix in suffixes}
+        language = languages(source)
         if not tree:
             return language
         # The depth of the nearest folder of each selector that holds the file; `.` is 0.
@@ -137,7 +137,7 @@ class Selection:
                    "ts": self.config.ts["roots"] if self.config.ts else []}
         depth = {kind: max(0 if folder == "." else len(PurePosixPath(folder).parts)
                            for folder in held)
-                 for kind in _LANGUAGES if (held := [folder for folder in folders[kind]
+                 for kind in LANGUAGES if (held := [folder for folder in folders[kind]
                                                      if under(source, folder)])}
         owned = language & depth.keys()
         if not owned:

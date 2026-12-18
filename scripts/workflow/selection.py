@@ -13,6 +13,8 @@ from workflow_config import path_pattern
 
 READ_SECONDS = 30
 GRAPH_SECONDS = 120
+# The file suffixes each language's selector reads through its import graph.
+LANGUAGES = {"go": {".go"}, "ts": {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}}
 
 
 class Unavailable(Exception):
@@ -73,6 +75,11 @@ def under(path: str, folder: str) -> bool:
 @cache
 def pattern(glob: str):
     return path_pattern(glob)
+
+
+def languages(path: str) -> set[str]:
+    suffix = PurePosixPath(path).suffix.lower()
+    return {kind for kind, suffixes in LANGUAGES.items() if suffix in suffixes}
 
 
 def matches(path: str, globs: Iterable[str]) -> bool:

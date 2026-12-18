@@ -137,7 +137,9 @@ path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`), `shipl
 and symbolic links, whose tracked targets are scanned on their own. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
-names. The scan sees names, not paths built at run time: a reader that lists a folder, as in
+names. Go or TypeScript code that a data glob also matches, such as a loader beside its
+scenarios, is imported by package or module rather than by its file name, so it is a reader
+of what it names as well. The scan sees names, not paths built at run time: a reader that lists a folder, as in
 `os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
 another file happens to name is placed by that file alone.
 
