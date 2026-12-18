@@ -1054,14 +1054,15 @@ codex_occupancy() (
 codex_pick_pending() {
   local contents recorded ticket=${1##*-} record=${1%/*}/worker-program-${1##*-}
   local snapshot=${WORKFLOW_SESSION_SNAPSHOT:-}
-  [[ -f $1 ]] && contents=$(<"$1") &&
+  # `cat`, not `$(<file)`: bash 5.2 ends a `set -e` shell when that read finds no file.
+  contents=$(cat -- "$1" 2>/dev/null) &&
     [[ $contents != '{'* && $contents != released && $contents != released$'\n'* ]] || return 1
   if [[ -n ${SHIPLINE_SHADOW:-} && -n $snapshot && -f $snapshot.released-codex-picks ]] &&
       grep -qxF -- "$ticket" "$snapshot.released-codex-picks"; then
     return 1
   fi
   # An explicit reroute frees the place even before a tick processes the pick.
-  if { recorded=$(<"$record"); } 2>/dev/null &&
+  if recorded=$(cat -- "$record" 2>/dev/null) &&
       [[ $recorded =~ ^[[:space:]]*(claude|cloud)[[:space:]]*$ ]]; then
     return 1
   fi

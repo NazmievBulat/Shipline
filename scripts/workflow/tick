@@ -2077,7 +2077,8 @@ recorded_program() {
     ((shadow)) || rm -f "$record.noted"
     return 0
   fi
-  if { text=$(<"$record"); } 2>/dev/null &&
+  # `cat`, not `$(<file)`: bash 5.2 ends a `set -e` shell when that read finds no file.
+  if text=$(cat -- "$record" 2>/dev/null) &&
       [[ $text =~ ^[[:space:]]*(cloud|claude|codex|auto)[[:space:]]*$ ]]; then
     recorded=${BASH_REMATCH[1]}
     ((shadow)) || rm -f "$record.noted"
@@ -2326,7 +2327,7 @@ fi
 machine_pick_pending() {
   local mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-$1 contents
   [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 && -f $mark ]] || return 1
-  contents=$(<"$mark") || return 1
+  contents=$(cat -- "$mark" 2>/dev/null) || return 1
   [[ $contents != '{'* ]] || return 1
   [[ ${2:-} != codex || ( $contents != released && $contents != released$'\n'* ) ]]
 }
