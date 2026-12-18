@@ -841,3 +841,150 @@ def test_r3_a_cloud_that_refused_a_reviewer_has_no_room_whatever_the_worker_prog
 
     assert room.returncode == 0, room.stderr
     assert room.stdout.strip() == "0", (worker_program, room.stdout)
+
+
+# Round 4: the review room is measured apart under worker programs other than `auto`, builds and
+# conflict resolutions start as before, and a review start the runs cannot keep still starts a
+# Claude reviewer.
+
+
+@pytest.mark.parametrize("worker_program", ["codex", "cloud"])
+def test_r4_a_cloud_that_refused_a_reviewer_has_no_room_under_codex_and_cloud(
+    workflow: Workflow, worker_program: str,
+) -> None:
+    """Round 3's attack under the two worker programs it did not try, and the builds' ceiling as
+    that program left it: the review room drops to 0, the pick's ceiling stays 2."""
+    usual = workflow.bin / "gh"
+    (workflow.state / "gh-usual").write_text(usual.read_text())
+    workflow.fake("gh", _GH_PATCH)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    builds = json.dumps({"ceiling": 2, "changed_at": _NOW - 3 * _HOUR, "program": worker_program})
+    (notes / "cloud-ceiling.json").write_text(builds + "\n")
+    pulls: dict[str, dict[str, object]] = {}
+    for number, started, life in ((9, _NOW - 10 * _MINUTE, _NOW - 9 * _MINUTE),
+                                  (8, _NOW - 20 * _MINUTE, None)):
+        head = workflow.add_pull_request(number, draft=False)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        record = {
+            "url": f"https://example.invalid/session-{number}", "status": "working",
+            "started_at": started, "launch_head": head, "role": "review", "round_before": 0,
+            "last_comment_id": 0, "last_comment_at": None,
+        }
+        if life:
+            record["first_report_at"] = life
+        (notes / f"cloud-{number}").write_text(json.dumps(record) + "\n")
+        pulls[str(number)] = {"number": number, "state": "OPEN", "isDraft": False,
+                              "headRefOid": head, "baseRefName": "main"}
+    snapshot = workflow.root / "pulls.json"
+    snapshot.write_text(json.dumps(pulls))
+    _config(workflow, review_program="auto", cloud_sessions=2)
+    env = {"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"}
+
+    watched = workflow.run_python(
+        "cloud_workers.py", "watch", str(workflow.repo), str(snapshot), worker_program, env=env
+    )
+    assert watched.returncode == 0, watched.stdout + watched.stderr
+    room = workflow.run_python("cloud_workers.py", "room", str(workflow.repo), str(snapshot), env=env)
+
+    assert room.stdout.strip() == "0", (worker_program, room.stdout, room.stderr)
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 2
+
+
+def test_r4_a_refused_cloud_worker_sends_an_eligible_review_to_codex_under_the_worker_program_cloud(
+    workflow: Workflow,
+) -> None:
+    """Through the tick, under the worker program `cloud`: build 8 runs in the cloud with life,
+    build 6 was launched 25 minutes ago and never came to life. With `cloud_sessions` 2 the cloud
+    is full and refused a launch: ready pull request 7 (no screen) gets a Codex reviewer, not a
+    third cloud launch, and the queued build's record is left as the worker program left it."""
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    kept: dict[int, str] = {}
+    for number, started, life in ((8, _NOW - 30 * _MINUTE, _NOW - 28 * _MINUTE),
+                                  (6, _NOW - 25 * _MINUTE, None)):
+        head = workflow.add_pull_request(number)
+        record = {
+            "url": f"https://example.invalid/session-{number}", "status": "working",
+            "started_at": started, "launch_head": head, "role": "worker",
+            "last_comment_id": 0, "last_comment_at": None,
+        }
+        if life:
+            record["first_report_at"] = life
+        kept[number] = json.dumps(record) + "\n"
+        (notes / f"cloud-{number}").write_text(kept[number])
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program="auto", cloud_sessions=2)
+
+    done = workflow.run_script("tick", env=_env("cloud"))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert not (notes / "cloud-7").exists(), done.stdout + done.stderr
+    # The wake dates a push on every record (as on main); the review room adds nothing to the
+    # build's record and does not move it.
+    left = json.loads((notes / "cloud-6").read_text())
+    assert {key: value for key, value in left.items() if key not in ("head", "pushed_at")} == (
+        json.loads(kept[6])
+    )
+
+
+def _conflict_hand_back(workflow: Workflow) -> None:
+    import test_conflict_review as conflicts
+
+    head, _ = conflicts._codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    # The round that passed on the head the resolution extends.
+    _published(workflow, head, _NOW - _HOUR)
+
+
+@pytest.mark.parametrize("worker_program", ["claude", "codex"])
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r4_a_conflict_hand_back_conflict_review_gives_codex_is_not_held_by_claudes_usage(
+    workflow: Workflow, worker_program: str, review_program: str,
+) -> None:
+    """`conflict_review` names Codex for this small conflict, so its reviewer needs no Claude.
+    Under a worker program other than `auto`, `review_program claude` starts it while Claude is
+    tight. `review_program auto`, whose point is a Codex review while Claude is tight, must not
+    hold that same Codex reviewer for Claude's usage."""
+    _conflict_hand_back(workflow)
+    _config(workflow, review_program=review_program)
+    _claude(workflow, 95)
+
+    done = workflow.run_script("tick", env=_env(worker_program))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), (review_program, done.stdout, done.stderr)
+
+
+def test_r4_a_claude_round_whose_start_could_not_be_kept_is_not_named_codex(
+    workflow: Workflow,
+) -> None:
+    """Done means 4, after a step that fails halfway. A Codex start of round 1 was kept and never
+    published. A local Claude reviewer then starts, and its start cannot be kept (the runs
+    folder takes no new file, as on a full disk): round 4 starts it anyway. Claude publishes
+    round 1; the wake must not name Codex for it."""
+    import subprocess
+
+    head = workflow.add_pull_request(7, draft=False)
+    notes = workflow.repo / ".local/workflow"
+    _run_record(notes, 7, "Codex", head, _NOW - 30 * _MINUTE)
+    runs = notes / "review-runs"
+    locked = subprocess.run(["chattr", "+i", str(runs)], capture_output=True, check=False)
+    if locked.returncode != 0:
+        pytest.skip("cannot make the runs folder refuse a new file here")
+    try:
+        started = workflow.run("start", "review", "7",
+                               env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_NOW": str(_NOW),
+                                    "SHIPLINE_REVIEW_ROUND": "1"})
+    finally:
+        subprocess.run(["chattr", "-i", str(runs)], check=False)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert workflow.is_running("review-7")
+    _published(workflow, head, _NOW + 10 * _MINUTE)
+
+    code, pending = _report(workflow)
+
+    assert code == 0
+    told = pending.read_text() if pending.exists() else ""
+    assert "Codex" not in told, told
