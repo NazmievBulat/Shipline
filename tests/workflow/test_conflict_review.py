@@ -1310,6 +1310,35 @@ def test_ordinary_codex_panel_releases_a_retargeted_review(workflow: Workflow, c
     assert not (_folder(workflow) / "review-7.panel-request.json").exists()
 
 
+def test_ordinary_codex_reviewer_that_pushes_its_own_fix_keeps_running(workflow: Workflow) -> None:
+    # A reviewer fixes small findings itself and pushes them (RULES.md, step 3), as a Claude one.
+    head = _ordinary_codex_review(workflow)
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+    worktree = workflow.worktree(7)
+    queued = workflow.run_script("review-panel", "7", cwd=worktree,
+                                 env={"WORKFLOW_SESSION": "review-7"})
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    done = _finish_requested_panel(workflow, head)
+    assert done.returncode == 0, done.stdout + done.stderr
+    workflow.git("commit", "--quiet", "--allow-empty", "-m", "fix: a small finding", cwd=worktree)
+    workflow.git("push", "--quiet", "origin", "HEAD:" + workflow.branch(7), cwd=worktree)
+    fixed = workflow.git("rev-parse", "HEAD", cwd=worktree)
+    workflow.set_pull_request(7, "OPEN", fixed)
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "review-7 stopped" not in done.stdout
+    assert workflow.is_running("review-7")
+    queued = workflow.run_script("review-panel", "7", cwd=worktree,
+                                 env={"WORKFLOW_SESSION": "review-7"})
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    done = _finish_requested_panel(workflow, fixed)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "claude report" in (_folder(workflow) / "reviews/7" / fixed / "claude.md").read_text()
+
+
 @pytest.mark.parametrize("unreadable", [False, True])
 def test_ordinary_codex_panel_returns_a_new_screen_head_to_claude(
     workflow: Workflow, unreadable: bool,

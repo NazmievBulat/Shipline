@@ -1277,6 +1277,12 @@ while read -r name state _; do
     [[ $published_head =~ ^[0-9a-f]{40}$ && -n $published_base ]] || continue
     panel_base=$(jq -er '.base | strings | select(length > 0)' "$request") || continue
     if [[ $published_head != "$panel_head" || $published_base != "$panel_base" ]]; then
+      # The reviewer's own push of a fix (RULES.md, step 3) leaves its worktree at the published
+      # head: it requests the panel again. A push from elsewhere or a new base stops it.
+      if [[ $published_base == "$panel_base" &&
+            $(git -C "$main/.claude/worktrees/ticket-$number" rev-parse HEAD 2>/dev/null) == "$published_head" ]]; then
+        continue
+      fi
       if session stop "$name"; then
         ((shadow)) || rm -f "$request" || tick_failed
       else
