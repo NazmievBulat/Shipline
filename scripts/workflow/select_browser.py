@@ -56,6 +56,23 @@ _RUNTIME = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs"
 # Playwright's and Cypress's names, in every script kind.
 DEFAULT_TESTS = [f"**/*.{kind}{extension}" for kind in ("spec", "test", "cy") for extension in CODE]
 NAVIGATION = ("goto", "visit")
+# What a browser page is driven by, to tell a page from other values.
+_PAGE_METHODS = frozenset({"goto", "click", "fill", "type", "press", "locator", "getByRole", "getByText",
+                           "getByTestId", "getByLabel", "getByPlaceholder", "waitForURL", "evaluate",
+                           "reload", "goBack", "title", "url", "context", "mouse", "keyboard"})
+# Packages of the test runners themselves: their functions do not navigate.
+_FRAMEWORKS = ("@playwright/", "playwright", "cypress", "@cypress/", "vitest", "@vitest/", "jest", "@jest/",
+               "@testing-library/", "chai", "node:")
+# Cypress's own commands; of them only `visit` opens an address.
+CYPRESS_COMMANDS = frozenset("""
+and as blur check children clear clearAllCookies clearAllLocalStorage clearAllSessionStorage clearCookie
+clearCookies clearLocalStorage click clock closest contains dblclick debug document each end eq exec filter
+find first fixture focus focused get getAllCookies getAllLocalStorage getAllSessionStorage getCookie getCookies
+go hash hover intercept invoke its last location log mount next nextAll nextUntil not origin parent parents
+parentsUntil pause prev prevAll prevUntil readFile reload request rightclick root route screenshot scrollIntoView
+scrollTo select selectFile server session setCookie shadow should siblings spy stub submit task then tick title
+trigger type uncheck url viewport wait window within wrap writeFile
+""".split())
 # Calls that keep an address as it is, or one part of it.
 _PASSING = ("encodeURIComponent", "encodeURI", "String", "generatePath")
 _ROUTE_KEYS = ("path", "index", "children", "element", "Component", "component", "lazy", "errorElement")
@@ -490,6 +507,7 @@ class Module:
         self.star_exports: list[str] = []
         self.statements: list[tuple[int, int]] = []
         self.deferred: dict[int, int] = {}
+        self.pages: frozenset[str] | None = None
         self._functions()
         self._declarations()
         self._imports()
@@ -1252,6 +1270,9 @@ class Project:
         self.references: dict[str, frozenset] = {}
         self.addressed: dict[tuple, frozenset] = {}
         self.aliases = sorted((config.get("aliases") or {}).items(), key=lambda item: -len(item[0]))
+        self._folders: set[str] | None = None
+        self._commands: dict[str, tuple[Module, Function]] | None = None
+        self._imported: tuple[set[tuple[str, str]], set[str]] | None = None
 
     # -- files -----------------------------------------------------------------------------
 
@@ -1329,11 +1350,22 @@ class Project:
         is not tracked."""
         base = self._base(importer, specifier)
         if base is None:
-            return False
+            return None if self._local(specifier) else False
         for candidate in self._candidates(base):
             if candidate in self.files:
                 return candidate
         return None
+
+    def _local(self, specifier: str) -> bool:
+        """Whether a bare import is the repository's own, through an alias no setting names:
+        `@/x`, `~/x`, `#x`, or `components/x` where the checkout has a `components` folder."""
+        if specifier.startswith("node:") or re.match(r"@[a-z0-9][\w.-]*/[\w.-]", specifier, re.IGNORECASE):
+            return False
+        if not re.match(r"[a-z0-9][\w.-]*(?:/|$)", specifier, re.IGNORECASE):
+            return True
+        if self._folders is None:
+            self._folders = {part for path in self.files for part in PurePosixPath(path).parts[:-1]} - {"node_modules"}
+        return "/" in specifier and specifier.split("/", 1)[0] in self._folders
 
     def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
         base = self._base(importer, specifier)
@@ -1816,14 +1848,74 @@ class Project:
             self.addressed[key] = answer
         return answer
 
+    def commands(self) -> dict[str, tuple[Module, Function]]:
+        """Cypress custom commands the spec side defines: `Cypress.Commands.add("name", fn)`."""
+        if self._commands is None:
+            found: dict[str, tuple[Module, Function]] = {}
+            # The spec side, and the helper packages an alias names.
+            folders = [target for _, target in self.aliases]
+            for path in sorted(self.files):
+                if not path.endswith(CODE) or not (self.spec_side(path) or (
+                        any(_under(path, folder.rstrip("/")) for folder in folders) and not self.app(path))):
+                    continue
+                module = self.module(path)
+                if not isinstance(module, Module):
+                    continue
+                tokens = module.tokens
+                for at in range(len(tokens) - 8):
+                    if [token.value for token in tokens[at:at + 6]] == ["Cypress", ".", "Commands", ".", "add", "("] \
+                            and tokens[at + 6].kind == "string" and _is(tokens[at + 7], ","):
+                        function = module.function_at(at + 8)
+                        if function is not None:
+                            found[tokens[at + 6].value] = (module, function)
+            self._commands = found
+        return self._commands
+
     def builders(self, module: Module) -> list[tuple[int, int]]:
-        """The spans of top-level path builders: their own text is not navigation."""
+        """The spans of top-level path builders: their own text is not navigation, their callers'
+        is. An exported address no module imports, such as a route's `handle`, is read by a
+        framework instead, and counts as the module's own reference."""
         spans = []
         root = self.root_scope(module)
-        for (scope, _), declaration in module.declarations.items():
-            if scope is None and self.addressed_by(self.declared(module, declaration, root, 0)):
-                spans.append(declaration.whole)
+        exported = {target[1] for target in module.exports.values() if target[0] == "local"}
+        imported = self.imported()
+        for (scope, name), declaration in module.declarations.items():
+            if scope is not None or not self.addressed_by(self.declared(module, declaration, root, 0)):
+                continue
+            if name in exported and module.path not in imported[1] and (module.path, name) not in imported[0]:
+                continue
+            spans.append(declaration.whole)
         return spans
+
+    def imported(self) -> tuple[set[tuple[str, str]], set[str]]:
+        """The declarations other modules import by name, and the modules imported whole (by a
+        namespace or re-exported by `export *`)."""
+        if self._imported is None:
+            names: set[tuple[str, str]] = set()
+            whole: set[str] = set()
+            for path in sorted(self.files):
+                if not (path.endswith(CODE) and (self.app(path) or self.spec_side(path))):
+                    continue
+                module = self.module(path)
+                if not isinstance(module, Module):
+                    continue
+                pairs = list(module.bindings.values())
+                pairs += [(target[1], target[2]) for target in module.exports.values() if target[0] == "from"]
+                pairs += [(source, "*") for source in module.star_exports]
+                for source, name in pairs:
+                    resolved = self.resolve(path, source)
+                    if not resolved:
+                        continue
+                    if name == "*":
+                        whole.add(resolved)
+                        continue
+                    found = self.export(resolved, name)
+                    if found is not None and found[0] == "decl":
+                        names.add((found[1].path, found[2].name))
+                    elif found is not None and found[0] == "namespace":
+                        whole.add(found[1].path)
+            self._imported = (names, whole)
+        return self._imported
 
     def referenced(self, path: str) -> frozenset:
         """The addresses a module or page names outside its path builders' own definitions."""
@@ -1970,6 +2062,9 @@ class Selector:
         self._page_closures: dict[str, Closure] = {}
         self._shell_links: frozenset | None = None
         self._basenames: list[str] | None = None
+        self._matched: dict[Shape, list[Pattern]] = {}
+        self._shell_targets: set[Pattern] | None = None
+        self._route_targets: dict[str, set[Pattern]] = {}
 
     # -- routes, pages, shell --------------------------------------------------------------
 
@@ -2212,6 +2307,25 @@ class Selector:
             found |= resolve_relative(shape[1], base)
         return frozenset(found - relative)
 
+    def matched(self, shape: Shape) -> list[Pattern]:
+        if shape not in self._matched:
+            self._matched[shape] = matching(shape, [route.pattern for route in self.routes])
+        return self._matched[shape]
+
+    @property
+    def shell_targets(self) -> set[Pattern]:
+        """The routes the shell links to."""
+        if self._shell_targets is None:
+            self._shell_targets = {item for shape in self.shell_links for item in self.matched(shape)}
+        return self._shell_targets
+
+    def route_targets(self, route: Route) -> set[Pattern]:
+        """The routes a route links to."""
+        if route.pattern.text not in self._route_targets:
+            self._route_targets[route.pattern.text] = {
+                item for shape in self.route_links(route) for item in self.matched(shape)}
+        return self._route_targets[route.pattern.text]
+
     def route_links(self, route: Route) -> frozenset:
         if route.pattern.text not in self._route_links:
             self._route_links[route.pattern.text] = self._links(self.route_closure(route), route.pattern) | \
@@ -2263,15 +2377,13 @@ class Selector:
         reached: set[Pattern] = set()
         if app:
             pending = deque(start_routes)
-            for shape in self.shell_links:
-                pending.extend(matching(shape, patterns))
+            pending.extend(self.shell_targets)
             while pending:
                 item = pending.popleft()
                 if item in reached:
                     continue
                 reached.add(item)
-                for shape in self.route_links(by_pattern[item]):
-                    pending.extend(other for other in matching(shape, patterns) if other not in reached)
+                pending.extend(self.route_targets(by_pattern[item]) - reached)
             held |= self.shell.files
             unknown.extend(self.shell.unknown)
             for item in reached:
@@ -2282,8 +2394,7 @@ class Selector:
             closure = self.page_closure(address)
             held |= closure.files
             unknown.extend(closure.unknown)
-        everything = [f"{place}: a goto destination cannot be resolved; {spec} runs for every change"
-                      for place in unresolved]
+        everything = [f"{place}; {spec} runs for every change" for place in unresolved]
         everything += [f"{spec}: {_text(shape).replace(chr(0), '*')} matches no route or page; "
                        f"{spec} runs for every change" for shape in unmatched]
         if not shapes and not unresolved:
@@ -2397,7 +2508,8 @@ class Selector:
             return picks, text
         if picks:
             return picks, f"may be loaded where an import is unknown ({unknown_reason})"
-        if path not in self.files:
+        if path not in self.files and inside and path.endswith(CODE):
+            # A module is loaded by an import or by a setting: whichever loaded it changed too.
             return set(), "deleted"
         if not inside:
             return None, f"{path}: outside the application, the specs and the server, and loaded by no spec"
@@ -2418,11 +2530,22 @@ class Selector:
                 used = project.namespaces(module)
                 if used is None or namespace in used:
                     users.add(module)
-        if not users:
+        for module in sorted(self.files):
+            # A module that imports the text file itself uses it, unless it gathers several
+            # namespaces' files, as a global set-up module does.
+            if module.endswith(CODE) and project.app(module) and module not in users:
+                loaded = project.dependencies(module)[0]
+                if path in loaded and len({self.text_namespace(item) for item in loaded} - {None}) == 1:
+                    users.add(module)
+        importers = {spec for spec in self.specs if path in self.reach(spec).own}
+        if not users and not importers:
             return None, f"{path}: no module uses the namespace {namespace}"
-        picks = {spec for spec in self.specs if self.reach(spec).held & users}
+        picks = {spec for spec in self.specs if self.reach(spec).held & users} | importers
         count = len(users)
-        return picks, f"namespace {namespace}, used by {count} module" + ("" if count == 1 else "s")
+        reason = f"namespace {namespace}, used by {count} module" + ("" if count == 1 else "s")
+        if importers:
+            reason += ", and imported by specs"
+        return picks, reason
 
     def _server(self, paths: list[str]) -> tuple[set[str] | None, str]:
         command = (self.config.get("server") or {}).get("command")
@@ -2492,19 +2615,58 @@ class _Runner:
                 continue
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
-            if dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
+            if dotted and following is not None and _is(following, "(") and token.value not in NAVIGATION \
+                    and index >= 2 and _named(tokens[index - 2], "cy") \
+                    and not (index > 2 and _is(tokens[index - 3], ".", "?.")):
+                self.cypress(module, index, scope, depth)
+            elif dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
                     and not self.local(module, index - 2, scope):
                 spans = module.arguments(index + 1)
                 if spans:
                     value = project.value(module, *spans[0], project.scope_at(module, index, scope))
                     if value is None:
-                        self.unresolved.append(f"{module.path}:{token.line}")
+                        self.unresolved.append(f"{module.path}:{token.line}: a goto destination cannot be resolved")
                     else:
                         self.shapes |= value
             elif not dotted and not (following is not None and _is(following, ":") and
                                      _is(tokens[index - 1], "{", ",")):
+                self.packaged(module, index, scope)
                 self.reference(module, index, scope, depth)
             index += 1
+
+    def cypress(self, module: Module, index: int, scope: Scope, depth: int) -> None:
+        """`cy.name(...)`: Cypress's own commands do not navigate but `visit`; a custom command
+        is followed into its definition; any other may navigate anywhere."""
+        name = module.tokens[index].value
+        if name in CYPRESS_COMMANDS:
+            return
+        command = self.project.commands().get(name)
+        if command is None:
+            self.unresolved.append(f"{module.path}:{module.tokens[index].line}: cy.{name} is a command the "
+                                   "selector cannot follow")
+            return
+        target, function = command
+        self.call(("function", target, function, self.project.root_scope(target)), module, index + 1, scope, depth)
+
+    def packaged(self, module: Module, index: int, scope: Scope) -> None:
+        """A function from a package, given the browser page: the selector cannot read where it
+        goes. A test framework's own functions (`expect(page)`) do not navigate."""
+        tokens = module.tokens
+        name = tokens[index].value
+        opened = index + 1
+        if opened + 2 < len(tokens) and _is(tokens[opened], ".") and tokens[opened + 1].kind == "name":
+            opened += 2
+        if name not in module.bindings or opened >= len(tokens) or not _is(tokens[opened], "("):
+            return
+        source = module.bindings[name][0]
+        if source.startswith(_FRAMEWORKS) or self.project.resolve(module.path, source) is not False:
+            return
+        if self.project.find(module, name, self.project.scope_at(module, index, scope)) is not None:
+            return
+        pages = _page_names(module)
+        if any(end - start == 1 and tokens[start].kind == "name" and tokens[start].value in pages
+               for start, end in module.arguments(opened)):
+            self.unresolved.append(f"{module.path}:{tokens[index].line}: {name} from a package is given the page")
 
     def local(self, module: Module, index: int, scope: Scope) -> bool:
         """Whether the name at `index` is the repository's own helpers, such as `helpers` in
@@ -2571,6 +2733,16 @@ class _Runner:
             position: (module, span, scope) for position, span in enumerate(spans)}
         inner = Scope(target, function.index, arguments, self.project.lexical(target, function, near))
         self.run(target, function.body[0], function.body[1], inner, function.start, depth + 1)
+
+
+def _page_names(module: Module) -> frozenset[str]:
+    """The names a module drives a browser page through: `page` in `page.click()`."""
+    if module.pages is None:
+        tokens = module.tokens
+        module.pages = frozenset(tokens[at].value for at in range(len(tokens) - 2)
+                                 if tokens[at].kind == "name" and _is(tokens[at + 1], ".", "?.")
+                                 and tokens[at + 2].kind == "name" and tokens[at + 2].value in _PAGE_METHODS)
+    return module.pages
 
 
 def tracked(root: Path) -> set[str]:

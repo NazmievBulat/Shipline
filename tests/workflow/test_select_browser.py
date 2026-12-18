@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -473,11 +474,12 @@ def test_a_spec_side_file_no_spec_imports_gives_whole(tmp_path: Path) -> None:
     assert answer["whole"]
     assert answer["reasons"] == ["web/e2e/global-setup.ts: no spec imports it, and the runner may load it "
                                  "by configuration; name it under whole or ignore"]
-    # A file the change deletes is loaded by nothing at the head: the files that loaded it
-    # changed too.
-    answer = _select(root, "web/e2e/old-helpers.ts", "docs/removed.md")
+    # A module the change deletes is loaded by nothing at the head: the imports or settings
+    # that loaded it changed too. Another file may have been read by its path.
+    answer = _select(root, "web/e2e/old-helpers.ts", "web/src/pages/Old.tsx")
     assert not answer["whole"] and answer["tests"] == [], answer
-    assert answer["reasons"] == ["docs/removed.md: deleted; 0 specs", "web/e2e/old-helpers.ts: deleted; 0 specs"]
+    assert answer["reasons"] == ["web/e2e/old-helpers.ts: deleted; 0 specs", "web/src/pages/Old.tsx: deleted; 0 specs"]
+    assert _select(root, "docs/removed.md")["whole"]
 
 
 def test_dollar_segments_are_parameters(tmp_path: Path) -> None:
@@ -625,3 +627,101 @@ def test_a_change_no_spec_loads_says_which_specs_run_anyway(tmp_path: Path) -> N
     assert answer["tests"] == ["web/e2e/settings.spec.ts"]
     assert answer["reasons"][0] == ("web/src/pages/Spare.tsx: no route, page or spec loads it, "
                                     "beyond the specs that run for every change; 0 specs")
+
+
+def test_a_text_file_imported_directly_selects_its_importers(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/texts.spec.ts": 'import {test} from "@playwright/test";\nimport home from "../src/locales/en/home.json";\n'
+        'test("t", async ({page}) => { await page.goto("/about"); console.log(home); });\n',
+        "web/src/pages/Settings.tsx": 'import results from "../locales/en/results.json";\n'
+        "export function Settings() { return <p>{results.title}</p>; }\n"})
+
+    assert "web/e2e/texts.spec.ts" in _picked(root, "web/src/locales/en/home.json")
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/locales/en/results.json")
+
+
+CYPRESS = {"web/e2e/support/commands.ts": 'Cypress.Commands.add("openProfile", () => { cy.visit("/profile"); });\n'
+           "export {};\n"}
+
+
+def test_a_cypress_custom_command_is_followed_and_an_unknown_one_runs_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {**CYPRESS,
+                           "web/e2e/custom.cy.ts": 'it("c", () => { cy.visit("/"); cy.get("a").click(); cy.openProfile(); });\n',
+                           "web/e2e/other.cy.ts": 'it("o", () => { cy.visit("/about"); cy.loginAs("someone"); });\n'})
+    config = {**CONFIG, "whole": ["web/playwright.config.ts", "web/e2e/support/**"]}
+
+    answer = _select(root, "web/src/pages/Profile.tsx", config=config)
+    assert answer["tests"] == ["web/e2e/custom.cy.ts", "web/e2e/other.cy.ts", "web/e2e/settings.spec.ts"]
+    assert "web/e2e/other.cy.ts:1: cy.loginAs is a command the selector cannot follow; " \
+           "web/e2e/other.cy.ts runs for every change" in answer["reasons"]
+
+    # A package of commands that an alias names is read too.
+    (root / "packages/commands/index.ts").parent.mkdir(parents=True)
+    (root / "packages/commands/index.ts").write_text(
+        'Cypress.Commands.add("loginAs", (name) => { cy.visit("/about"); });\n')
+    aliased = {**config, "aliases": {"@example-app/commands": "packages/commands"}}
+    assert _select(root, "web/src/pages/Profile.tsx", config=aliased)["tests"] == [
+        "web/e2e/custom.cy.ts", "web/e2e/settings.spec.ts"]
+
+
+def test_a_package_helper_given_the_page_runs_its_spec_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/kit.spec.ts": 'import {test, expect} from "@playwright/test";\nimport {signIn} from "@example-app/e2e-kit";\n'
+        'test("k", async ({page}) => { await page.goto("/about"); await signIn(page); });\n',
+        "web/e2e/plain.spec.ts": 'import {test, expect} from "@playwright/test";\nimport {format} from "date-fns";\n'
+        'test("p", async ({page}) => { await page.goto("/about"); await expect(page).toHaveTitle(format(1)); });\n'})
+
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert "web/e2e/kit.spec.ts" in answer["tests"] and "web/e2e/plain.spec.ts" not in answer["tests"]
+    assert "web/e2e/kit.spec.ts:3: signIn from a package is given the page; " \
+           "web/e2e/kit.spec.ts runs for every change" in answer["reasons"]
+
+
+def test_a_deleted_file_selects_nothing_only_when_its_importers_changed_too(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/data/menu.json": "{}\n", "web/e2e/fixtures/user.json": "{}\n"})
+    for name in ("web/src/data/menu.json", "web/e2e/fixtures/user.json"):
+        (root / name).unlink()
+
+    # A page may fetch a data file by its address, and a spec may read one by its path.
+    assert _select(root, "web/src/data/menu.json")["whole"]
+    assert _select(root, "web/e2e/fixtures/user.json")["whole"]
+
+
+def test_an_alias_shaped_import_no_alias_names_keeps_its_closure_open(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/components/Menu.tsx": "export function Menu() { return null; }\n",
+                           "web/src/pages/Settings.tsx": 'import {Menu} from "@/components/Menu";\n'
+                           'import {Other} from "components/Other";\n'
+                           "export function Settings() { return <Menu />; }\n"})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/components/Menu.tsx")
+
+
+def test_an_exported_address_no_module_imports_is_a_link(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/pages/Results.tsx": 'export const handle = {back: "/profile"};\n'
+                           "export default function Results() { return null; }\n"})
+
+    assert "web/e2e/results.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
+
+
+def test_a_large_cyclic_application_is_answered_quickly(tmp_path: Path) -> None:
+    routes, components, specs = 60, 600, 63
+    extra = {"web/src/router.tsx": 'import {createBrowserRouter} from "react-router-dom";\n'
+             + "".join(f'import {{P{i}}} from "./pages/P{i}";\n' for i in range(routes))
+             + "export const router = createBrowserRouter([\n"
+             + ",\n".join(f'{{path: "/p{i}/:id", element: <P{i} />}}' for i in range(routes)) + "]);\n"}
+    for i in range(routes):
+        extra[f"web/src/pages/P{i}.tsx"] = "".join(
+            f'import {{C{j}}} from "../components/C{j}";\n' for j in range(i * 10, i * 10 + 10)) + \
+            f'export function P{i}() {{ return <a href="/p{(i + 1) % routes}/1">n</a>; }}\n'
+    for j in range(components):
+        extra[f"web/src/components/C{j}.tsx"] = f'import {{C{(j + 1) % components}}} from "./C{(j + 1) % components}";\n' \
+            f'export function C{j}() {{ return <a href="/p{j % routes}/x">x</a>; }}\n'
+    for s in range(specs):
+        extra[f"web/e2e/gen{s}.spec.ts"] = f'import {{test}} from "@playwright/test";\n' \
+            f'test("g", async ({{page}}) => {{ await page.goto("/p{s % routes}/{s}"); }});\n'
+    root = _app(tmp_path, extra)
+    started = time.monotonic()
+
+    answer = _select(root, *(f"web/src/components/C{j}.tsx" for j in range(0, components, 60)))
+    assert time.monotonic() - started < 10
+    assert not answer["whole"]
