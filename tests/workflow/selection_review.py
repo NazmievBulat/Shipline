@@ -123,3 +123,20 @@ def test_a_data_reader_in_another_language_leaves_the_go_selection_narrow(tmp_pa
     answer = made.answer("go", base)
     assert not answer["whole"], answer
     assert "./leaf" in answer["tests"], answer
+
+
+@needs_go
+def test_a_reader_in_another_language_inside_a_root_module_leaves_go_narrow(tmp_path: Path) -> None:
+    """With the module at the checkout root every file is under it, yet a TypeScript reader is
+    still not a Go input."""
+    files = {"go.mod": "module example-app\n\ngo 1.21\n", "data/a.json": "{}\n",
+             "pkg/r.go": 'package pkg\nconst F = "a.json"\n',
+             "pkg/r_test.go": 'package pkg\nimport "testing"\nfunc TestF(t *testing.T) { _ = F }\n',
+             "web/r.ts": 'export const f = "a.json";\n'}
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app", "go": {"module": "."},
+                                  "data": {"paths": ["data/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/a.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"], answer
+    assert answer["tests"] == ["./pkg"], answer

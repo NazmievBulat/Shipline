@@ -20,6 +20,7 @@ from selection import Answer, Graph, Unavailable, commit, diff, git, matches, re
 
 SKIP_NOTE = "Shipline job skipped"
 SELECTORS = ("go", "ts", "data")
+_LANGUAGES = {"go": {".go"}, "ts": {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}}
 
 
 @dataclass(frozen=True)
@@ -124,9 +125,10 @@ class Selection:
         if not mapped:
             return None, None
         # A data file's reader in this selector's language that the graph does not hold, such
-        # as a script outside its roots, is unmapped as it would be if it changed itself.
+        # as a script outside its roots, is unmapped as it would be if it changed itself. A
+        # reader in another language belongs to that language's selector.
         for source in sorted(sources - mapped - {path}):
-            if self.scoped(kind, source):
+            if Path(source).suffix in _LANGUAGES[kind]:
                 return None, f"unmapped {kind} input: {source} reads {path}"
         # A source no test imports, such as an app entry point or one of several data
         # readers, is still unmapped even when another source reaches a test.
@@ -177,10 +179,8 @@ class Selection:
     def scoped(self, kind: str, source: str) -> bool:
         """Whether a file is in this selector's language or tree, mapped by its graph or not."""
         config = getattr(self.config, kind)
-        if kind == "go":
-            return under(source, config["module"]) or source.endswith(".go")
-        return bool(select_ts.roots(source, config)) or Path(source).suffix in (
-            ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+        inside = under(source, config["module"]) if kind == "go" else select_ts.roots(source, config)
+        return bool(inside) or Path(source).suffix in _LANGUAGES[kind]
 
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
         impacts = {}
