@@ -2446,6 +2446,11 @@ while read -r number draft base; do
       tick_failed
       continue
     fi
+    mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
+    # A stacked pull request already reviewed at this head spends no routing reads on GitHub.
+    if [[ $SHIPLINE_REVIEW_PROGRAM == auto && $base != main && -r $mark && $(<"$mark") == "$head" ]]; then
+      continue
+    fi
     review_route "$number" "$head" || { tick_failed; continue; }
     if [[ $route == wait ]]; then
       auto_wait "$number"

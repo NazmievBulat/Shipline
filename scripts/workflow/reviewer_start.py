@@ -350,7 +350,12 @@ if __name__ == "__main__":
         queue_round(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), "Codex", int(sys.argv[5]))
         sys.exit(0)
     if sys.argv[1] == "--record-round":
-        if recorded := record_run(Path(sys.argv[2]), *sys.argv[3:]):
+        try:
+            recorded = record_run(Path(sys.argv[2]), *sys.argv[3:])
+        except (OSError, ValueError) as error:
+            print(f"cannot keep the review start of pull request {sys.argv[3]}: {error}", file=sys.stderr)
+            sys.exit(1)
+        if recorded:
             print(recorded)
         sys.exit(0)
     if sys.argv[1] == "--report-rounds":

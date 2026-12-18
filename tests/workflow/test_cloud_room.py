@@ -2005,3 +2005,76 @@ def test_review_program_keeps_the_train_order_of_other_worker_programs(
     assert json.loads((notes / "cloud-7").read_text())["role"] == "worker", done.stdout
     assert not (notes / "cloud-9").exists()
     assert workflow.is_running("codex-9"), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_review_room_keeps_a_workers_first_life(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A cloud worker that pushed 5 minutes after its launch, before any report, showed life
+    quickly: the review room keeps that first life over later ticks, as the records keep it
+    under `auto`, and rises once the hour since its last change has passed."""
+    _automatic_review(workflow, cloud_sessions=1)
+    workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW - 30 * _MINUTE, launch_head=_HEAD))
+    (notes / "cloud-review-ceiling.json").write_text(json.dumps(
+        {"ceiling": 1, "changed_at": _NOW - 50 * _MINUTE, "launches": [], "queued": [], "seen": {}}
+    ))
+    snapshot = _snapshot(workflow, {7: _pull(head=_PUSHED)})
+
+    assert _watch(workflow, snapshot, _NOW - 25 * _MINUTE, program)[0] == 0
+    assert json.loads((notes / "cloud-review-ceiling.json").read_text())["ceiling"] == 1
+    assert _watch(workflow, snapshot, _NOW + 15 * _MINUTE, program)[0] == 0
+
+    state = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert state["seen"] == {f"cloud-7 {_NOW - 30 * _MINUTE}": {
+        "launch_head": _HEAD, "life_at": _NOW - 25 * _MINUTE}}
+    assert state["ceiling"] == 2
+
+
+def test_review_program_codex_reviewer_waits_for_the_processors(workflow: Workflow) -> None:
+    """A Codex reviewer is a start on the machine like any other: it waits while the processors
+    are overloaded."""
+    workflow.add_pull_request(7, draft=False)
+    _automatic_review(workflow)
+    workflow.loadavg_file.write_text("1.00 6.01 1.00 1/100 1234\n")
+
+    done = workflow.run("start", "review", "7", "codex", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 75, done.stdout + done.stderr
+    assert "the processors are overloaded" in done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+def test_a_claude_review_starts_when_its_runs_cannot_be_kept(workflow: Workflow) -> None:
+    """An unreadable runs file names no program for the round; the Claude reviewer starts."""
+    workflow.add_pull_request(7, draft=False)
+    runs = workflow.repo / ".local/workflow/review-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "7-1.json").write_text("{not json")
+
+    done = workflow.run("start", "review", "7")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert "cannot keep the review start of pull request 7" in done.stderr
+
+
+def test_review_program_spends_no_routing_reads_on_a_reviewed_stacked_head(
+    workflow: Workflow,
+) -> None:
+    """A stacked pull request whose head was reviewed waits for its base without asking the
+    screen check again, while Claude is tight."""
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "base-branch-7").write_text("ticket/base")
+    env = _automatic_review(workflow)
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "review-7.head").write_text(head)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.calls("gh pr diff 7")

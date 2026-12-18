@@ -1470,6 +1470,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     review_kept = _ceiling_state(notes, REVIEW_CEILING) if program != "auto" else {}
     review_marks = review_kept.get("queued") if isinstance(review_kept, dict) else None
     marked = set(review_marks) if isinstance(review_marks, list) else set()
+    # The first launch head and the first life it saw of each worker launch, which the
+    # workers' own records do not keep under another worker program.
+    review_seen = review_kept.get("seen") if isinstance(review_kept, dict) else None
+    review_seen = review_seen if isinstance(review_seen, dict) else {}
     looked: list[tuple[Path, dict[str, object], dict[str, object] | None]] = []
     seen_only: list[tuple[str, dict[str, object]]] = []
     for path in _records(notes):
@@ -1482,6 +1486,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
                 record.pop("review_queue_noted", None)
                 if mark in marked:
                     record["review_queue_noted"] = now
+                first = review_seen.get(mark)
+                for key in ("launch_head", "life_at") if isinstance(first, dict) else ():
+                    if key not in record and first.get(key):
+                        record[key] = first[key]
                 note_life(record, pull, now)
                 seen_only.append((mark, record))
                 looked.append((path, record, pull))
@@ -1557,6 +1565,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     notes.mkdir(parents=True, exist_ok=True)
     if program != "auto":
         state["queued"] = sorted(mark for mark, record in seen_only if record.get("review_queue_noted"))
+        state["seen"] = {
+            mark: {key: record[key] for key in ("launch_head", "life_at") if record.get(key)}
+            for mark, record in seen_only
+        }
         _write(notes / REVIEW_CEILING, {**state, "program": program})
         if isinstance(kept, dict) and kept and kept.get("program") != program:
             _write(notes / CEILING, {**kept, "program": program})

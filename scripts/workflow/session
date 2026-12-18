@@ -880,8 +880,9 @@ cmd_start() {
   if [[ $kind == review ]]; then
     local reviewer_program=Claude
     [[ $model != codex ]] || reviewer_program=Codex
+    # A start the runs cannot keep names no program in the wake; a Claude reviewer starts anyway.
     review_round=$(python3 -B "$script_dir/reviewer_start.py" --record-round "$main/$SHIPLINE_STATE_FOLDER" \
-      "$number" "${SHIPLINE_REVIEW_ROUND:-}" "$pr_head" "$reviewer_program")
+      "$number" "${SHIPLINE_REVIEW_ROUND:-}" "$pr_head" "$reviewer_program") || review_round=""
     [[ $ordinary_codex == false || -n $review_round ]] || die 'cannot read the next published review round'
   fi
   if [[ $model == codex ]]; then
@@ -995,7 +996,7 @@ resources_short() {
     reason="memory is short"
   elif [[ -n ${1:-} ]] && codex_room_short "$1"; then
     return 0
-  elif [[ ${1:-} != review ]] && load_is_high; then
+  elif load_is_high; then
     reason="the processors are overloaded: load $load over 5 minutes, ceiling $ceiling ($LOAD_PER_PROCESSOR times $processors processors)"
   else
     return 1
