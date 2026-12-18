@@ -4,17 +4,18 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from selection import Unavailable, inside, languages, matches, matching
+from selection import Unavailable, inside, languages, matches, matching, under
 from workflow_config import FILE
 
 # Documentation names files without reading them. Every other tracked file can read data: code,
 # scripts, build files, compose files and CI configuration alike.
 _DOCUMENTS = {".md", ".markdown", ".rst", ".adoc"}
-# A file a data glob matches with one of these suffixes is data only: it passes a change on to
-# the files that name it. Any other file a data glob matches is code as well, and reads what it
-# names itself.
-_DATA = {".json", ".jsonc", ".json5", ".jsonl", ".ndjson", ".geojson", ".yaml", ".yml", ".toml",
-         ".csv", ".tsv", ".xml", ".txt", ".ini", ".properties"}
+# Languages that load code by package or module rather than by file name. A file a data glob
+# matches is data: it passes a change on to the files that name it. A file in one of these
+# languages is code as well, since nothing names it, and reads what it names itself.
+_MODULES = {".py", ".pyi", ".rb", ".java", ".kt", ".kts", ".scala", ".groovy", ".clj", ".cs", ".fs",
+            ".vb", ".rs", ".php", ".ex", ".exs", ".erl", ".swift", ".dart", ".lua", ".pm", ".hs",
+            ".ml", ".r", ".jl"}
 
 
 def schema(path: str, config: dict) -> bool:
@@ -54,14 +55,15 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
 
 
 def _reads(source: str, data: list[str], built: Callable[[str], bool] | None) -> bool:
-    if not matches(source, data):
+    # CI configuration that names a changed file must run the whole matrix, data glob or not.
+    if not matches(source, data) or under(source, ".github/workflows"):
         return True
-    if Path(source).suffix.lower() in _DATA:
-        return False
     # Code is imported by package or module, not by its file name, so a loader beside its
     # scenarios reads them itself. A Go or TypeScript file that its graph does not build, such
     # as a fixture under Go's `testdata`, is data.
-    return built is None or not languages(source) or built(source)
+    if languages(source):
+        return built is None or built(source)
+    return Path(source).suffix.lower() in _MODULES
 
 
 def readers(root: Path, files: set[str], paths: set[str], config: dict,

@@ -137,13 +137,17 @@ path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`), `shipl
 and symbolic links, whose tracked targets are scanned on their own. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
-names. Only a file with a data suffix (`.json`, `.jsonc`, `.json5`, `.jsonl`, `.ndjson`,
-`.geojson`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv`, `.xml`, `.txt`, `.ini`, `.properties`)
-is data alone. Any other file a data glob matches, such as a loader beside its scenarios, is
-code as well: it is imported by package or module rather than by its file name, so it is a
-reader of what it names besides passing the change on. A Go or TypeScript file that its
-graph does not build, such as a fixture under Go's `testdata`, stays data, and a changed one
-that its graph builds is placed through the graph even when nothing names it. The scan sees names, not paths built at run time: a reader that lists a folder, as in
+names. A file a data glob matches is data in this way, unless it is code that is loaded by
+package or module rather than by its file name: a Go or TypeScript file that its graph
+builds, or a file in another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
+`.php` and the like). Such a file, for instance a loader beside its scenarios, is a reader of
+what it names as well as passing the change on. A Go or TypeScript fixture that its graph
+does not build, such as one under Go's `testdata`, a note, a snapshot or a script stays data.
+A CI workflow is a reader even when a data glob matches it. In the job matrix, a changed data
+file that a graph holds, such as a loader or a file a Go package embeds, is placed through
+that graph even when nothing names it.
+
+The scan sees names, not paths built at run time: a reader that lists a folder, as in
 `os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
 another file happens to name is placed by that file alone.
 

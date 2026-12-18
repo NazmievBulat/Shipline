@@ -111,9 +111,14 @@ class Selection:
             return str(error)
 
     def built(self, source: str, *, unknown: bool) -> bool:
-        """Whether a Go or TypeScript graph holds the file. `unknown` answers for a language
-        whose selector is not configured or whose graph cannot be read."""
-        for kind in sorted(languages(source)):
+        """Whether a Go or TypeScript graph holds the file, such as a Go or TypeScript source or
+        a file a Go package embeds. `unknown` answers for the file's language whose selector is
+        not configured or whose graph cannot be read; any other file's language is unknown."""
+        kinds = languages(source)
+        if not kinds and not unknown:
+            # A Go package can embed a file of any kind.
+            kinds = {"go", "ts"}
+        for kind in sorted(kinds):
             loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
             if not loaded or isinstance(loaded, str):
                 if unknown:

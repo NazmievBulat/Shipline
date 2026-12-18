@@ -1294,3 +1294,43 @@ def test_a_changed_go_loader_inside_a_data_glob_is_placed_by_its_package(tmp_pat
     assert made.answer("go", base)["tests"] == ["./leaf/scen"]
     plan = made.answer("jobs", base)
     assert not plan["whole"] and _names(plan) == {"scen"}, plan
+
+
+@needs_go
+@pytest.mark.parametrize("note", ["server/scenarios/README", "server/scenarios/basic.feature",
+                                  "server/scenarios/basic.golden"])
+def test_a_note_or_fixture_inside_a_data_glob_stays_data(tmp_path: Path, note: str) -> None:
+    files = {**GO_FILES, "server/scenarios/basic.json": "{}\n", note: "uses basic.json\n",
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "basic.json"\n'}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS), "data": {"paths": ["server/scenarios/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/scenarios/basic.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"leaf", "ext", "root"}, plan
+
+
+@needs_go
+def test_data_a_go_glob_embeds_is_placed_by_its_package_in_the_matrix(tmp_path: Path) -> None:
+    files = {**GO_FILES, "server/scenarios/other.json": "{}\n",
+             "server/scenarios/scenarios.go": 'package scenarios\nimport "embed"\n//go:embed *.json\nvar F embed.FS\n'}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS, scenarios={"go": ["./scenarios"]}),
+                                  "data": {"paths": ["server/scenarios/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/scenarios/other.json": '{"a":1}\n'})
+    assert made.answer("go", base)["tests"] == ["./scenarios"]
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"scenarios"}, plan
+
+
+def test_a_ci_workflow_a_data_glob_matches_still_runs_the_whole_matrix(tmp_path: Path) -> None:
+    files = {"data/x.yml": "a: 1\n", "tools/check.sh": "cat data/x.yml\n",
+             ".github/workflows/ci.yml": "on: push\n# reads x.yml\n"}
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app",
+                                  "data": {"paths": ["**/*.yml"]},
+                                  "jobs": {"lint": {"paths": ["tools/**"]},
+                                           "docs": {"paths": ["docs/**"]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/x.yml": "a: 2\n"})
+    assert made.answer("jobs", base)["whole"]
