@@ -123,6 +123,11 @@ class Selection:
         mapped = sources & graph.owners.keys()
         if not mapped:
             return None, None
+        # A data file's reader in this selector's language that the graph does not hold, such
+        # as a script outside its roots, is unmapped as it would be if it changed itself.
+        for source in sorted(sources - mapped - {path}):
+            if self.scoped(kind, source):
+                return None, f"unmapped {kind} input: {source} reads {path}"
         # A source no test imports, such as an app entry point or one of several data
         # readers, is still unmapped even when another source reaches a test.
         for source in sorted(mapped):
@@ -169,18 +174,21 @@ class Selection:
         except Unavailable as error:
             return Answer(set(), total, self.whole or str(error), True)
 
+    def scoped(self, kind: str, source: str) -> bool:
+        """Whether a file is in this selector's language or tree, mapped by its graph or not."""
+        config = getattr(self.config, kind)
+        if kind == "go":
+            return under(source, config["module"]) or source.endswith(".go")
+        return bool(select_ts.roots(source, config)) or Path(source).suffix in (
+            ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
         impacts = {}
         for kind in sorted(kinds):
-            config = getattr(self.config, kind)
+            scoped = any(self.scoped(kind, source) for source in sources)
             if kind == "go":
-                scoped = any(under(source, config["module"]) or source.endswith(".go")
-                             for source in sources)
                 graph = self.go_graph
             else:
-                scoped = any(select_ts.roots(source, config) or Path(source).suffix in
-                             (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
-                             for source in sources)
                 loaded = self.ts_graph
                 graph = loaded[0] if isinstance(loaded, tuple) else loaded
                 scoped |= isinstance(loaded, tuple) and bool(sources & loaded[1])
@@ -189,6 +197,28 @@ class Selection:
             ):
                 impacts[kind] = self.impact(kind, path, sources)
         return impacts
+
+    def _direct(self, parts: list[JobPart], kinds: set[str], path: str, sources: set[str]) -> set[str]:
+        """The jobs a changed path reaches, through its own path and any readers of it."""
+        impacts = self._job_impacts(path, sources, kinds)
+        direct = set()
+        for part in parts:
+            if any(matches(source, part.inputs.get("paths", [])) for source in sources):
+                direct.add(part.name)
+            for kind in part.inputs.keys() & impacts.keys():
+                picks, reason = impacts[kind]
+                if picks and any(select_go.package_matches(pick, part.inputs[kind]) if kind == "go"
+                                 else matches(pick, part.inputs[kind]) for pick in picks):
+                    direct.add(part.name)
+                elif reason and (self.whole_for(kind, path) or reason.startswith("TypeScript global inputs")):
+                    direct.add(part.name)
+        if direct:
+            # An explicit path may cover a file outside a graph, but an unknown file
+            # within its scope could still affect any of that graph's jobs.
+            for part in parts:
+                if any(impacts[kind][0] is None for kind in part.inputs.keys() & impacts.keys()):
+                    direct.add(part.name)
+        return direct
 
     def jobs(self) -> dict:
         parts = job_parts(self.config.jobs or {})
@@ -221,26 +251,16 @@ class Selection:
                 readers = self.data_readers.get(path)
                 if readers is not None and not readers:
                     return full(f"unmapped data input: {path}")
-                sources = {path} | (readers or set())
-                impacts = self._job_impacts(path, sources, kinds)
-                direct = set()
-                for part in parts:
-                    if any(matches(source, part.inputs.get("paths", [])) for source in sources):
-                        direct.add(part.name)
-                    for kind in part.inputs.keys() & impacts.keys():
-                        picks, reason = impacts[kind]
-                        if picks and any(select_go.package_matches(pick, part.inputs[kind]) if kind == "go"
-                                         else matches(pick, part.inputs[kind]) for pick in picks):
-                            direct.add(part.name)
-                        elif reason and (self.whole_for(kind, path) or reason.startswith("TypeScript global inputs")):
-                            direct.add(part.name)
+                direct = self._direct(parts, kinds, path, {path} | (readers or set()))
                 if not direct:
                     return full(f"change reaches no configured job: {path}")
-                # An explicit path may cover a file outside a graph, but an unknown file
-                # within its scope could still affect any of that graph's jobs.
-                for part in parts:
-                    if any(impacts[kind][0] is None for kind in part.inputs.keys() & impacts.keys()):
-                        direct.add(part.name)
+                # Each reader of a changed data file must reach a job of its own, as it would
+                # if it changed itself, even when another reader already reaches one.
+                for reader in sorted((readers or set()) - {path}):
+                    reached = self._direct(parts, kinds, reader, {reader})
+                    if not reached:
+                        return full(f"change reaches no configured job: {reader} reads {path}")
+                    direct |= reached
                 selected.update(direct)
             order = TopologicalSorter()
             by_job: dict[str, list[JobPart]] = {}

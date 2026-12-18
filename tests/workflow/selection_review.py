@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from workflow.selection_break_134 import SCRIPTS, TS_FILES, WHOLE_REQUEST, Repo, _go_config, go_repo, needs_go
+from workflow.selection_break_134 import (
+    GO_FILES, SCRIPTS, TS_FILES, WHOLE_REQUEST, Repo, _go_config, _names, go_repo, needs_go,
+)
 
 needs_ts = pytest.mark.skipif(not __import__("shutil").which("tsc"), reason="TypeScript is not installed")
 sys.path.insert(0, str(SCRIPTS))
@@ -73,3 +75,51 @@ def test_a_whole_request_on_a_pull_request_head_needs_the_base_as_first_parent(g
     base = go_repo.commit({"docs/other.md": "other\n"}, "main moves on")
     go_repo.git("merge", "--quiet", "--no-ff", "-m", "merge", head)
     assert go_repo.answer("go", base, env={"GITHUB_EVENT_NAME": "pull_request"})["whole"]
+
+
+def _seeded_ts_repo(tmp_path: Path) -> Repo:
+    files = {**TS_FILES, "web/data/conf.json": '{"a":1}\n',
+             "web/src/reader.ts": 'export {value} from "@/value";\nexport const file = "conf.json";\n',
+             "tools/seed.ts": 'export const seed = "conf.json";\n'}
+    return Repo(tmp_path, files, {
+        "repository": "example-org/example-app",
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+        "data": {"paths": ["web/data/**"]},
+        "jobs": {
+            "CI: browser": {"shards": [{"ts": ["web/specs/reader.spec.ts"]},
+                                      {"ts": ["web/specs/page.spec.ts"]}]},
+            "CI: tools": {"paths": ["tools/**"]},
+            "CI: image": {"paths": ["image/**"], "image": "example-app"},
+        },
+    })
+
+
+@needs_ts
+def test_a_data_reader_outside_the_graph_that_a_job_covers_keeps_that_job_and_its_selector(
+    tmp_path: Path,
+) -> None:
+    """The seed script is outside the TypeScript roots but a job's paths name it. The data file
+    reaches that job, and every job of the selector whose graph does not hold the script."""
+    made = _seeded_ts_repo(tmp_path)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/data/conf.json": '{"a":2}\n'})
+    plan = made.answer("jobs", base)
+    assert not plan["whole"], plan
+    assert _names(plan) == {"CI: browser (1 of 2)", "CI: browser (2 of 2)", "CI: tools"}, plan
+    assert [row["name"] for row in plan["skipped"]] == ["CI: image"], plan
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == [
+        "unmapped ts input: tools/seed.ts reads web/data/conf.json"], answer
+
+
+@needs_go
+def test_a_data_reader_in_another_language_leaves_the_go_selection_narrow(tmp_path: Path) -> None:
+    files = {**GO_FILES, "data/basic.json": "{}\n",
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "basic.json"\n',
+             "web/seed.ts": 'export const seed = "basic.json";\n'}
+    made = Repo(tmp_path, files, {**_go_config(), "data": {"paths": ["data/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/basic.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"], answer
+    assert "./leaf" in answer["tests"], answer

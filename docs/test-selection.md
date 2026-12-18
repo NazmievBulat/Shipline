@@ -58,6 +58,10 @@ Set `data.paths` to data globs and `data.schemas` to schemas whose changes requi
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
 paths constructed at runtime. Shipline also scans tracked code for the changed file's name.
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
+Each reader counts as if it had changed itself. A Go or TypeScript reader that no test
+imports, or that the graph does not hold, such as a script outside `ts.roots` or the Go
+module, runs that selector whole. In the job matrix, every reader must reach a job, or the
+whole matrix runs.
 Several files can share a basename, which can select additional readers. The standalone
 `data` command returns reader paths and counts distinct readers across configured data files.
 
