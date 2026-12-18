@@ -1233,3 +1233,77 @@ def test_hostile_addresses_are_answered_quickly(tmp_path: Path, case: str) -> No
 
     _select(root, "web/src/pages/Profile.tsx")
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("router", [
+    # The router is the application's component, with a bar of links beside its routes.
+    'import {BrowserRouter, Link, Route, Routes} from "react-router-dom";\nimport {Home} from "./pages/Home";\n'
+    'import {Settings} from "./pages/Settings";\nimport {Profile} from "./pages/Profile";\nimport {About} from "./pages/About";\n'
+    'function Bar() {\n  return <nav><Link to="/settings">Settings</Link></nav>;\n}\n'
+    'export const router = <BrowserRouter><Bar /><Routes><Route path="/" element={<Home />} />'
+    '<Route path="/settings" element={<Settings />} /><Route path="/profile" element={<Profile />} />'
+    '<Route path="/about" element={<About />} /></Routes></BrowserRouter>;\n',
+    # A layout the router declares itself.
+    'import {createBrowserRouter, Link, Outlet} from "react-router-dom";\nimport {Home} from "./pages/Home";\n'
+    'import {Settings} from "./pages/Settings";\nimport {Profile} from "./pages/Profile";\nimport {About} from "./pages/About";\n'
+    'function Root() {\n  return <div><nav><Link to="/settings">Settings</Link></nav><Outlet /></div>;\n}\n'
+    'export const router = createBrowserRouter([{path: "/", element: <Root />, children: [\n'
+    '  {index: true, element: <Home />}, {path: "settings", element: <Settings />},\n'
+    '  {path: "profile", element: <Profile />}, {path: "about", element: <About />}]}]);\n',
+], ids=["bar-beside-routes", "layout"])
+def test_links_of_components_the_router_file_declares_are_followed(tmp_path: Path, router: str) -> None:
+    root = _app(tmp_path, {"web/src/router.tsx": router})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("link", ["`profile/${id}`", "`./${id}`", "`${base}profile`"],
+                         ids=["relative", "dot", "glued-hole"])
+def test_a_relative_template_link_is_followed(tmp_path: Path, link: str) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace('{path: "/about", element: <About />}',
+                                                             '{path: "/about", element: <About />, children: '
+                                                             '[{path: "profile/:id?", element: <Profile />}]}')
+    if "./" in link:
+        router = router.replace('{path: "profile/:id?"', '{path: ":id"')
+    root = _app(tmp_path, {"web/src/router.tsx": router,
+                           "web/src/pages/About.tsx": 'import {Link} from "react-router-dom";\n'
+                           'const id = "1";\nconst base = "";\n'
+                           f"export function About() {{\n  return <Link to={{{link}}}>x</Link>;\n}}\n"})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize("code", [
+    'let start = "/";\ntest.beforeAll(() => { start = "/settings"; });\n'
+    'test("h", async ({page}) => { await page.goto(start); });\n',
+    'const urls = ["/"];\nurls.push("/settings");\n'
+    'test("h", async ({page}) => { for (const url of urls) await page.goto(url); });\n',
+    'const config = {start: "/"};\nconfig.start = "/settings";\n'
+    'test("h", async ({page}) => { await page.goto(config.start); });\n',
+], ids=["reassigned", "pushed", "member-written"])
+def test_a_spec_value_written_after_its_declaration_is_not_resolved(tmp_path: Path, code: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": 'import {test} from "@playwright/test";\n' + code})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
+
+
+def test_a_namespace_another_namespace_nests_or_falls_back_to_selects_its_users(tmp_path: Path) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "default": "common"}}
+    nested = _app(tmp_path / "nested", {"web/src/locales/en/common.json": '{"app": "Example"}\n',
+                                        "web/src/locales/en/home.json": '{"title": "Welcome to $t(common:app)"}\n'})
+    fallback = _app(tmp_path / "fallback", {
+        "web/src/locales/en/common.json": '{"ok": "OK"}\n',
+        "web/src/i18n.ts": (APP / "web/src/i18n.ts").read_text().replace(
+            "i18n.init({", 'i18n.init({fallbackNS: "common", ')})
+
+    for root in (nested, fallback):
+        assert "web/e2e/home.spec.ts" in _picked(root, "web/src/locales/en/common.json", config=config)
+
+
+def test_an_overwritten_visit_makes_every_spec_run_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/support/commands.ts": 'Cypress.Commands.overwrite("visit", (visit, url) => '
+                                                          'visit("/app" + url));\n'})
+
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer["tests"] == SPECS
+    assert any("cy.visit is overwritten" in reason for reason in answer["reasons"])

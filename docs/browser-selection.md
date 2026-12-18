@@ -81,7 +81,9 @@ address is resolved through the spec's own imports:
 
 - a string: `page.goto("/settings")`;
 - a template, each `${...}` part being one path segment: `` page.goto(`/results/${id}`) ``;
-- a constant, an enum member, or a `for (const where of [...])` over a list of addresses;
+- a constant, an enum member, or a `for (const where of [...])` over a list of addresses; a
+  value the code writes after declaring it (`start = "/x"`, `urls.push(x)`, `config.start = x`)
+  cannot be resolved;
 - a Cypress custom command defined on the spec side with `Cypress.Commands.add("name", fn)`:
   `cy.name(...)` runs `fn`;
 - a call of a path builder: `page.goto(paths.results(id))`, where `paths.results` returns an
@@ -98,6 +100,8 @@ Playwright set-up project's `page.goto("/settings")`. Its starts are every spec'
 imports every spec loads, and a destination there it cannot resolve makes every spec run for
 every change.
 `Cypress.Commands.add(...)` defines a command and is followed only where a spec calls it.
+`Cypress.Commands.overwrite("visit", ...)` anywhere on the spec side changes where every visit
+goes: every spec then runs for every change.
 
 An origin, a query and a fragment are ignored: `http://example-app.localhost/results/7?tab=x`
 starts on `/results/:id`. A fragment that holds a path (`/#/settings`, for a hash router) counts
@@ -127,7 +131,8 @@ routes whose address or path builder the route's modules reference: a `<Link to=
 (`<Link to="advanced">`, `"../profile"`) in a `to`, `href` or `pathname`, or as the first
 argument of `navigate`, `push`, `replace`, `redirect` or a name given to `useNavigate()`
 (`const go = useNavigate(); go("details")`), stands for that path under the route and under
-each of its parents; a string starting with `./` or `../` counts wherever it is. The application shell's references count for
+each of its parents; a string or template starting with `./` or `../` counts wherever it is, and a template
+(`` `contacts/${id}` ``) counts in those places as a string does. The application shell's references count for
 every route, since every screen shows it. And so on, transitively, from each route reached.
 
 - An address matches every route it can stand for. A catch-all route (`*`) stands only for an
@@ -140,7 +145,8 @@ every route, since every screen shows it. And so on, transitively, from each rou
   routes'.
 - A route's element may be a component the router file declares itself; the modules it renders,
   through other such components too, are that route's entries.
-- The router file's own paths are not references; the router's redirects
+- The router file's own paths are not references; its links outside its routes (a bar or a
+  layout component it declares itself) count for every route, as the shell's do; the router's redirects
   (`<Navigate to="/x" />`) are references of their route.
 - A path builder's own text is not a reference: `paths.ts`, imported by a screen for one
   builder, does not make that screen reach every address it defines. An exported address no
@@ -166,7 +172,9 @@ load it:
   opens a standalone page that does not load it.
 - A spec selects itself; a helper selects the specs that import it.
 - A text file matching `texts.files` selects the specs that load a module using its namespace,
-  even when one global module imports every text file. A namespace no module uses runs the
+  or a namespace whose texts nest its own (`"Welcome to $t(common:app)"`), even when one global
+  module imports every text file. When the application names a `fallbackNS`, a module using any
+  namespace counts. A namespace no module uses runs the
   whole suite.
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that

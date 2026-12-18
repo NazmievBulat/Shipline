@@ -523,6 +523,7 @@ class Module:
         self.deferred: dict[int, int] = {}
         self.pages: frozenset[str] | None = None
         self.navigators: frozenset[str] | None = None
+        self.written: frozenset[str] | None = None
         self._functions()
         self._declarations()
         self._imports()
@@ -1121,6 +1122,46 @@ def _relative_link(text: str) -> bool:
     # Segments of these characters, `.` and `..` among them; written without overlap, the match
     # is linear in the text.
     return bool(re.fullmatch(r"[\w~.$:\0-]+(?:/[\w~.$:\0-]+)*/?", text))
+
+
+_ASSIGNING = frozenset("= += -= *= /= %= **= <<= >>= >>>= &= |= ^= &&= ||= ??=".split())
+_MUTATORS = frozenset({"push", "unshift", "splice", "set", "add", "fill", "reverse", "sort", "copyWithin"})
+
+
+def _written(module: "Module") -> frozenset[str]:
+    """The names a module writes after declaring them: `start = "/x"`, `start++`, `urls.push(x)`,
+    `config.start = "/x"`, `config[key] = x`, `Object.assign(config, ...)`. Such a value is not
+    its initializer alone."""
+    if module.written is None:
+        tokens = module.tokens
+        count = len(tokens)
+        found = set()
+        for index, token in enumerate(tokens):
+            if token.kind != "name" or index in module.declared or (index > 0 and _is(tokens[index - 1], ".", "?.")):
+                continue
+            enclosing = module.enclosing[index]
+            if enclosing >= 0 and tokens[enclosing].kind == "jsx<":
+                continue
+            following = tokens[index + 1] if index + 1 < count else None
+            if following is None:
+                continue
+            if (following.kind == "punct" and following.value in _ASSIGNING | {"++", "--"}) or \
+                    (index > 0 and _is(tokens[index - 1], "++", "--")):
+                found.add(token.value)
+            elif _is(following, ".", "?.") and index + 2 < count and tokens[index + 2].kind == "name":
+                after = tokens[index + 3] if index + 3 < count else None
+                if after is not None and ((after.kind == "punct" and after.value in _ASSIGNING) or (
+                        tokens[index + 2].value in _MUTATORS and _is(after, "("))):
+                    found.add(token.value)
+            elif _is(following, "[") and module.pair[index + 1] + 1 < count and \
+                    tokens[module.pair[index + 1] + 1].kind == "punct" and \
+                    tokens[module.pair[index + 1] + 1].value in _ASSIGNING:
+                found.add(token.value)
+            elif token.value == "assign" and index >= 2 and _named(tokens[index - 2], "Object") and \
+                    _is(following, "(") and index + 2 < count and tokens[index + 2].kind == "name":
+                found.add(tokens[index + 2].value)
+        module.written = frozenset(found)
+    return module.written
 
 
 def _navigators(module: "Module") -> frozenset[str]:
@@ -1836,6 +1877,9 @@ class Project:
         return None
 
     def declared(self, module: Module, declaration: Declaration, scope: Scope, depth: int) -> tuple | None:
+        if declaration.kind == "value" and declaration.name in _written(module):
+            # Written after its declaration: its value is not known here.
+            return None
         if declaration.kind == "value" and declaration.span:
             return self.normal(module, *declaration.span, scope, depth + 1)
         if declaration.kind == "function" and declaration.function is not None:
@@ -2262,8 +2306,15 @@ class Project:
                 if _relative_link(token.value) and (token.value.startswith(".") or _link_place(tokens, index, _navigators(module))):
                     found.add((RELATIVE, token.value))
             elif token.kind == "tpl<":
-                found |= self.value(module, index, module.pair[index] + 1,
+                shapes = self.value(module, index, module.pair[index] + 1,
                                     self.scope_at(module, index, None)) or frozenset()
+                found |= shapes
+                for shape in shapes:
+                    # `` `profile/${id}` `` in a link's place, `` `./${id}` `` anywhere.
+                    text = _text(shape)
+                    if not address_like(shape) and _relative_link(text) and (
+                            text.startswith(".") or _link_place(tokens, index, _navigators(module))):
+                        found.add((RELATIVE, text))
                 found |= _markup_links("".join(
                     item.value if item.kind == "tpl-str" else "\0" for item in tokens[index + 1:module.pair[index]]
                     if item.kind in ("tpl-str", "tpl{")))
@@ -2406,6 +2457,7 @@ class Selector:
         self._setup: tuple[set[Shape], list[str]] | None = None
         self._page_targets: dict[str, set[Pattern]] = {}
         self._anchored: frozenset[str] | None = None
+        self._router_links: frozenset = frozenset()
         self._global: dict[str, str] | None = None
         self._tooling: dict[str, str] | None = None
         self.loose: frozenset[str] = frozenset()
@@ -2521,6 +2573,11 @@ class Selector:
                 routes[address] = Route(pattern(address), frozenset(entries), frozenset(links))
         if not routes:
             raise Unavailable(f"{path}: no routes found in the router")
+        # What the router file links to outside its routes, such as a bar or a layout it declares
+        # itself, its screens show: the shell's links.
+        rest = project._referenced_in(module, 0, len(tokens), project.builders(module) +
+                                      [node["span"] for node in ordered])
+        self._router_links = frozenset(shape for shape in rest if address_like(shape) or shape[:1] == (RELATIVE,))
         return list(routes.values())
 
     def _route_entries(self, module: Module, span: tuple[int, int], skip: list[tuple[int, int]]) -> set[str]:
@@ -2665,6 +2722,9 @@ class Selector:
         for path in sorted(closure.files):
             if path != router:
                 found |= self.project.referenced(path)
+            else:
+                self.routes  # Reads the router: `_router_links`.
+                found |= self._router_links
         relative = {shape for shape in found if shape[:1] == (RELATIVE,)}
         for shape in relative:
             found |= resolve_relative(shape[1], base)
@@ -2720,6 +2780,19 @@ class Selector:
             self.loose = frozenset(loose)
             self.setup_closure = self.project.closure(loose)
             self._setup = self.destinations("", self.setup_closure) if loose else (set(), [])
+            for path in sorted(self.files):
+                module = self.project.module(path) if path.endswith(CODE) and self.project.spec_side(path) else None
+                if not isinstance(module, Module):
+                    continue
+                tokens = module.tokens
+                for index in range(len(tokens) - 4):
+                    # `Cypress.Commands.overwrite("visit", ...)`: where a visit goes is the new
+                    # command's to say.
+                    if _named(tokens[index], "Commands") and _is(tokens[index + 1], ".") and \
+                            _named(tokens[index + 2], "overwrite") and _is(tokens[index + 3], "(") and \
+                            tokens[index + 4].kind == "string" and tokens[index + 4].value in NAVIGATION:
+                        self._setup[1].append(f"{path}:{tokens[index].line}: cy.{tokens[index + 4].value} "
+                                              "is overwritten")
         return self._setup
 
     def destinations(self, spec: str, closure: Closure) -> tuple[set[Shape], list[str]]:
@@ -3037,13 +3110,42 @@ class Selector:
             found += [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
         return sorted(set(found) - {path})
 
+    def _nesting(self) -> dict[str, set[str]]:
+        """For each namespace, the namespaces whose texts nest one of its own (`$t(common:app)`)."""
+        nesting: dict[str, set[str]] = {}
+        for item in sorted(self.files):
+            outer = self.text_namespace(item)
+            if outer is None:
+                continue
+            for inner in re.findall(r"\$t\(\s*([\w.-]+):", self.project.read(item) or ""):
+                nesting.setdefault(inner, set()).add(outer)
+        return nesting
+
+    def _falls_back(self) -> bool:
+        """Whether the application names a fallback namespace (`fallbackNS`): a text missing from
+        any namespace is then read from it."""
+        for module in sorted(self.files):
+            if module.endswith(CODE) and self.project.app(module):
+                code = self.project.module(module)
+                if isinstance(code, Module) and any(_named(token, "fallbackNS") for token in code.tokens):
+                    return True
+        return False
+
     def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
         project = self.project
+        nesting = self._nesting()
+        namespaces = {namespace}
+        pending = [namespace]
+        while pending:
+            for outer in sorted(nesting.get(pending.pop(), set()) - namespaces):
+                namespaces.add(outer)
+                pending.append(outer)
+        falls_back = self._falls_back()
         users = set()
         for module in sorted(self.files):
             if module.endswith(CODE) and project.app(module):
                 used = project.namespaces(module)
-                if used is None or namespace in used:
+                if used is None or used & namespaces or (falls_back and used):
                     users.add(module)
         for module in sorted(self.files):
             # A module that imports the text file itself uses it, unless it gathers several
