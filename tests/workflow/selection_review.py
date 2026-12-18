@@ -1334,3 +1334,24 @@ def test_a_ci_workflow_a_data_glob_matches_still_runs_the_whole_matrix(tmp_path:
     base = made.git("rev-parse", "HEAD")
     made.commit({"data/x.yml": "a: 2\n"})
     assert made.answer("jobs", base)["whole"]
+
+
+@needs_go
+def test_a_go_test_a_build_constraint_excludes_inside_a_data_glob_still_reads_the_data(tmp_path: Path) -> None:
+    """`go list` leaves out a test behind `//go:build e2e`, but it is code that runs: it reads
+    the scenario it names, so the change cannot skip the job that runs it."""
+    files = {**GO_FILES, "server/scenarios/a.json": "{}\n",
+             "server/scenarios/scenarios.go": "package scenarios\n",
+             "server/scenarios/e2e_test.go": ('//go:build e2e\n\npackage scenarios\nimport "testing"\n'
+                                              'func TestA(t *testing.T) { _ = "a.json" }\n'),
+             "server/leaf/reader_test.go": ('package leaf\nimport "testing"\n'
+                                            'func TestR(t *testing.T) { _ = "a.json" }\n')}
+    made = Repo(tmp_path, files, {**_go_config(unit={"go": ["./leaf", "./ext", "."]},
+                                               e2e={"go": ["./scenarios"]}),
+                                  "data": {"paths": ["server/scenarios/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/scenarios/a.json": '{"a":1}\n'})
+    assert made.answer("go", base)["whole"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "e2e" in _names(plan), plan
+    assert "server/scenarios/e2e_test.go" in made.answer("data", base)["tests"]

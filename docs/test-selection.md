@@ -138,11 +138,12 @@ and symbolic links, whose tracked targets are scanned on their own. Code, script
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
 names. A file a data glob matches is data in this way, unless it is code that is loaded by
-package or module rather than by its file name: a Go or TypeScript file that its graph
-builds, or a file in another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
+package or module rather than by its file name: a Go or TypeScript file, or a file in
+another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
 `.php` and the like). Such a file, for instance a loader beside its scenarios, is a reader of
-what it names as well as passing the change on. A Go or TypeScript fixture that its graph
-does not build, such as one under Go's `testdata`, a note, a snapshot or a script stays data.
+what it names as well as passing the change on. A Go file that Go never builds (under a
+`testdata` folder, or a name starting with `_` or `.`), a note, a snapshot or a script stays
+data. A Go test behind a build constraint is code: as a reader its selector runs whole.
 A CI workflow is a reader even when a data glob matches it. In the job matrix, a changed data
 file that a graph holds, such as a loader or a file a Go package embeds, is placed through
 that graph even when nothing names it.
@@ -252,6 +253,9 @@ for fixing main or inheriting a result. Main and manual workflows run every conf
 The gate reads the job layout from `shipline.json` on main. A pull request that changes a
 job's shards runs that job by its own layout; every row of that one layout, each passed once,
 proves the job. A pull request that removes or renames a job waits for the owner.
+A job that `sampled_shards` also samples on pull requests leaves its unsampled rows neither
+run nor noted as skipped, so only a run of every shard proves it, such as the gate's
+whole-run dispatch; with `whole_on_gate: false` the gate cannot prove it.
 
 Keep the existing suite annotations in the planner alongside the matrix. For example, use
 `ci_proof.py notes --whole server_tests` when CI runs the whole server suite, including on

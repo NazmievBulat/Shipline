@@ -1,8 +1,7 @@
 """Locate readers of changed data without running repository code."""
 
 import re
-from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from selection import Unavailable, inside, languages, matches, matching, under
 from workflow_config import FILE
@@ -54,25 +53,26 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
     return found
 
 
-def _reads(source: str, data: list[str], built: Callable[[str], bool] | None) -> bool:
+def _ignored_by_go(path: str) -> bool:
+    # Go builds no file in a `testdata` folder or under a name that starts with `_` or `.`.
+    parts = PurePosixPath(path).parts
+    return "testdata" in parts[:-1] or any(part.startswith(("_", ".")) for part in parts)
+
+
+def _reads(source: str, data: list[str]) -> bool:
     # CI configuration that names a changed file must run the whole matrix, data glob or not.
     if not matches(source, data) or under(source, ".github/workflows"):
         return True
     # Code is imported by package or module, not by its file name, so a loader beside its
-    # scenarios reads them itself. A Go or TypeScript file that its graph does not build, such
-    # as a fixture under Go's `testdata`, is data.
+    # scenarios reads them itself. A Go file that Go never builds, such as a fixture under
+    # `testdata`, is data.
     if languages(source):
-        return built is None or built(source)
+        return not (languages(source) == {"go"} and _ignored_by_go(source))
     return Path(source).suffix.lower() in _MODULES
 
 
-def readers(root: Path, files: set[str], paths: set[str], config: dict,
-            built: Callable[[str], bool] | None = None) -> dict[str, set[str]]:
-    """Each data path's readers, through any data files that name it in turn.
-
-    `built` says whether a Go or TypeScript file is in its selector's graph; without it, every
-    such file is code.
-    """
+def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
+    """Each data path's readers, through any data files that name it in turn."""
     if not paths:
         return {}
     data = config.get("paths", [])
@@ -99,7 +99,7 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict,
             for source in edges.get(pending.pop(), ()):
                 # Code that a data glob also matches reads what it names, besides passing the
                 # change on as data.
-                if _reads(source, data, built):
+                if _reads(source, data):
                     reached.add(source)
                 if matches(source, data) and source not in seen:
                     seen.add(source)

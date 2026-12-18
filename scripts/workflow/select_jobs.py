@@ -81,8 +81,7 @@ class Selection:
     def data_readers(self) -> dict[str, set[str]]:
         config = self.config.data or {}
         changed = select_data.data_paths(self.changed, config)
-        return select_data.readers(self.root, self.files, changed, config,
-                                   lambda source: self.built(source, unknown=True))
+        return select_data.readers(self.root, self.files, changed, config)
 
     @cached_property
     def loose_readers(self) -> dict[str, set[str]]:
@@ -92,8 +91,7 @@ class Selection:
         config = self.config.data or {}
         data = select_data.data_paths(self.changed, config)
         loose = {path for path in self.changed - data if not self.claims(path)}
-        return select_data.readers(self.root, self.files, loose, config,
-                                   lambda source: self.built(source, unknown=True))
+        return select_data.readers(self.root, self.files, loose, config)
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -110,19 +108,12 @@ class Selection:
         except Unavailable as error:
             return str(error)
 
-    def built(self, source: str, *, unknown: bool) -> bool:
+    def built(self, source: str) -> bool:
         """Whether a Go or TypeScript graph holds the file, such as a Go or TypeScript source or
-        a file a Go package embeds. `unknown` answers for the file's language whose selector is
-        not configured or whose graph cannot be read; any other file's language is unknown."""
-        kinds = languages(source)
-        if not kinds and not unknown:
-            # A Go package can embed a file of any kind.
-            kinds = {"go", "ts"}
-        for kind in sorted(kinds):
+        a file a Go package embeds."""
+        for kind in ("go", "ts"):
             loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
             if not loaded or isinstance(loaded, str):
-                if unknown:
-                    return True
                 continue
             graph, setup = (loaded, set()) if kind == "go" else loaded
             if source in graph.owners or source in setup:
@@ -331,7 +322,7 @@ class Selection:
                 readers = self.data_readers.get(path)
                 # A data path that a graph builds, such as a loader beside its scenarios, is
                 # placed through that graph even when nothing names it.
-                if readers is not None and not readers and not self.built(path, unknown=False):
+                if readers is not None and not readers and not self.built(path):
                     return full(f"unmapped data input: {path}")
                 # A reader that is selection or CI configuration, or a schema, runs the whole
                 # matrix, as it would if it changed alone.
