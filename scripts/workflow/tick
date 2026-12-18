@@ -193,7 +193,8 @@ if ((shadow == 0)); then
     exec 7>&2 2> >(python3 -B "$here/self_update.py" watch "$$" 2>&7 >&7 7>&-)
   fi
 fi
-unset WORKFLOW_STEP_ERROR
+# Only this tick's own load wait holds its later local Claude starts (`hold_later_starts`).
+unset WORKFLOW_STEP_ERROR WORKFLOW_CLAUDE_LOAD_HELD
 tick_errors=""
 tick_error_reader=""
 if ((shadow == 0)) && tick_errors=$(mktemp -d); then

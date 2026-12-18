@@ -190,7 +190,8 @@ Screen work goes to the cloud, then to local Claude within the memory and load l
 A local Claude start that waits on load holds the tick's later local Claude starts; Codex
 starts go on. Every machine session runs in a scope with its memory limits and the CPU quota
 `session_cpu_percent`, which needs the `cpu` controller delegated to the user's systemd
-manager; without it the scope has no `cpu.max` and every start on the machine is refused.
+manager; without it the scope has no `cpu.max` and every session the machine launches is
+refused, the local pane of a cloud start included.
 An independent review starts in the cloud while it has room, before any new build,
 and otherwise locally. The cloud's room is measured: its ceiling starts at
 `cloud_sessions`, drops to the number

@@ -2777,3 +2777,26 @@ def test_shadow_claude_load_wait_holds_the_later_local_claude_start(workflow: Wo
     assert "review-8 started" not in decisions
     held = "the processors are overloaded: an earlier local Claude start of this tick waits on load"
     assert any(line.startswith(held) for line in decisions), decisions
+
+
+def test_a_claude_load_wait_does_not_hold_a_later_cloud_worker(workflow: Workflow) -> None:
+    _model(workflow)
+    _loaded(workflow)
+    _ticket(workflow, 7, "web", labels=("workflow",))
+    _draft(workflow, 8, "scripts/part-8", labels=("workflow",),
+           body="Change backend scripts.\n\n## Files\nscripts/part-8\n")
+    (_notes(workflow) / "worker-program-8").write_text("cloud\n")
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "the processors are overloaded" in done.stdout + done.stderr
+    assert not workflow.is_running("ticket-7")
+    assert json.loads((_notes(workflow) / "cloud-8").read_text())["url"] == _URL
+
+
+def test_a_tick_ignores_an_inherited_claude_load_hold(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    done = workflow.run_script("tick", env={
+        "WORKFLOW_WORKER_PROGRAM": "claude", "WORKFLOW_CLAUDE_LOAD_HELD": "1",
+    })
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
