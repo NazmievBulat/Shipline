@@ -110,8 +110,10 @@ class Selection:
         return None
 
     def impact(self, kind: str, path: str, sources: set[str]) -> tuple[set[str] | None, str | None]:
-        if reason := self.whole_for(kind, path):
-            return None, reason
+        # Each reader of a changed data file counts as if it had changed itself.
+        for source in [path, *sorted(sources - {path})]:
+            if reason := self.whole_for(kind, source):
+                return None, reason
         if kind == "go":
             graph, setup = self.go_graph, set()
         else:
@@ -124,12 +126,13 @@ class Selection:
         mapped = sources & graph.owners.keys()
         if not mapped:
             return None, None
-        # A data file's reader in this selector's language that the graph does not hold, such
+        # A data path or reader in this selector's language that the graph does not hold, such
         # as a script outside its roots, is unmapped as it would be if it changed itself. A
         # reader in another language belongs to that language's selector.
-        for source in sorted(sources - mapped - {path}):
+        for source in sorted(sources - mapped):
             if Path(source).suffix in _LANGUAGES[kind]:
-                return None, f"unmapped {kind} input: {source} reads {path}"
+                return None, f"unmapped {kind} input: {source}" + (
+                    "" if source == path else f" reads {path}")
         # A source no test imports, such as an app entry point or one of several data
         # readers, is still unmapped even when another source reaches a test.
         for source in sorted(mapped):

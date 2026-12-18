@@ -140,3 +140,31 @@ def test_a_reader_in_another_language_inside_a_root_module_leaves_go_narrow(tmp_
     answer = made.answer("go", base)
     assert not answer["whole"], answer
     assert answer["tests"] == ["./pkg"], answer
+
+
+@needs_go
+def test_a_data_reader_that_is_shared_setup_runs_go_whole(tmp_path: Path) -> None:
+    files = {**GO_FILES, "data/basic.json": "{}\n",
+             "server/shared/load.go": 'package shared\nconst F = "basic.json"\n'}
+    config = {**_go_config(), "data": {"paths": ["data/**"]}}
+    config["go"] = {"module": "server", "whole": ["server/shared/**"]}
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/basic.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert answer["whole"], answer
+
+
+@needs_ts
+def test_a_data_path_in_the_selector_s_language_outside_its_graph_runs_whole(tmp_path: Path) -> None:
+    files = {**TS_FILES, "fixtures/gen.ts": "export const g = 1;\n",
+             "web/specs/page.spec.ts": 'export const url = "/";\nexport const f = "gen.ts";\n'}
+    made = Repo(tmp_path, files, {
+        "repository": "example-org/example-app",
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+        "data": {"paths": ["fixtures/**"]},
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"fixtures/gen.ts": "export const g = 2;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"], answer
