@@ -79,6 +79,8 @@ _REPOSITORY = re.compile(r"(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+")
 # `.lock`, joined by single `/`; nothing `git ls-remote` reads as a pattern, and not a full ref.
 _WORD = r"(?!refs/)[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\.lock)(?<!\.)"
 _SCRATCH_PREFIX = re.compile(rf"(?!.*\.\.){_WORD}(?:/{_WORD})*[-/]")
+# A sampled check keeps its actual shard number without looking like a whole-job part.
+SAMPLED_SHARD_SUFFIX = re.compile(r" \(sampled shard [0-9]+ of [0-9]+\)\Z")
 # What `ssh` reads as a destination and nothing else: `user@host`, a name or an address, never a
 # word that starts with a dash, which it would read as one of its own options.
 _ADDRESS = re.compile(r"(?!-)[A-Za-z0-9_.@:\[\]-]+")
@@ -550,6 +552,12 @@ class MergeTrain:
     queued_limit_minutes: int = option('minutes', 20, 'Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check.', position=0)
 
 
+@dataclass(frozen=True)
+class ShardSampling:
+    pull_request: int = 1
+    whole_on_gate: bool = True
+
+
 @config_section
 class Config:
     annotations: Annotations = section(position=5)
@@ -590,6 +598,12 @@ class Config:
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
     runner: Runner = section(position=8)
+    sampled_shards: dict[str, ShardSampling] = option(
+        'sampled-shards', {},
+        'Sharded jobs by base check name, with pull_request (shards to run, default 1) and whole_on_gate (default true).',
+        example={'CI: sweeps': {'pull_request': 1, 'whole_on_gate': True}},
+        optional=True, position=36,
+    )
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
     share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
@@ -853,14 +867,14 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
         elif DECLARATIONS[name].kind == "command" and isinstance(given[key], dict):
             merged[key] = _command_entry(given[key], key)
         elif DECLARATIONS[name].kind in ("paths", "conflict", "machines", "areas", "suites", "settings",
-                                         "area_settings", "dependency-watch"):
+                                         "area_settings", "dependency-watch", "sampled-shards"):
             kind = DECLARATIONS[name].kind
             readers = {"paths": _hot_paths, "conflict": _conflict_review,
                        "machines": lambda value, _: _machines(value),
                        "areas": lambda value, _: _areas(value),
                        "suites": lambda value, _: _suites(value),
                        "settings": _settings, "area_settings": _area_settings,
-                       "dependency-watch": _dependency_watch}
+                       "dependency-watch": _dependency_watch, "sampled-shards": _sampled_shards}
             merged[key] = readers[kind](given[key], name)
         elif DECLARATIONS[name].kind == "names":
             value = given[key]
@@ -932,6 +946,32 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                 )
             merged[key] = value
     return merged
+
+
+def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{FILE}: {name} must be an object")
+    settings = {}
+    for job, given in value.items():
+        if (not job or job != job.strip() or not job.isprintable()
+                or re.search(r" \([0-9]+ of [0-9]+\)\Z", job)
+                or SAMPLED_SHARD_SUFFIX.search(job)):
+            raise ConfigError(f"{FILE}: {name} must use a base job name without a shard suffix")
+        where = f"{name}.{job}"
+        if not isinstance(given, dict):
+            raise ConfigError(f"{FILE}: {where} must be an object")
+        if any(not key.isprintable() for key in given):
+            raise ConfigError(f"{FILE}: {where} keys must be printable")
+        if unknown := sorted(given.keys() - {"pull_request", "whole_on_gate"}):
+            raise ConfigError(f"{FILE}: unknown key {', '.join(f'{where}.{key}' for key in unknown)}")
+        count = given.get("pull_request", 1)
+        if type(count) is not int or count < 1:
+            raise ConfigError(f"{FILE}: {where}.pull_request must be a positive whole number")
+        whole = given.get("whole_on_gate", True)
+        if type(whole) is not bool:
+            raise ConfigError(f"{FILE}: {where}.whole_on_gate must be true or false")
+        settings[job] = ShardSampling(count, whole)
+    return settings
 
 
 def _dependency_watch(value: Any, name: str) -> dict[str, Any] | None:

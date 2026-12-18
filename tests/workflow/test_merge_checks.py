@@ -1002,3 +1002,28 @@ def test_a_pull_request_with_a_failed_part_is_not_the_fix(github: GitHub) -> Non
 
     assert done.returncode == 1, done.stdout + done.stderr
     assert not (github.workflow.state / "merged").exists()
+
+
+_SWEEPS = "CI: sweeps"
+
+
+def test_a_sampled_shard_never_lets_main_cancel_its_own_whole_run(github: GitHub) -> None:
+    # The pull request ran one shard of nine; main's push runs all nine.
+    _pr_job(github, f"{_SWEEPS} (sampled shard 4 of 9)", "success")
+    _squash_with_pending_main(github)
+
+    receipt = _receipt(github)
+    assert not any(name.startswith(_SWEEPS) for name in receipt["ci_passed"])
+    assert _SWEEPS in receipt["ci_unproven"]
+    parts = [(f"{_SWEEPS} ({number} of 9)", "completed", "success") for number in range(1, 10)]
+    _main_jobs(github, *parts[:8], (f"{_SWEEPS} (9 of 9)", "in_progress", None))
+
+    done = github.workflow.run_script("main-status", "--tick-main-status")
+
+    assert done.stdout.startswith("main: pending"), done.stdout + done.stderr
+    assert _SWEEPS in done.stdout
+    assert github.workflow.calls("gh run cancel") == []
+    _main_jobs(github, *parts)
+    status = github.workflow.run_script("main-status")
+    assert status.stdout.startswith("main: green"), status.stdout
+    assert "inherited from CI run 20" in status.stdout
