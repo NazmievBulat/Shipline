@@ -50,29 +50,42 @@ named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve impor
 uses TypeScript's resolver with the project's path aliases and follows static imports,
 re-exports, literal dynamic imports, `require` and `require.resolve`, and the module named by
 a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`.
+
 A relative import of a tracked raster image, font, media, `.txt` or `.csv` file is an edge to
 that file. A relative import of a stylesheet (`.css`, `.scss`, `.sass`, `.less`) is an edge
-too, and the stylesheet's own references are read as edges in turn: `url()`, `@import`,
-`@use`, `@forward`, `@plugin`, `@require`, and `from` in `composes` and `@value`, including
-Sass partials and index files. An SVG is an edge if it refers only to its own fragments.
+too, and the stylesheet's own references are edges in turn. Those references are `url()`,
+`@import`, `@use`, `@forward`, `@plugin`, `@require`, `@config`, `@reference`, `@source`, and
+`from` in `composes` and `@value`. Sass partials, import-only files and index files count. The
+stylesheet is read with its strings and comments, so a comment cannot hide a reference. An SVG
+is an edge if it refers only to its own fragments or to inline data.
 
 These run the whole suite:
 
-- a stylesheet reference that is absolute or untracked, or not a quoted string (except
-  `from global`);
-- a stylesheet that uses another loading function (`image-set()`, `image()`, `data-uri()`
-  and the like), a backslash escape or a backtick;
-- an SVG with an external `href`, `src` or `url()`, an entity or a stylesheet;
+- a stylesheet reference that is absolute, starts with `~`, or is untracked;
+- an unquoted reference, except in `url()` or `from global`, and any interpolation (`#{}`,
+  `@{}`);
+- a quoted string that looks like a path (it holds `/` or ends in a file extension) and that
+  no followed reference reads;
+- another loading function, such as `image-set()`, `image()`, `src()`, `data-uri()` or
+  `:import()`;
+- a backslash escape or a backtick;
+- an SVG with an external `href`, `src` or `url()`, an entity, a character reference, a
+  script or a stylesheet;
 - an import of a Vue or Svelte component, which can import anything;
 - any other computed or unresolved import.
 
-So do loaders the graph cannot follow: `import.meta.glob`, `require.context`,
-`createRequire`, `Module._load`, `new URL(…, import.meta.url)`, a worker started from a
-computed path, a member named `require` such as `module.require` or `module["require"]`,
-`eval` and `Function`, and `require` or `eval` passed around as a value. `require` taken as a
-parameter or bound from another value counts too. A worker started from a literal path is
-an import. A JavaScript file that uses
-`require`, `exports` or `module.exports` is a CommonJS module, not a global source.
+So do loaders the graph cannot follow:
+
+- `import.meta.glob`, `require.context`, `createRequire`, and `new URL(…, import.meta.url)`;
+- a computed member of `require` or `module`, and a member named `require`, such as
+  `module.require` or `module["require"]`;
+- `eval`, `Function` and `_load` read as a value through any object (`this._load` aside);
+- a worker started from anything but a literal path;
+- `require` passed around as a value, taken as a parameter, or bound from another value.
+
+A worker started from a literal path is an import. A JavaScript file that uses `require`,
+`exports` or `module.exports` is a CommonJS module, not a global source.
+
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
 the import graph as setup or data. Run setup using trusted tooling and keep the compiler
 installation separate from untrusted checkout contents.

@@ -609,9 +609,8 @@ def test_a_worker_by_path_or_eval_as_a_value_runs_whole(tmp_path: Path, loader: 
 @needs_ts
 @pytest.mark.parametrize("code", [
     'export class Store { _load() { return 1; } init() { return this._load(); } }\n',
-    'import * as module from "../src/value";\nexport const all = Object.keys(module).map(k => (module as any)[k]);\n',
     'export interface Loader { load(require: (id: string) => unknown): void }\nexport const x = 1;\n',
-], ids=["method-named-load", "esm-namespace-named-module", "signature-parameter"])
+], ids=["method-named-load", "signature-parameter"])
 def test_ordinary_code_named_like_a_loader_stays_narrow(tmp_path: Path, code: str) -> None:
     made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": code})
     base = made.git("rev-parse", "HEAD")
@@ -745,3 +744,146 @@ def test_typescript_roots_inside_the_go_module_keep_typescript_files_typescript_
     made.commit({"server/web/src/value.ts": "export const value = 9;\n"})
     plan = made.answer("jobs", base)
     assert not plan["whole"] and _names(plan) == {"CI: browser"}, plan
+
+
+# Round four, review six: forms a stylesheet, an SVG or a loader can take. The changed file
+# is also imported directly by page.spec, so it is in the graph; reader.spec reaches it only
+# through the form under test.
+
+READER_SPEC = "web/specs/reader.spec.ts"
+GLOB_SPEC = "web/specs/glob.spec.ts"
+CJS_TSCONFIG = '{"compilerOptions":{"baseUrl":".","module":"commonjs","paths":{"@/*":["./src/*"]}}}'
+
+STYLE_REACH = [
+    ("scss-import",
+     {"web/src/app.scss": "@import \"other\";\nbody { color: red; }\n",
+      "web/src/_other.scss": "$c: red;\n"}, "app.scss", "web/src/_other.scss"),
+    ("css-url-svg",
+     {"web/src/app.css": ".b { background: url(./bg.svg); }\n",
+      "web/src/bg.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>\n'}, "app.css", "web/src/bg.svg"),
+    ("scss-line-comment-hides-import",
+     {"web/src/app.scss": "// see partials/*\n@import \"other\";\n// end of list */\nbody { color: red; }\n",
+      "web/src/_other.scss": "$c: red;\n"}, "app.scss", "web/src/_other.scss"),
+    ("css-string-hides-url",
+     {"web/src/app.css": '.a::before { content: "/*"; }\n.b { background: url(./bg.svg); }\n.c::after { content: "*/"; }\n',
+      "web/src/bg.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>\n'}, "app.css", "web/src/bg.svg"),
+    ("tilde-alias-vue-cli",
+     {"web/src/app.scss": '@import "~@/styles/vars";\nbody { color: $c; }\n',
+      "web/src/styles/_vars.scss": "$c: red;\n"}, "app.scss", "web/src/styles/_vars.scss"),
+    ("tilde-nuxt",
+     {"web/src/app.scss": '@import "~/styles/vars";\n',
+      "web/src/styles/_vars.scss": "$c: red;\n"}, "app.scss", "web/src/styles/_vars.scss"),
+    ("tilde-url",
+     {"web/src/app.css": '.a { background: url("~@/assets/bg.png"); }\n',
+      "web/src/assets/bg.png": "png\n"}, "app.css", "web/src/assets/bg.png"),
+    ("sass-interpolated-url",
+     {"web/src/app.scss": '$base: "./icons";\n.a { background: url(#{$base}/x.png); }\n',
+      "web/src/icons/x.png": "png\n"}, "app.scss", "web/src/icons/x.png"),
+    ("sass-interpolated-url-quoted",
+     {"web/src/app.scss": '$base: "./icons";\n.a { background: url("#{$base}/x.png"); }\n',
+      "web/src/icons/x.png": "png\n"}, "app.scss", "web/src/icons/x.png"),
+    ("indented-sass-unquoted-import",
+     {"web/src/app.sass": '@use "vars"\n@import other\n.a\n  color: red\n',
+      "web/src/_vars.sass": "$c: red\n", "web/src/_other.sass": "$d: blue\n"}, "app.sass", "web/src/_other.sass"),
+    ("sass-import-only-file",
+     {"web/src/app.scss": '@import "theme";\n',
+      "web/src/_theme.scss": "$c: red;\n", "web/src/_theme.import.scss": '@forward "theme";\n$d: 1;\n'},
+     "app.scss", "web/src/_theme.import.scss"),
+    ("tailwind-config-directive",
+     {"web/src/app.css": '@config "./tailwind.config.ts";\n@tailwind base;\n@tailwind utilities;\n',
+      "web/src/tailwind.config.ts": "export default { theme: {} };\n"}, "app.css", "web/src/tailwind.config.ts"),
+    ("tailwind-reference-directive",
+     {"web/src/btn.module.css": '@reference "./app.css";\n.btn { @apply bg-blue-500; }\n',
+      "web/src/app.css": "@theme { --color-blue-500: #00f; }\n"}, "btn.module.css", "web/src/app.css"),
+    ("tailwind-source-directive",
+     {"web/src/app.css": '@source "./widgets";\n@tailwind utilities;\n',
+      "web/src/widgets/w.ts": 'export const c = "p-4";\n'}, "app.css", "web/src/widgets/w.ts"),
+    ("svg-char-ref-url",
+     {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:&#117;rl(./other.svg#p)}</style><rect class="a"/></svg>\n',
+      "web/src/other.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>\n'}, "logo.svg", "web/src/other.svg"),
+    ("css-typed-module-dts",
+     {"web/src/a.module.css": ".a { color: red; }\n",
+      "web/src/a.module.css.d.ts": "declare const s: {a: string};\nexport default s;\n"}, "a.module.css", "web/src/a.module.css"),
+    ("icss-import",
+     {"web/src/a.module.css": ':import("./colors.css") { primary: primary; }\n.a { color: primary; }\n',
+      "web/src/colors.css": ":export { primary: red; }\n"}, "a.module.css", "web/src/colors.css"),
+]
+
+STYLE_NARROW = [
+    ("cra-index", {"web/src/index.css": "body {\n  margin: 0;\n  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;\n}\ncode {\n  font-family: source-code-pro, Menlo, monospace;\n}\n"}, "index.css"),
+    ("vite-index", {"web/src/index.css": ":root {\n  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;\n  color-scheme: light dark;\n}\na { color: #646cff; }\n@media (prefers-color-scheme: light) { :root { color: #213547; } }\n"}, "index.css"),
+    ("tailwind3", {"web/src/index.css": "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n.btn { @apply px-4 py-2; }\n"}, "index.css"),
+    ("use-with-string", {"web/src/app.scss": '@use "vars" with ($font: "Inter");\n', "web/src/_vars.scss": '$font: "x" !default;\n'}, "app.scss"),
+    ("font-iefix", {"web/src/app.css": "@font-face { font-family: X; src: url('./x.eot?#iefix') format('embedded-opentype'); }\n", "web/src/x.eot": "x\n"}, "app.css"),
+    ("data-svg-nested-url", {"web/src/app.css": ".a { background: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect fill='url(%23g)'/></svg>\"); }\n"}, "app.css"),
+    ("namespace", {"web/src/app.css": "@namespace svg url(http://www.w3.org/2000/svg);\n"}, "app.css"),
+    ("scss-line-comment-apostrophe", {"web/src/app.scss": "// don't touch\n.a { color: red; }\n"}, "app.scss"),
+    ("svg-xlink-ns", {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#a"/></svg>\n'}, "logo.svg"),
+    ("svg-xml-decl", {"web/src/logo.svg": '<?xml version="1.0" encoding="UTF-8"?>\n<!-- Generator: Adobe Illustrator -->\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0"/></svg>\n'}, "logo.svg"),
+    ("svg-sodipodi", {"web/src/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" sodipodi:docname="logo.svg"><path d="M0 0"/></svg>\n'}, "logo.svg"),
+]
+
+LOADER_REACH = [
+    ("require-computed", 'declare const require: any;\nconst n = "../src/value";\nexport const v = require(n);\n', None),
+    ("globalThis-eval-call", 'export const v = globalThis.eval("import(\'../src/value.js\')");\n', None),
+    ("window-eval-call", 'declare const window: any;\nexport const v = window.eval("import(\'../src/value.js\')");\n', None),
+    ("globalThis-Function-call", 'export const v = (globalThis as any).Function("return import(\'../src/value.js\')")();\n', None),
+    ("new-globalThis-Worker-literal", 'export const w = new (globalThis as any).Worker("../src/value.ts");\n', None),
+    ("new-wt-Worker-computed", 'import * as wt from "node:worker_threads";\nconst f = "../src/value.js";\nexport const w = new wt.Worker(f);\n', None),
+    ("worker-alias", 'const W = Worker;\nconst f = "../src/value.js";\nexport const w = new W(f);\n', None),
+    ("module-alias-load", 'import nodeModule from "node:module";\nexport const v = (nodeModule as any)._load("../src/value", null, false);\n', None),
+    ("module-destructure-load", 'declare const require: any;\nconst {_load} = require("node:module");\nexport const v = _load("../src/value", null, false);\n', None),
+    ("module-constructor-load", 'declare const module: any;\nexport const v = module.constructor._load("../src/value", null, false);\n', None),
+    ("esm-syntax-cjs-module-computed", 'declare const module: any;\nconst k = "req" + "uire";\nexport const v = module[k]("../src/value");\n', CJS_TSCONFIG),
+    ("esm-syntax-module-computed-default", 'declare const module: any;\nconst k = "req" + "uire";\nexport const v = module[k]("../src/value");\n', None),
+]
+
+LOADER_NARROW = [
+    ("declare-fn-require-param", 'declare function wrap(require: (id: string) => unknown): void;\nexport const x = 1;\n'),
+    ("fn-type-require-param", 'export type Loader = (require: (id: string) => unknown) => void;\n'),
+]
+
+
+@needs_ts
+@pytest.mark.parametrize("files, entry, changed", [c[1:] for c in STYLE_REACH], ids=[c[0] for c in STYLE_REACH])
+def test_every_stylesheet_or_svg_reference_is_followed_or_runs_whole(
+        tmp_path: Path, files: dict[str, str], entry: str, changed: str) -> None:
+    files = {**files, "web/specs/page.spec.ts": f'import "../{changed[4:]}";\nexport const url = "/";\n'}
+    made = _styled(tmp_path, files, entry)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({changed: files[changed] + "\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or READER_SPEC in answer["tests"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("files, entry", [c[1:] for c in STYLE_NARROW], ids=[c[0] for c in STYLE_NARROW])
+def test_a_common_stylesheet_or_svg_stays_narrow(tmp_path: Path, files: dict[str, str], entry: str) -> None:
+    made = _styled(tmp_path, files, entry)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("text, tsconfig", [c[1:] for c in LOADER_REACH], ids=[c[0] for c in LOADER_REACH])
+def test_every_loader_form_is_followed_or_runs_whole(tmp_path: Path, text: str, tsconfig: str | None) -> None:
+    extra = {GLOB_SPEC: text}
+    if tsconfig:
+        extra["web/tsconfig.json"] = tsconfig
+    made = _browser_repo(tmp_path, extra)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or GLOB_SPEC in answer["tests"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("text", [c[1] for c in LOADER_NARROW], ids=[c[0] for c in LOADER_NARROW])
+def test_a_declaration_named_like_a_loader_stays_narrow(tmp_path: Path, text: str) -> None:
+    made = _browser_repo(tmp_path, {GLOB_SPEC: text})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
