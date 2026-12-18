@@ -185,6 +185,79 @@ def test_tickets_started_in_the_same_pick_hold_their_hot_paths(workflow: Workflo
     assert "8 waits: hot path web/src/pages/** with 7" in _told(workflow)
 
 
+def test_share_limit_counts_tickets_started_in_the_same_pick(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, share_limit=3)
+    _ticket(workflow, 5, "src/app.py", labels=("workflow",))
+    for number in (7, 8, 9):
+        _ticket(workflow, number, "src/app.py")
+
+    _pick(workflow, _start_now(), "auto")
+
+    assert _labelled(workflow) == ["7", "8"]
+    line = "9 waits: shares src/app.py with 5, 7, 8"
+    assert json.loads((_notes(workflow) / "start-status.json").read_text())["9"] == line
+    assert line in _told(workflow)
+
+
+def test_share_limit_counts_each_holder_once_and_each_path_separately(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, share_limit=2)
+    _ticket(workflow, 4, "src\nsrc/b.py", labels=("workflow",))
+    _ticket(workflow, 5, "docs/a.md", labels=("workflow",))
+    _ticket(workflow, 7, "src/a.py\ndocs")
+    _ticket(workflow, 8, "src")
+    _ticket(workflow, 9, "src/b.py")
+
+    _pick(workflow, _start_now(), "auto")
+
+    assert _labelled(workflow) == ["7", "9"]
+    assert "8 waits: shares src/a.py with 4, 7" in _told(workflow)
+
+
+def test_a_hot_path_keeps_its_limit_when_other_files_can_be_shared(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, share_limit=3, hot_paths=["web/src/pages/**"])
+    _ticket(workflow, 5, "web/src/pages/a.tsx", labels=("workflow",))
+    _ticket(workflow, 6, "src/app.py", labels=("workflow",))
+    _ticket(workflow, 7, "web/src/pages/b.tsx")
+    _ticket(workflow, 8, "src/app.py")
+
+    _pick(workflow, _start_now(), "auto")
+
+    assert _labelled(workflow) == ["8"]
+    assert "7 waits: hot path web/src/pages/** with 5" in _told(workflow)
+
+
+def test_a_folder_holds_a_hot_file_named_by_another_ticket(workflow: Workflow) -> None:
+    _model(workflow)
+    _settings(workflow, share_limit=3, hot_paths=["web/*.tsx"])
+    _ticket(workflow, 5, "web", labels=("workflow",))
+    _ticket(workflow, 7, "web/new.tsx")
+
+    _pick(workflow, _start_now(), "auto")
+
+    assert _labelled(workflow) == []
+    assert "7 waits: hot path web/*.tsx with 5" in _told(workflow)
+
+
+@pytest.mark.parametrize("hot_paths", [[], ["src/**"]], ids=["ordinary", "hot"])
+def test_a_blocker_bypasses_file_limits_and_then_counts_as_a_holder(
+    workflow: Workflow, hot_paths: list[str],
+) -> None:
+    _model(workflow)
+    _settings(workflow, hot_paths=hot_paths)
+    _ticket(workflow, 5, "src/app.py", labels=("workflow",))
+    _ticket(workflow, 7, "src/app.py", labels=("priority:+blocker",))
+    _ticket(workflow, 8, "src/app.py")
+
+    _pick(workflow, _start_now(), "auto")
+
+    assert _labelled(workflow) == ["7"]
+    reason = "hot path src/**" if hot_paths else "shares src/app.py"
+    assert f"8 waits: {reason} with 5, 7" in _told(workflow)
+
+
 def test_a_start_plan_line_holds_a_cloud_start(workflow: Workflow) -> None:
     _model(workflow)
     _ticket(workflow, 7, "web")

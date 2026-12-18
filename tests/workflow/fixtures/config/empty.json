@@ -82,6 +82,7 @@
       "push_checkout": null,
       "push_checks": null
     },
+    "share_limit": 1,
     "hot_paths": [],
     "conflict_review": null,
     "review": {
