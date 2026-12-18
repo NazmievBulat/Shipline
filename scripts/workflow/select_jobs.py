@@ -109,7 +109,31 @@ class Selection:
             return f"TypeScript config or shared setup changed: {path}"
         return None
 
-    def impact(self, kind: str, path: str, sources: set[str]) -> tuple[set[str] | None, str | None]:
+    def claims(self, source: str, *, tree: bool = True) -> set[str]:
+        """The configured selectors a file belongs to without reading a graph.
+
+        Its language decides, by suffix, whether or not that selector is configured: Go tests
+        do not run a TypeScript file. A file in neither language, such as an SQL seed or a
+        shell script, belongs to each configured selector whose module or roots hold it. Every
+        rule that asks which selector a file is left to uses this one answer.
+        """
+        suffix = Path(source).suffix.lower()
+        by_language = {kind for kind, suffixes in _LANGUAGES.items() if suffix in suffixes}
+        if by_language or not tree:
+            return by_language
+        return {kind for kind in _LANGUAGES if getattr(self.config, kind) and (
+            under(source, self.config.go["module"]) if kind == "go"
+            else select_ts.roots(source, self.config.ts))}
+
+    def impact(self, kind: str, path: str, sources: set[str], *,
+               unclaimed: bool = True) -> tuple[set[str] | None, str | None]:
+        """What a changed path reaches in one selector, counting each reader as a change.
+
+        A reader another selector claims is left to it. A reader no selector claims counts
+        here when `unclaimed` is set; the job matrix sets it off and places such a reader
+        through job paths instead. The data path itself is represented by its readers unless
+        it is in this selector's language or graph.
+        """
         # Each reader of a changed data file counts as if it had changed itself.
         for source in [path, *sorted(sources - {path})]:
             if reason := self.whole_for(kind, source):
@@ -126,11 +150,15 @@ class Selection:
         mapped = sources & graph.owners.keys()
         if not mapped:
             return None, None
-        # A data path or reader in this selector's language that the graph does not hold, such
-        # as a script outside its roots, is unmapped as it would be if it changed itself. A
-        # reader in another language belongs to that language's selector.
         for source in sorted(sources - mapped):
-            if Path(source).suffix in _LANGUAGES[kind]:
+            # A source the graph does not hold, that this selector claims or, outside the job
+            # matrix, that no selector claims, is unmapped as it would be if it changed alone.
+            if source == path:
+                unmapped = kind in self.claims(source, tree=False)
+            else:
+                claimed = self.claims(source)
+                unmapped = kind in claimed or (unclaimed and not claimed)
+            if unmapped:
                 return None, f"unmapped {kind} input: {source}" + (
                     "" if source == path else f" reads {path}")
         # A source no test imports, such as an app entry point or one of several data
@@ -179,26 +207,20 @@ class Selection:
         except Unavailable as error:
             return Answer(set(), total, self.whole or str(error), True)
 
-    def scoped(self, kind: str, source: str) -> bool:
-        """Whether a file is in this selector's language or tree, mapped by its graph or not."""
-        config = getattr(self.config, kind)
-        inside = under(source, config["module"]) if kind == "go" else select_ts.roots(source, config)
-        return bool(inside) or Path(source).suffix in _LANGUAGES[kind]
-
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
         impacts = {}
         for kind in sorted(kinds):
-            scoped = any(self.scoped(kind, source) for source in sources)
+            # The same claim as in a suite: a data path with readers counts by its language only.
+            reached = any(kind in self.claims(source, tree=source != path or len(sources) == 1)
+                          or self.whole_for(kind, source) for source in sources)
             if kind == "go":
                 graph = self.go_graph
             else:
                 loaded = self.ts_graph
                 graph = loaded[0] if isinstance(loaded, tuple) else loaded
-                scoped |= isinstance(loaded, tuple) and bool(sources & loaded[1])
-            if scoped or self.whole_for(kind, path) or (
-                isinstance(graph, Graph) and bool(sources & graph.owners.keys())
-            ):
-                impacts[kind] = self.impact(kind, path, sources)
+                reached |= isinstance(loaded, tuple) and bool(sources & loaded[1])
+            if reached or (isinstance(graph, Graph) and bool(sources & graph.owners.keys())):
+                impacts[kind] = self.impact(kind, path, sources, unclaimed=False)
         return impacts
 
     def _direct(self, parts: list[JobPart], kinds: set[str], path: str, sources: set[str]) -> set[str]:
@@ -213,7 +235,8 @@ class Selection:
                 if picks and any(select_go.package_matches(pick, part.inputs[kind]) if kind == "go"
                                  else matches(pick, part.inputs[kind]) for pick in picks):
                     direct.add(part.name)
-                elif reason and (self.whole_for(kind, path) or reason.startswith("TypeScript global inputs")):
+                elif reason and (any(self.whole_for(kind, source) for source in sources)
+                                 or reason.startswith("TypeScript global inputs")):
                     direct.add(part.name)
         if direct:
             # An explicit path may cover a file outside a graph, but an unknown file

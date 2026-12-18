@@ -58,9 +58,25 @@ Set `data.paths` to data globs and `data.schemas` to schemas whose changes requi
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
 paths constructed at runtime. Shipline also scans tracked code for the changed file's name.
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
-Each reader counts as if it had changed itself. A Go or TypeScript reader that no test
-imports, or that the graph does not hold, such as a script outside `ts.roots` or the Go
-module, runs that selector whole. In the job matrix, every reader must reach a job, or the
+Each reader counts as if it had changed itself, unless another selector claims it.
+
+One rule decides which selector claims a file, in the suites and in the job matrix alike. A
+`.go` file is Go's, and a TypeScript or JavaScript file is TypeScript's, whether or not that
+selector is configured. A file in neither language, such as an SQL seed or a shell script,
+is claimed by each configured selector whose module or `ts.roots` hold it. A module at the
+checkout root or a root of `.` therefore claims only such files, never the other language.
+
+- A reader that a selector's graph holds selects the tests that import it. If no test
+  imports it, that selector runs whole.
+- A reader that a selector claims, but that its graph does not hold, runs that selector
+  whole. Examples are a script outside `ts.roots`, a Go file outside the module or excluded
+  by a build constraint, and an SQL seed inside the module.
+- A reader that no selector claims, such as a script outside every module and root, runs
+  each suite whole. In the job matrix it must reach a job through `paths`, or the whole
+  matrix runs.
+- A reader that another selector claims is left to that selector.
+
+In the job matrix, every reader must reach a job, as it would if it changed alone, or the
 whole matrix runs.
 Several files can share a basename, which can select additional readers. The standalone
 `data` command returns reader paths and counts distinct readers across configured data files.

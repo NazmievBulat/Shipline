@@ -168,3 +168,91 @@ def test_a_data_path_in_the_selector_s_language_outside_its_graph_runs_whole(tmp
     made.commit({"fixtures/gen.ts": "export const g = 2;\n"})
     answer = made.answer("ts", base)
     assert answer["whole"], answer
+
+
+# Round four: one rule decides which selector claims a file, in suites and in the job matrix.
+
+
+def _claims_repo(tmp_path: Path, module: str, roots: list[str], extra: dict[str, str],
+                 jobs: dict | None = None) -> Repo:
+    go = {(name if module == "." else f"{module}/{name}"): text for name, text in {
+        "go.mod": "module example-app\n\ngo 1.21\n",
+        "leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "conf.json"\n',
+        "leaf/leaf_test.go": 'package leaf\nimport "testing"\nfunc TestV(t *testing.T) { _ = V }\n',
+        "shared/shared.go": "package shared\nconst S = 2\n",
+        "shared/shared_test.go": 'package shared\nimport "testing"\nfunc TestS(t *testing.T) { _ = S }\n',
+    }.items()}
+    return Repo(tmp_path, {**TS_FILES, **go, "data/conf.json": '{"a":1}\n', **extra}, {
+        "repository": "example-org/example-app",
+        "go": {"module": module},
+        "ts": {"roots": roots, "tsconfig": "web/tsconfig.json"},
+        "data": {"paths": ["data/**"]},
+        "jobs": jobs or {
+            "CI: go": {"shards": [{"go": ["./leaf"]}, {"go": ["./shared"]}]},
+            "CI: browser": {"shards": [{"ts": ["web/specs/reader.spec.ts"]},
+                                      {"ts": ["web/specs/page.spec.ts"]}]},
+        },
+    })
+
+
+needs_both = pytest.mark.skipif(
+    not (__import__("shutil").which("go") and __import__("shutil").which("tsc")),
+    reason="Go and TypeScript are not both installed")
+
+
+READERS = {"web/src/reader.ts": 'export {value} from "@/value";\nexport const file = "conf.json";\n'}
+
+
+@needs_both
+def test_a_reader_no_selector_claims_runs_each_suite_whole(tmp_path: Path) -> None:
+    """A Python script outside every module and root reads the data. No selector claims it, so
+    each suite counts it as it would if it changed alone: whole. The Go and TypeScript readers
+    beside it do not narrow either suite."""
+    made = _claims_repo(tmp_path, "server", ["web"], {**READERS, "tools/seed.py": 'open("conf.json")\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/conf.json": '{"a":2}\n'})
+    for kind in ("go", "ts"):
+        answer = made.answer(kind, base)
+        assert answer["whole"], f"{kind}: the unclaimed seed reader was dropped: {answer}"
+        assert answer["reasons"] == [f"unmapped {kind} input: tools/seed.py reads data/conf.json"], answer
+
+
+@needs_both
+@pytest.mark.parametrize("covered", [True, False])
+def test_a_reader_no_selector_claims_reaches_jobs_through_paths_only(tmp_path: Path, covered: bool) -> None:
+    """In the job matrix the unclaimed reader must reach a job through `paths`, as it would if it
+    changed alone. It does not pull in any selector's other shards."""
+    jobs = {
+        "CI: go": {"shards": [{"go": ["./leaf"]}, {"go": ["./shared"]}]},
+        "CI: browser": {"shards": [{"ts": ["web/specs/reader.spec.ts"]},
+                                  {"ts": ["web/specs/page.spec.ts"]}]},
+        **({"CI: tools": {"paths": ["tools/**"]}} if covered else {}),
+    }
+    made = _claims_repo(tmp_path, "server", ["web"], {**READERS, "tools/seed.py": 'open("conf.json")\n'}, jobs)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/conf.json": '{"a":2}\n'})
+    plan = made.answer("jobs", base)
+    if covered:
+        assert not plan["whole"], plan
+        assert _names(plan) == {"CI: tools", "CI: go (1 of 2)", "CI: browser (1 of 2)"}, plan
+    else:
+        assert plan["whole"], plan
+        assert plan["reasons"] == ["change reaches no configured job: tools/seed.py reads data/conf.json"], plan
+
+
+@needs_both
+@pytest.mark.parametrize("module,go_whole", [("server", False), (".", True)])
+def test_a_reader_in_neither_language_is_claimed_by_each_tree_that_holds_it(
+        tmp_path: Path, module: str, go_whole: bool) -> None:
+    """A shell script under `ts.roots` is TypeScript's. Go claims it too only when its module
+    also holds it, here when the module is at the checkout root."""
+    made = _claims_repo(tmp_path, module, ["web"], {**READERS, "web/scripts/seed.sh": "cat conf.json\n"})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/conf.json": '{"a":2}\n'})
+    ts = made.answer("ts", base)
+    assert ts["whole"] and ts["reasons"] == [
+        "unmapped ts input: web/scripts/seed.sh reads data/conf.json"], ts
+    go = made.answer("go", base)
+    assert go["whole"] == go_whole, go
+    if not go_whole:
+        assert go["tests"] == ["./leaf"], go
