@@ -53,7 +53,10 @@ def record_run(
     runs = json.loads(path.read_text()) if path.exists() else []
     if at is None:
         at = int(os.environ.get("WORKFLOW_NOW") or time.time())
-    write_json(path, [*runs, {"program": program, "head": head, "at": at}])
+    run = {"program": program, "head": head, "at": at}
+    if run not in runs:
+        # A start kept again, after a pass that could not note it was kept, is one start.
+        write_json(path, [*runs, run])
     return round_number
 
 
@@ -97,19 +100,42 @@ def report_rounds(folder: Path, snapshot: Path) -> int:
     return int(failed)
 
 
-def _report_round(folder: Path, path: Path, number: str, round_number: str, active: dict) -> None:
+def _runs(path: Path) -> list[dict]:
     runs = json.loads(path.read_text())
+    if not isinstance(runs, list) or not all(
+        isinstance(run, dict) and isinstance(run.get("program"), str)
+        and isinstance(run.get("head"), str) and type(run.get("at")) is int
+        for run in runs
+    ):
+        raise ValueError(f"{path.name} holds no review starts")
+    return runs
+
+
+def _closed(number: str, active: dict) -> bool:
+    if number in active:
+        return False
+    state = gate.command("gh", "pr", "view", number, "--json", "state,headRefName,headRefOid",
+                         "--jq", r'"\(.state) \(.headRefName) \(.headRefOid)"', check=False)
+    return state.returncode == 0 and state.stdout.partition(" ")[0] in {"CLOSED", "MERGED"}
+
+
+def _report_round(folder: Path, path: Path, number: str, round_number: str, active: dict) -> None:
+    try:
+        runs = _runs(path)
+    except ValueError:
+        # Unreadable starts name no round; they are dropped with their pull request.
+        if _closed(number, active):
+            path.unlink()
+            return
+        raise
     reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
     for review in reviews:
         if _published_round(review) == int(round_number) and (program := _publisher(folder, runs, review)):
             queue_round(folder, number, int(round_number), program)
             path.unlink()
             return
-    if number not in active:
-        state = gate.command("gh", "pr", "view", number, "--json", "state,headRefName,headRefOid",
-                             "--jq", r'"\(.state) \(.headRefName) \(.headRefOid)"', check=False)
-        if state.returncode == 0 and state.stdout.partition(" ")[0] in {"CLOSED", "MERGED"}:
-            path.unlink()
+    if _closed(number, active):
+        path.unlink()
 
 
 def _clear(folder: Path, path: Path) -> None:

@@ -1094,6 +1094,40 @@ def test_one_unreadable_run_file_does_not_stop_other_round_reports(
     assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
 
 
+def test_a_launch_kept_again_after_a_lost_mark_is_one_start(workflow: Workflow, notes: Path) -> None:
+    """A pass kept the launch, then failed before it could save its mark: the next pass keeps
+    the same start again, and it is still one start."""
+    head = workflow.add_pull_request(7, draft=False)
+    reserved = workflow.run_python(
+        "cloud_workers.py", "reserve", str(workflow.repo), "7", "--role", "review", "--head", head,
+        env={"WORKFLOW_NOW": str(_NOW)},
+    )
+    assert reserved.returncode == 0, reserved.stdout + reserved.stderr
+    record = json.loads((notes / "cloud-7").read_text())
+    record.pop("launch_kept")
+    _keep(notes, 7, record)
+
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 60)[0] == 0
+
+    assert len(json.loads((notes / "review-runs/7-1.json").read_text())) == 1
+
+
+def test_an_unreadable_run_file_goes_with_its_closed_pull_request(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    workflow.set_pull_request(7, "MERGED", head)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {})))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    assert not runs.exists()
+
+
 def test_a_sent_back_cloud_launch_is_kept_on_its_launch_head(workflow: Workflow, notes: Path) -> None:
     """The handoff pass, which runs without the watch, keeps the launch of a reviewer whose start
     was not kept on the head it reviewed, not on a head the worker pushed since."""
@@ -1119,8 +1153,10 @@ def test_an_unreadable_run_file_does_not_stop_a_cloud_reviewer_watch(
     runs.write_text("{not json")
     _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
 
-    _watch(workflow, _snapshot(workflow, {7: _pull(draft=True, head=head)}), _NOW + 180)
+    watched = _watch(workflow, _snapshot(workflow, {7: _pull(draft=True, head=head)}), _NOW + 180)
 
+    assert watched[0] == 0, watched
+    assert "cloud-7: cannot keep its launch" in watched[2]
     assert not (notes / "cloud-7").exists()
 
 
