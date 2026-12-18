@@ -850,7 +850,10 @@ cmd_start() {
   worktree=$(worktree_of "$name")
   prepare_worktree "$worktree" "$kind"
   local codex_kind=""
-  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+  # `codex_workers` and its reserve count a reviewer and a build of the worker program `auto`:
+  # the worker programs codex, claude and cloud start their builds as before.
+  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]] &&
+      [[ $kind == review || $(worker_program_of "$number") == auto ]]; then
     codex_kind=$kind
     exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
   fi
@@ -934,6 +937,21 @@ codex_counts() {
   printf '%s %s\n' "$workers" "$reviews"
 }
 
+# The worker program of ticket N's build, as the tick reads it: the one recorded in
+# `worker-program-N`, else the default (the environment, else `worker-program`, else claude).
+worker_program_of() {
+  local notes=$main/$SHIPLINE_STATE_FOLDER text program=${WORKFLOW_WORKER_PROGRAM:-}
+  if { text=$(<"$notes/worker-program-$1"); } 2>/dev/null &&
+      [[ $text =~ ^[[:space:]]*(cloud|claude|codex|auto)[[:space:]]*$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+    return
+  fi
+  if [[ -z $program && -r $notes/worker-program ]]; then
+    read -r program <"$notes/worker-program" || true
+  fi
+  echo "${program:-claude}"
+}
+
 # The reserve in force: it always leaves at least one of `codex_workers` to Codex workers.
 codex_review_reserve() {
   local reserve=$SHIPLINE_CODEX_REVIEW_RESERVE limit=$SHIPLINE_CODEX_WORKERS
@@ -952,7 +970,10 @@ codex_room_short() {
   read -r workers reviews < <(codex_counts)
   local count=$((workers + reviews)) limit=$SHIPLINE_CODEX_WORKERS reserve
   reserve=$(codex_review_reserve)
-  if ((count >= limit)); then
+  # A reviewer takes a reserved place first, whatever builds outside `auto` hold.
+  if [[ $kind == review ]] && ((reviews < reserve)); then
+    return 1
+  elif ((count >= limit)); then
     reason="Codex count full ($count/$limit)"
   elif [[ $kind == worker ]] && (($(codex_worker_occupancy "$workers" "$reviews") >= limit)); then
     reason="Codex review reserve ($reserve places of $limit)"

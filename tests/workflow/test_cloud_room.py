@@ -1196,7 +1196,7 @@ def test_review_program_uses_reserved_places_before_worker_places(workflow: Work
     config = workflow.repo / "shipline.json"
     config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
                                   "codex_review_reserve": 1, "codex_workers": 2}))
-    defer = {"WORKFLOW_DEFER_START": "1"}
+    defer = {"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "auto"}
     assert workflow.run("start", "review", "7", "codex", env=defer).returncode == 0
     worker = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
     assert worker.returncode == 0, worker.stdout + worker.stderr
@@ -1660,3 +1660,111 @@ def test_the_merge_driver_does_not_count_the_cloud_places_as_a_session(
     listed = subprocess.CompletedProcess([], 0, stdout=_LISTED, stderr="")
     monkeypatch.setattr(driver.gate, "command", lambda *args, **kwargs: listed)
     assert driver._sessions() == {"7", "8"}
+
+
+def _running_codex_worker(workflow: Workflow, number: int) -> None:
+    workflow.add_worktree(number)
+    workflow.running(f"ticket-{number}")
+    workflow.notes(number).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(number) / f"ticket-{number}.codex").touch()
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+@pytest.mark.parametrize("shadow", [False, True])
+def test_review_program_leaves_the_worker_program_codex_uncounted(
+    workflow: Workflow, review_program: str, shadow: bool,
+) -> None:
+    """`codex_workers` and its reserve count the worker program auto's builds only."""
+    _running_codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    env = {**_auto(workflow, codex_workers=1), "WORKFLOW_WORKER_PROGRAM": "codex"}
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+
+    done = workflow.run_script("tick", *(("--shadow",) if shadow else ()), env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Codex" not in done.stdout + done.stderr
+    if shadow:
+        log = (workflow.repo / ".local/shipline/shadow.log").read_text()
+        assert "ticket-8 started" in log, log
+    else:
+        assert workflow.is_running("codex-8"), done.stdout + done.stderr
+
+
+def test_review_program_default_reserve_leaves_a_seventh_codex_build(workflow: Workflow) -> None:
+    for number in range(1, 7):
+        _running_codex_worker(workflow, number)
+    workflow.add_pull_request(8)
+    env = {**_automatic_review(workflow), "WORKFLOW_WORKER_PROGRAM": "codex"}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-8"), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("default", "recorded", "held"), [
+    ("auto", None, True), ("codex", None, False), ("claude", None, False),
+    ("auto", "codex", False), ("codex", "auto", True), ("auto", "  auto\n", True),
+])
+def test_review_program_counts_a_codex_build_by_its_worker_program(
+    workflow: Workflow, default: str, recorded: str | None, held: bool,
+) -> None:
+    _running_codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_workers": 2, "codex_review_reserve": 1}))
+    if recorded is not None:
+        notes = workflow.repo / ".local/workflow"
+        notes.mkdir(parents=True, exist_ok=True)
+        (notes / "worker-program-8").write_text(recorded)
+
+    done = workflow.run("start", "worker", "8", "medium", "codex",
+                        env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": default})
+
+    if held:
+        assert done.returncode == 75, done.stdout + done.stderr
+        assert "Codex review reserve (1 places of 2)" in done.stderr
+    else:
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert workflow.is_running("codex-8")
+
+
+def test_review_program_reads_the_default_worker_program_from_its_file(workflow: Workflow) -> None:
+    _running_codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_workers": 2, "codex_review_reserve": 1}))
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "worker-program").write_text("auto\n")
+
+    done = workflow.run("start", "worker", "8", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 75, done.stdout + done.stderr
+    assert "Codex review reserve (1 places of 2)" in done.stderr
+
+
+def test_review_program_gives_a_codex_reviewer_its_reserve_beside_uncounted_builds(
+    workflow: Workflow,
+) -> None:
+    """Builds of the worker program codex may fill `codex_workers`; a review still takes a
+    reserved place."""
+    for number in (3, 4):
+        _running_codex_worker(workflow, number)
+    workflow.add_pull_request(7, draft=False)
+    env = {**_automatic_review(workflow, codex_workers=2, codex_review_reserve=1),
+           "WORKFLOW_WORKER_PROGRAM": "codex"}
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    workflow.add_pull_request(9, draft=False)
+    held = workflow.run("start", "review", "9", "codex", env={"WORKFLOW_DEFER_START": "1"})
+    assert held.returncode == 75, held.stdout + held.stderr
+    assert "Codex count full (3/2)" in held.stderr

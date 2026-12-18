@@ -475,26 +475,30 @@ shadow_alive() {
 # the pull request runs, which it refuses; with room for it, as `session room` reads it, or 75
 # as when it waits. A cloud worker needs no room here.
 shadow_start() {
-  local kind=$1 number=$2 program=${3:-} name room other
+  local kind=$1 number=$2 model=${3:-} name room other
   case $kind in
     worker) name=ticket-$number ;;
     review) name=review-$number ;;
     *) name=$kind-$number ;;
   esac
-  [[ $program != cloud ]] || name=cloud-$number
+  [[ $model != cloud ]] || name=cloud-$number
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 1
   done
   local room_args=()
-  [[ $program != codex || $SHIPLINE_REVIEW_PROGRAM != auto ]] || room_args=(codex "--$kind")
-  if [[ $program != cloud ]] && ! room=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} \
+  if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+    # As `session start` counts them: a reviewer, and a build of the worker program `auto`.
+    [[ $kind == review ]] || { recorded_program "$number"; [[ ${recorded:-$program} == auto ]]; } &&
+      room_args=(codex "--$kind")
+  fi
+  if [[ $model != cloud ]] && ! room=$(SHIPLINE_SHADOW_CODEX=${shadow_codex:-} \
       bash "$here/session" room "${room_args[@]}" 2>&1 9>&-); then
     shadow_note "$room; the next tick tries this start again"
     [[ $room != 'Codex '* ]] || touch "$WORKFLOW_SESSION_SNAPSHOT.codex-wait"
     return 75
   fi
   shadow_note "$name started"
-  [[ $program != codex ]] || shadow_codex="${shadow_codex:- }$name "
+  [[ $model != codex ]] || shadow_codex="${shadow_codex:- }$name "
   shadow_started+="$name "
   snapshot_busy "$name"
 }

@@ -200,7 +200,9 @@ thresholds as the worker program `auto`. Screen changes keep their Claude route.
 Codex reviews use `codex_review_reserve` first, then other free places within
 `codex_workers`. Worker routing leaves the unused reserve available for reviews.
 The reserve never takes every place: at least one of `codex_workers` stays open to
-Codex workers.
+Codex workers. The count and the reserve hold back only the worker program `auto`'s
+builds: under the worker programs `codex`, `claude` and `cloud`, Codex builds start as
+before, and a Codex reviewer still takes a reserved place beside them.
 The review uses the same round and handoff as a Claude review,
 with Claude and Cursor on its panel. The wake names the reviewer program when
 the round is published.
