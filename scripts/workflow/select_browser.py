@@ -2289,11 +2289,15 @@ class Project:
 
 
 class Selector:
-    def __init__(self, root: Path, config: dict, files: set[str], base: str | None = None):
+    def __init__(self, root: Path, config: dict, files: set[str], base: str | None = None,
+                 history: tuple[Path, str] | None = None):
         self.project = Project(root, config, files)
         self.config = config
         self.files = files
         self.base = base
+        # The repository and the commit a deleted module is looked up at: the change base in the
+        # checkout, or, for a tree replayed outside its repository, the two given.
+        self.history = history or ((root, base) if base else None)
         tests = config.get("tests") or DEFAULT_TESTS
         self.specs = sorted(path for path in files if self.project.spec_side(path) and _globbed(path, tests))
         self._routes: list[Route] | None = None
@@ -2815,7 +2819,7 @@ class Selector:
             picks = {spec for spec in self.specs if self.reach(spec).held & loaders}
             if loaders:
                 return picks, "deleted, and loaded by a pattern import in " + ", ".join(sorted(loaders))
-            if not self.base:
+            if not self.history:
                 return None, f"{path}: deleted, and without a change base what loaded it cannot be told"
             loaders = self._loaded_before(path)
             if not loaders:
@@ -2859,19 +2863,20 @@ class Selector:
         if stem == "index":
             stem = PurePosixPath(path).parent.name
         candidates = sorted(item for item in self.changed if item in self.files)
+        repository, base = self.history
         found: list[str] = []
         for at in range(0, len(candidates), 200):
             try:
                 done = subprocess.run(
-                    ["git", "--literal-pathspecs", "grep", "-l", "-F", "-I", "-e", stem, self.base, "--",
+                    ["git", "--literal-pathspecs", "grep", "-l", "-F", "-I", "-e", stem, base, "--",
                      *candidates[at:at + 200]],
-                    cwd=self.project.root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    cwd=repository, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     timeout=GIT_SECONDS, check=False)
             except (OSError, subprocess.TimeoutExpired, UnicodeError):
                 raise Unavailable("git is unavailable or did not finish") from None
             if done.returncode not in (0, 1):
                 raise Unavailable(f"git grep exited {done.returncode}")
-            prefix = self.base + ":"
+            prefix = base + ":"
             found += [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
         return sorted(set(found) - {path})
 
@@ -3119,7 +3124,7 @@ def _git(root: Path, *args: str) -> str:
 
 
 def select(root: Path, config: dict | None, changed: set[str], *, files: set[str] | None = None,
-           base: str | None = None, whole: str | None = None) -> dict:
+           base: str | None = None, whole: str | None = None, history: tuple[Path, str] | None = None) -> dict:
     """The browser specs to run for `changed`, in the selectors' JSON shape."""
     if not config:
         return {"whole": True, "tests": [], "total": 0, "reasons": ["no browser selector is configured"]}
@@ -3130,7 +3135,7 @@ def select(root: Path, config: dict | None, changed: set[str], *, files: set[str
     if not whole and not all(map(_representable, files | changed)):
         # Selected paths are passed to a runner as arguments, one a line.
         whole = "a path cannot be represented safely in the selection"
-    selector = Selector(root, config, files, base)
+    selector = Selector(root, config, files, base, history)
     try:
         return selector.answer(changed, whole)
     except RecursionError:

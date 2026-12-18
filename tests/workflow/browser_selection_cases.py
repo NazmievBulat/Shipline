@@ -998,6 +998,13 @@ def test_a_deleted_module_selects_nothing_when_a_changed_file_loaded_it(tmp_path
     assert not answer["whole"], answer
     assert "web/src/pages/Old.tsx: deleted, and loaded by web/src/pages/About.tsx, which changed too; 0 specs" \
         in answer["reasons"]
+    # A tree replayed outside its repository (the backtest's) names the repository to look in.
+    replayed = tmp_path / "replayed"
+    shutil.copytree(root, replayed, ignore=shutil.ignore_patterns(".git"))
+    answer = select_browser.select(replayed, CONFIG, {"web/src/pages/Old.tsx", "web/src/pages/About.tsx"},
+                                   files=_files(replayed), history=(root, base))
+    assert "web/src/pages/Old.tsx: deleted, and loaded by web/src/pages/About.tsx, which changed too; 0 specs" \
+        in answer["reasons"]
     # A file a runner or a tool loaded by its configuration: nothing that changed imported it.
     for name in ("web/e2e/auth.setup.ts", "web/src/setupProxy.js"):
         answer = _select(root, name, base=base)
