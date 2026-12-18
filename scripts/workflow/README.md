@@ -212,7 +212,10 @@ builds: under the worker programs `codex`, `claude` and `cloud`, Codex builds st
 before. A Codex reviewer takes a free reserved place first, whatever else runs. Under
 those programs the cloud's ceiling for builds also stays as it was: only the worker
 program `auto` measures it. Reviews still see a cloud that refused a launch: the room
-they read is measured the same way, apart, in `cloud-review-ceiling.json`.
+they read is measured the same way, apart, in `cloud-review-ceiling.json`, without
+changing the cloud workers' records. Reviews come before builds in the tick's order only
+under the worker program `auto`. A conflict resolution's Codex reviewer, chosen by
+`conflict_review`, starts outside the count and the reserve.
 The review uses the same round and handoff as a Claude review,
 with Claude and Cursor on its panel. The wake names the reviewer program when
 the round is published.

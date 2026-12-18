@@ -1817,3 +1817,24 @@ def test_failed_requested_panel_retries_its_failed_reviewer_when_requested_again
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(workflow.calls("tmux codex-7 send-keys -t =codex-7: -l Workflow update:")) == 3
     assert (workflow.state / "claude-runs").read_text().splitlines() == ["run", "run"]
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_codex_conflict_reviewer_starts_outside_the_review_count(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """A conflict resolution's reviewer comes from `conflict_review`, not `review_program`: a
+    full Codex count of reviews holds it under neither setting."""
+    _codex_conflict(workflow)
+    workflow.add_worktree(9, draft=False)
+    workflow.running("review-9")
+    workflow.notes(9).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(9) / "review-9.codex").touch()
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program,
+                                  "codex_workers": 1, "codex_review_reserve": 0}))
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")

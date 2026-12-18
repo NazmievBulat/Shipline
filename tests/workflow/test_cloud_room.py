@@ -1933,3 +1933,75 @@ def test_review_program_routes_past_a_refused_cloud_under_the_worker_program_cla
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-7"), done.stdout + done.stderr
     assert not (notes / "cloud-7").exists()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_leaves_the_records_of_other_worker_programs_as_they_are(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """The review room looks at the cloud's workers without writing their records or spending
+    their moves: under another worker program, builds see them as `review_program` claude
+    leaves them. Its queue mark is kept with the review room, so the room stays measured."""
+    _automatic_review(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(7)
+    path = _keep(notes, 7, _worker(_NOW + 5 * _MINUTE, launch_head=head))
+    kept = path.read_text()
+    moved = notes / "cloud-moved-8-100"
+    moved.write_text(json.dumps({**_worker(_NOW - 90 * _MINUTE), "moved_at": _NOW - 60 * _MINUTE}))
+    kept_moved = moved.read_text()
+    snapshot = _snapshot(workflow, {7: _pull(head=_PUSHED)})
+
+    for at in (_NOW + 30 * _MINUTE, _NOW + 40 * _MINUTE):
+        done = _watch(workflow, snapshot, at, program)
+        assert done[0] == 0, done[2]
+        assert path.read_text() == kept
+        assert moved.read_text() == kept_moved
+    assert not (notes / "cloud-ceiling.json").exists()
+    assert (notes / "cloud-review-ceiling.json").exists()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_keeps_the_review_room_queue_mark_between_ticks(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A worker launch waiting in the queue lowers the review room once, and later ticks keep
+    it lowered without lowering it again."""
+    _automatic_review(workflow, cloud_sessions=4)
+    pulls = {}
+    for number, minutes, life in ((7, 25, None), (8, 10, 9), (9, 5, 4)):
+        head = workflow.add_pull_request(number)
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = _NOW - life * _MINUTE
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, **more))
+        pulls[number] = _pull(head=head)
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, program)[0] == 0
+    first = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert first["ceiling"] == 2
+    assert first["queued"] == [f"cloud-7 {_NOW - 25 * _MINUTE}"]
+    assert _watch(workflow, snapshot, _NOW + _MINUTE, program)[0] == 0
+    later = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert later["ceiling"] == 2
+    assert later["changed_at"] == first["changed_at"]
+    assert _review_room(workflow, snapshot)[1] == "0"
+
+
+def test_review_program_keeps_the_train_order_of_other_worker_programs(
+    workflow: Workflow,
+) -> None:
+    """Only the worker program `auto` puts reviews before builds. Under `cloud`, the older draft
+    takes the one cloud place as under `review_program` claude, and the review, with no room
+    left, goes to Codex."""
+    workflow.add_pull_request(7)
+    workflow.add_pull_request(9, draft=False)
+    env = {**_automatic_review(workflow, cloud_sessions=1), "WORKFLOW_WORKER_PROGRAM": "cloud"}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    notes = workflow.repo / ".local/workflow"
+    assert json.loads((notes / "cloud-7").read_text())["role"] == "worker", done.stdout
+    assert not (notes / "cloud-9").exists()
+    assert workflow.is_running("codex-9"), done.stdout + done.stderr

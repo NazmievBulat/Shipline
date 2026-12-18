@@ -1464,12 +1464,28 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         if isinstance(state, dict) and state and state.get("program") != program:
             _write(notes / CEILING, {**state, "program": program})
         return failed
+    # Under another worker program, the review room looks at the cloud's workers without
+    # changing their records or their moves: the builds go on as that program left them. Their
+    # queue marks for the review room are kept with it.
+    review_kept = _ceiling_state(notes, REVIEW_CEILING) if program != "auto" else {}
+    review_marks = review_kept.get("queued") if isinstance(review_kept, dict) else None
+    marked = set(review_marks) if isinstance(review_marks, list) else set()
     looked: list[tuple[Path, dict[str, object], dict[str, object] | None]] = []
+    seen_only: list[tuple[str, dict[str, object]]] = []
     for path in _records(notes):
         number = path.name.removeprefix("cloud-")
         try:
             record = json.loads(path.read_text())
             pull = pulls.get(number)
+            if program != "auto" and _role(record) == "worker":
+                mark = f"{path.name} {record.get('started_at')}"
+                record.pop("review_queue_noted", None)
+                if mark in marked:
+                    record["review_queue_noted"] = now
+                note_life(record, pull, now)
+                seen_only.append((mark, record))
+                looked.append((path, record, pull))
+                continue
             note_life(record, pull, now)
             _note_round(notes, record, number, pull, now)
             _write(path, record)
@@ -1491,7 +1507,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
                 or pull.get("state") != "OPEN"
                 or (_role(record) == "worker") is not (pull.get("isDraft") is True)
             )
-            if done and not record.get("spent"):
+            if done and not record.get("spent") and (program == "auto" or _role(record) == "review"):
                 record["spent"] = True
                 _write(path, record)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1510,10 +1526,10 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         state = update_ceiling(review, flights, config.cloud_sessions, now, "review_queue_noted")
     for path, record, pull in looked:
         try:
+            if program != "auto" and _role(record) == "worker":
+                continue
             _write(path, record)
             if _review_done(notes, path, record, pull):
-                continue
-            if program != "auto" and _role(record) == "worker":
                 continue
             # Reports the poll could not read yet may be the life or the change looked for.
             if pull is None or path.with_suffix(".unread").exists():
@@ -1540,6 +1556,7 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     state["in_flight"] = _flights_now(notes, pulls)
     notes.mkdir(parents=True, exist_ok=True)
     if program != "auto":
+        state["queued"] = sorted(mark for mark, record in seen_only if record.get("review_queue_noted"))
         _write(notes / REVIEW_CEILING, {**state, "program": program})
         if isinstance(kept, dict) and kept and kept.get("program") != program:
             _write(notes / CEILING, {**kept, "program": program})
@@ -1743,6 +1760,7 @@ def main() -> int:
             for key in (
                 "life_at",
                 "queue_noted",
+                "review_queue_noted",
                 "first_report_at",
                 "seen_head",
                 "seen_draft",

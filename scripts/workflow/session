@@ -850,12 +850,17 @@ cmd_start() {
   worktree=$(worktree_of "$name")
   prepare_worktree "$worktree" "$kind"
   local codex_kind=""
-  # `codex_workers` and its reserve count a reviewer and a build of the worker program `auto`:
-  # the worker programs codex, claude and cloud start their builds as before. Every Codex start
-  # takes the start lock, so a count never misses one that is starting.
+  # `codex_workers` and its reserve count a reviewer `review_program` routes and a build of the
+  # worker program `auto`: the worker programs codex, claude and cloud start their builds, and a
+  # conflict resolution's reviewer starts, as before. Every Codex start takes the start lock, so
+  # a count never misses one that is starting.
   if [[ $model == codex && $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
     codex_kind=uncounted
-    [[ $kind != review && $(worker_program_of "$number") != auto ]] || codex_kind=$kind
+    if [[ $kind == review ]]; then
+      [[ $ordinary_codex == false ]] || codex_kind=review
+    elif [[ $(worker_program_of "$number") == auto ]]; then
+      codex_kind=$kind
+    fi
     exec 7>"$main/$SHIPLINE_STATE_FOLDER/codex-start.lock"
   fi
   wait_for_resources "$codex_kind"

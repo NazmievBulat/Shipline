@@ -2318,7 +2318,7 @@ done <<<"$running"
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
 # new build does. Each kind keeps the order of the merge train.
 start_order=$pulls
-if [[ $program == auto || $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
+if [[ $program == auto ]]; then
   start_order=$(awk '$2 == "false"' <<<"$pulls"; awk '$2 != "false"' <<<"$pulls")
 fi
 while read -r number draft base; do
