@@ -853,3 +853,107 @@ def test_a_glob_of_many_double_stars_is_answered_quickly(tmp_path: Path) -> None
 
     _select(root, deep)
     assert time.monotonic() - started < 10
+
+
+def test_a_stylesheet_s_imports_and_urls_are_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/theme.css": "body { color: black; }\n",
+        "web/src/bg.png": "png\n",
+        "web/src/pages/settings.css": '@import "../theme.css";\n.form { background: url("../bg.png"); }\n',
+        "web/src/pages/Profile.tsx": 'import "./settings.css";\nexport function Profile() { return null; }\n',
+    })
+
+    assert _picked(root, "web/src/theme.css") == ["web/e2e/settings.spec.ts"]
+    assert _picked(root, "web/src/bg.png") == ["web/e2e/settings.spec.ts"]
+
+
+@pytest.mark.parametrize("load", ['import.meta.glob<{default: unknown}>("../widgets/*.tsx")',
+                                  'import.meta.globEager("../widgets/*.tsx")',
+                                  'import.meta.glob("/src/widgets/*.tsx")'],
+                         ids=["typed", "eager", "root-absolute"])
+def test_every_form_of_a_glob_import_is_followed(tmp_path: Path, load: str) -> None:
+    root = _app(tmp_path, {
+        "web/src/widgets/A.tsx": "export const a = 1;\n",
+        "web/src/pages/Profile.tsx": f"const widgets = {load};\nexport function Profile() {{ return null; }}\n",
+    })
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/widgets/A.tsx")
+
+
+def test_a_link_inside_an_html_string_is_a_reference(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/pages/About.tsx": (
+        "export function About() {\n"
+        "  const box = document.createElement(\"div\");\n"
+        "  box.innerHTML = `<a class=\"x\" href=\"/profile\">Profile</a>`;\n"
+        "  return null;\n}\n")})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+def test_a_guard_declared_in_the_router_is_read_for_its_redirect(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace(
+        '{path: "/about", element: <About />}', '{path: "/about", element: <About />, loader: guard}')
+    router = router.replace("export const router", 'function guard() {\n  throw redirect("/profile");\n}\n\n'
+                            "export const router")
+
+    root = _app(tmp_path, {"web/src/router.tsx": router})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize(("address", "link"), [("/en?/profile", "/profile"), ("/docs/[[...slug]]", "/docs")])
+def test_optional_segments_match_a_link_without_them(tmp_path: Path, address: str, link: str) -> None:
+    table = {key: value for key, value in CONFIG.items() if key != "router"}
+    table["routes"] = {"/": "web/src/pages/Home.tsx", "/settings": "web/src/pages/Settings.tsx",
+                       address: "web/src/pages/Profile.tsx"}
+    root = _app(tmp_path, {"web/src/pages/Settings.tsx": f'export function Settings() {{ return <a href="{link}" />; }}\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/pages/Profile.tsx", config=table)
+
+
+def test_a_namespace_given_after_a_null_language_is_read(tmp_path: Path) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "calls": ["useTranslation", "getFixedT"]}}
+    root = _app(tmp_path, {"web/src/pages/Profile.tsx": 'import i18n from "../i18n";\n'
+                           'const t = i18n.getFixedT(null, "results");\n'
+                           'export function Profile() { return <p>{t("title")}</p>; }\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/locales/en/results.json", config=config)
+
+
+@pytest.mark.parametrize(("name", "source"), [
+    ("web/e2e/support/e2e.ts", 'beforeEach(() => {\n  cy.visit("/profile");\n});\n'),
+    ("web/e2e/auth.setup.ts", 'import {test as setup} from "@playwright/test";\n'
+                              'setup("sign in", async ({page}) => {\n  await page.goto("/profile");\n});\n'),
+], ids=["cypress-support", "playwright-setup"])
+def test_navigation_in_a_file_no_spec_imports_counts_for_every_spec(tmp_path: Path, name: str, source: str) -> None:
+    root = _app(tmp_path, {name: source})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == SPECS
+
+
+def test_a_standalone_page_s_links_into_the_application_are_followed(tmp_path: Path) -> None:
+    page = (APP / "web/design/buttons.html").read_text().replace(
+        '<div id="buttons"></div>', '<div id="buttons"></div>\n    <a href="/profile">Profile</a>')
+    root = _app(tmp_path, {"web/design/buttons.html": page})
+
+    assert "web/e2e/design.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
+
+
+@pytest.mark.parametrize("name", ["web/e2e/a\n--update-snapshots.spec.ts", "--update-snapshots"])
+def test_a_path_that_cannot_be_passed_to_a_runner_gives_whole(tmp_path: Path, name: str) -> None:
+    root = _app(tmp_path)
+    files = _files(root) | {name}
+
+    answer = select_browser.select(root, CONFIG, {"web/src/pages/Profile.tsx"}, files=files)
+    assert answer["whole"]
+    assert answer["reasons"] == ["a path cannot be represented safely in the selection"]
+
+
+def test_a_large_module_of_top_level_functions_is_read_in_linear_time(tmp_path: Path) -> None:
+    chunk = 'function f{0}(a, b) {{ return a ? a + b : `x${{a}}`; }}\nvar o{0} = {{k: [1, {{z: "/p"}}]}};\n'
+    root = _app(tmp_path, {"web/src/vendor.js": "".join(chunk.format(at) for at in range(5000)),
+                           "web/src/pages/About.tsx": 'import "../vendor";\nexport function About() { return null; }\n'})
+    started = time.monotonic()
+
+    assert _picked(root, "web/src/vendor.js") == APPLICATION
+    assert time.monotonic() - started < 8

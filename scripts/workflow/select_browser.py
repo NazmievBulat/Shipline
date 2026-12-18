@@ -29,6 +29,7 @@ It prints one JSON line: `{"whole": bool, "tests": [spec paths], "total": int, "
 from __future__ import annotations
 
 import argparse
+import bisect
 import html.parser
 import json
 import posixpath
@@ -49,6 +50,9 @@ CODE = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 # TypeScript proper has `<T>` type assertions where JSX would stand; every other source may hold JSX.
 _PLAIN = (".ts", ".mts", ".cts")
 _PAGES = (".html", ".htm")
+_STYLES = (".css", ".scss", ".sass", ".less")
+# `@import "x.css"`, `@import url(x.css)`, `@use "x"` and `url(x.png)` in a stylesheet.
+_STYLE_LINKS = re.compile(r"""@(?:import|use|forward)\s+(?:url\(\s*)?["']([^"']+)["']|url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)""")
 # Components the selector does not read: an import of one keeps its closure open.
 _OPAQUE = (".vue", ".svelte", ".astro", ".mdx")
 _EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
@@ -77,7 +81,8 @@ trigger type uncheck url viewport wait window within wrap writeFile
 _PASSING = ("encodeURIComponent", "encodeURI", "String", "generatePath")
 _ROUTE_KEYS = ("path", "index", "children", "element", "Component", "component", "lazy", "errorElement")
 LARGEST = 4 * 1024 * 1024
-COMMAND_SECONDS = 300
+# Inside the five minutes a cloud pre-push gives a selection, so a slow command runs whole.
+COMMAND_SECONDS = 120
 GIT_SECONDS = 60
 MOST_SHAPES = 64
 DEEPEST = 24
@@ -852,9 +857,21 @@ class Module:
                 if _is(following, "("):
                     self._dynamic(index + 1, token.line)
                 elif _is(following, ".") and index + 4 < count and _named(tokens[index + 2], "meta") and \
-                        _is(tokens[index + 3], ".") and _named(tokens[index + 4], "glob"):
-                    if index + 5 < count and _is(tokens[index + 5], "("):
-                        self._glob(index + 5, token.line)
+                        _is(tokens[index + 3], ".") and _named(tokens[index + 4], "glob", "globEager"):
+                    opened = index + 5
+                    if opened < count and _is(tokens[opened], "<"):
+                        # `import.meta.glob<Type>(...)`: past the type arguments.
+                        depth = 0
+                        while opened < count:
+                            depth += _is(tokens[opened], "<") - _is(tokens[opened], ">")
+                            depth -= 2 * _is(tokens[opened], ">>")
+                            opened = self.pair[opened] + 1 if _opens(tokens[opened]) else opened + 1
+                            if depth <= 0:
+                                break
+                    if opened < count and _is(tokens[opened], "("):
+                        self._glob(opened, token.line)
+                    else:
+                        self.unknown.append((token.line, "an import pattern cannot be read"))
                 else:
                     self._static(index)
             elif token.value == "URL" and index > 0 and _named(tokens[index - 1], "new") and following is not None \
@@ -963,6 +980,7 @@ class Module:
     def _deferred(self) -> None:
         """Spans that run only when something names them: named functions, classes, and the
         values of top-level declarations that hold functions."""
+        starts = sorted(item.start for item in self.functions)
         for declaration in {id(item): item for item in self.declarations.values()}.values():
             if declaration.kind in ("function", "class") and declaration.span:
                 start, end = declaration.span
@@ -970,7 +988,7 @@ class Module:
                 start, end = declaration.span
                 function = self.function_at(start)
                 if not (function and function.end == end) and not (
-                    declaration.scope is None and any(start <= item.start < end for item in self.functions)
+                    declaration.scope is None and bisect.bisect_left(starts, start) < bisect.bisect_left(starts, end)
                 ):
                     continue
             else:
@@ -1075,6 +1093,14 @@ _LINK_NAMES = ("to", "href")
 _LINK_CALLS = ("navigate", "push", "replace", "redirect")
 
 
+# A link written as markup inside a string: `el.innerHTML = '<a href="/settings">'`, lit's html``.
+_MARKUP_LINK = re.compile(r"""<[a-zA-Z][^<>]*?\s(?:href|to|action)\s*=\s*["'](/[^"'\s]*)["']""")
+
+
+def _markup_links(text: str) -> set[Shape]:
+    return {(link,) for link in _MARKUP_LINK.findall(text)} if "<" in text else set()
+
+
 def _relative_link(text: str) -> bool:
     return bool(re.fullmatch(r"(?:\.{1,2}/)*(?:\.{1,2}|[\w~.$:\0-]+(?:/[\w~.$:\0-]+)*)/?", text)) and "//" not in text
 
@@ -1145,11 +1171,12 @@ class Pattern:
 def pattern(text: str) -> Pattern:
     parts = []
     for segment in _segments(text):
-        if segment in ("*", "**", "$") or segment.startswith("[...") or (
+        if segment in ("*", "**", "$") or segment.startswith(("[...", "[[...")) or (
             segment.startswith(":") and segment.endswith(("*", "+"))
         ):
             parts.append(("splat", segment))
-        elif segment.startswith(":") and segment.endswith("?"):
+        elif segment.endswith("?"):
+            # `:id?`, or a static segment that may be left out (`/en?/settings`).
             parts.append(("optional", segment))
         elif segment.startswith((":", "$")) or (segment.startswith("[") and segment.endswith("]")):
             parts.append(("param", segment))
@@ -1412,8 +1439,8 @@ class Project:
                 continue
             for item in module.imports:
                 if item.pattern:
-                    expression = self._pattern(importer, item.specifier)
-                    if expression is not None and expression.fullmatch(path):
+                    expressions = self._patterns(importer, item.specifier) or []
+                    if any(expression.fullmatch(path) for expression in expressions):
                         found.add(importer)
         return found
 
@@ -1428,23 +1455,43 @@ class Project:
             self._folders = {part for path in self.files for part in PurePosixPath(path).parts[:-1]} - {"node_modules"}
         return "/" in specifier and specifier.split("/", 1)[0] in self._folders
 
-    def _pattern(self, importer: str, specifier: str) -> re.Pattern[str] | None:
-        base = self._base(importer, specifier)
-        if base is None:
-            return None
-        base = posixpath.normpath(base)
-        # Several `**` in one pattern match in time that grows with their power.
-        if base.startswith("..") or "{" in base or base.count("**") > MOST_STARS:
-            return None
-        return _glob(base)
+    def _patterns(self, importer: str, specifier: str) -> list[re.Pattern[str]] | None:
+        """The path patterns an import pattern may stand for: one, or for a root-absolute one
+        (`/src/widgets/*.tsx`, from a bundler's root) one under each folder above the importer."""
+        if specifier.startswith("/") and not specifier.startswith("//"):
+            bases = []
+            folder = posixpath.dirname(importer)
+            while True:
+                bases.append(posixpath.join(folder, specifier.lstrip("/")))
+                if not folder:
+                    break
+                folder = posixpath.dirname(folder)
+        else:
+            base = self._base(importer, specifier)
+            if base is None:
+                return None
+            bases = [base]
+        found = []
+        for base in bases:
+            base = posixpath.normpath(base)
+            # Several `**` in one pattern match in time that grows with their power.
+            if base.startswith("..") or "{" in base or base.count("**") > MOST_STARS:
+                return None
+            found.append(_glob(base))
+        return found
 
     def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
-        if self._base(importer, specifier) is None:
+        if not specifier.startswith("/") and self._base(importer, specifier) is None:
             return set()
-        expression = self._pattern(importer, specifier)
-        if expression is None:
+        expressions = self._patterns(importer, specifier)
+        if expressions is None:
             return None
-        return {path for path in self.files if expression.fullmatch(path)}
+        for expression in expressions:
+            # The nearest folder whose files the pattern names is the root it is written from.
+            matched = {path for path in self.files if expression.fullmatch(path)}
+            if matched:
+                return matched
+        return set() if len(expressions) == 1 else None
 
     def dependencies(self, path: str) -> tuple[frozenset[str], tuple[str, ...]]:
         """The tracked files `path` loads, and why its closure may hold more."""
@@ -1484,6 +1531,20 @@ class Project:
                 unknown.append(f"{path}:{module.broken[0]}: {module.broken[1]}")
             elif module is not None:
                 self._imports_of(path, module, found, unknown)
+        elif path.endswith(_STYLES):
+            text = self.read(path)
+            if text is None:
+                unknown.append(f"{path}: the stylesheet cannot be read")
+            else:
+                for source in _STYLE_LINKS.findall(re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)):
+                    source = next(part for part in source if part).strip()
+                    if re.match(r"[a-z][a-z0-9+.-]*:|//|#", source, re.IGNORECASE):
+                        continue
+                    # A stylesheet's address is relative to it; one no tracked file answers is
+                    # served from elsewhere, and its own change places itself.
+                    target = self.resolve(path, source if source.startswith(("/", ".")) else "./" + source)
+                    if target:
+                        found.add(target)
         elif path.endswith(_OPAQUE):
             unknown.append(f"{path}: the selector does not read {PurePosixPath(path).suffix} components")
         answer = (frozenset(found - {path}), tuple(unknown))
@@ -2021,9 +2082,17 @@ class Project:
                        ignored: set[int] = frozenset()) -> set[Shape]:
         found: set[Shape] = set()
         tokens = module.tokens
+        # Where each skipped span starts, to its furthest end: one lookup a token.
+        jumps: dict[int, int] = {}
+        for a, b in skip:
+            if b > a:
+                jumps[a] = max(jumps.get(a, a), b)
         index = start
+        for a, b in skip:
+            if a <= index < b:
+                index = max(index, b)
         while index < end:
-            jump = next((b for a, b in skip if a <= index < b), None)
+            jump = jumps.get(index)
             if jump is not None:
                 index = jump
                 continue
@@ -2035,11 +2104,15 @@ class Project:
                 found |= self._composed(module, index)
             if token.kind == "string":
                 found.add((token.value,))
+                found |= _markup_links(token.value)
                 if _relative_link(token.value) and (token.value.startswith(".") or _link_place(tokens, index)):
                     found.add((RELATIVE, token.value))
             elif token.kind == "tpl<":
                 found |= self.value(module, index, module.pair[index] + 1,
                                     self.scope_at(module, index, None)) or frozenset()
+                for at in range(index + 1, module.pair[index]):
+                    if tokens[at].kind == "tpl-str":
+                        found |= _markup_links(tokens[at].value)
                 index = module.pair[index] + 1
                 continue
             elif (token.kind == "name" and index not in module.declared
@@ -2120,8 +2193,9 @@ class Project:
                     return None
                 found.add(following.value)
                 continue
+            # A configured call, alone or on an object: `useTranslation("x")`, `i18n.getFixedT(null, "x")`.
             if not (token.kind == "name" and token.value in texts.get("calls", ()) and index + 1 < len(tokens)
-                    and _is(tokens[index + 1], "(") and not (index > 0 and _is(tokens[index - 1], "."))):
+                    and _is(tokens[index + 1], "(")):
                 continue
             spans = module.arguments(index + 1)
             if not spans:
@@ -2130,6 +2204,9 @@ class Project:
                 found.add(texts["default"])
                 continue
             start, end = spans[0]
+            if end - start == 1 and _named(tokens[start], "null", "undefined") and len(spans) > 1:
+                # `i18n.getFixedT(null, "results")`: the language first, then the namespace.
+                start, end = spans[1]
             if end - start == 1 and tokens[start].kind == "string":
                 found.add(tokens[start].value)
             elif _is(tokens[start], "[") and module.pair[start] == end - 1 and all(
@@ -2161,6 +2238,8 @@ class Selector:
         self._matched: dict[Shape, list[Pattern]] = {}
         self._shell_targets: set[Pattern] | None = None
         self._route_targets: dict[str, set[Pattern]] = {}
+        self._setup: tuple[set[Shape], list[str]] | None = None
+        self._page_targets: dict[str, set[Pattern]] = {}
 
     # -- routes, pages, shell --------------------------------------------------------------
 
@@ -2239,8 +2318,19 @@ class Selector:
             children = [other["span"] for other in ordered if other.get("parent") is node]
             skip = children + ([node["path"]] if node["path"] else [])
             node["entries"] = self._route_entries(module, node["span"], skip)
-            node["links"] = frozenset(shape for shape in project._referenced_in(module, *node["span"], skip)
-                                      if address_like(shape) or shape[:1] == (RELATIVE,))
+            found = project._referenced_in(module, *node["span"], skip)
+            # A loader or guard the router declares itself (`loader: guard`), and its redirects.
+            for at in range(*node["span"]):
+                token = tokens[at]
+                if token.kind != "name" or any(a <= at < b for a, b in children) or \
+                        (at > 0 and _is(tokens[at - 1], ".", "?.")):
+                    continue
+                declaration = module.declarations.get((None, token.value))
+                if declaration is not None and declaration.kind in ("function", "value") and declaration.span \
+                        and not declaration.span[0] <= at < declaration.span[1] \
+                        and not node["span"][0] <= declaration.span[0] < node["span"][1]:
+                    found |= project._referenced_in(module, *declaration.span, [])
+            node["links"] = frozenset(shape for shape in found if address_like(shape) or shape[:1] == (RELATIVE,))
         for node in ordered:
             if not (node["path"] or node["index"]):
                 continue
@@ -2415,6 +2505,15 @@ class Selector:
             self._shell_targets = {item for shape in self.shell_links for item in self.matched(shape)}
         return self._shell_targets
 
+    def page_targets(self, address: str) -> set[Pattern]:
+        """The application's routes a standalone page links to; not its catch-all, which other
+        standalone pages' addresses match too."""
+        if address not in self._page_targets:
+            links = self._links(self.page_closure(address), pattern(address))
+            self._page_targets[address] = {item for shape in links for item in self.matched(shape)
+                                           if not item.catch_all}
+        return self._page_targets[address]
+
     def route_targets(self, route: Route) -> set[Pattern]:
         """The routes a route links to."""
         if route.pattern.text not in self._route_targets:
@@ -2429,6 +2528,20 @@ class Selector:
         return self._route_links[route.pattern.text]
 
     # -- specs ------------------------------------------------------------------------------
+
+    @property
+    def setup(self) -> tuple[set[Shape], list[str]]:
+        """Where the spec side's code that no spec imports navigates. A runner loads such a file
+        by its configuration (a Cypress support file, a Playwright set-up project), around or
+        before every spec, so its starts are every spec's."""
+        if self._setup is None:
+            imported: set[str] = set()
+            for spec in self.specs:
+                imported |= self.project.closure({spec}).files
+            loose = {path for path in self.files if path.endswith(CODE) and self.project.spec_side(path)
+                     and path not in imported}
+            self._setup = self.destinations("", self.project.closure(loose)) if loose else (set(), [])
+        return self._setup
 
     def destinations(self, spec: str, closure: Closure) -> tuple[set[Shape], list[str]]:
         runner = _Runner(self.project)
@@ -2447,6 +2560,9 @@ class Selector:
             return self._reach[spec]
         own = self.project.closure({spec})
         shapes, unresolved = self.destinations(spec, own)
+        # What a runner runs around every spec: a Cypress support file, a set-up project.
+        shapes = shapes | self.setup[0]
+        unresolved = unresolved + self.setup[1]
         held = set(own.files)
         unknown = list(own.unknown)
         patterns = [route.pattern for route in self.routes]
@@ -2475,6 +2591,12 @@ class Selector:
                 # A route the selector could not read (children it does not hold inline, a base
                 # it cannot read) falls to the catch-all as well as a missing page does.
                 caught.append(shape)
+        for address in sorted(pages):
+            # A standalone page that links into the application: the spec may follow the link.
+            targets = self.page_targets(address)
+            if targets:
+                app = True
+                start_routes |= targets
         reached: set[Pattern] = set()
         if app:
             pending = deque(start_routes)
@@ -2726,6 +2848,11 @@ class _Runner:
                 continue
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
+            if token.value == "Commands" and index + 3 < end and _is(tokens[index + 1], ".") and \
+                    _named(tokens[index + 2], "add", "overwrite") and _is(tokens[index + 3], "("):
+                # `Cypress.Commands.add("name", fn)` defines a command: it runs where a spec calls it.
+                index = module.pair[index + 3] + 1
+                continue
             if dotted and following is not None and _is(following, "(") and token.value not in NAVIGATION \
                     and index >= 2 and _named(tokens[index - 2], "cy") \
                     and not (index > 2 and _is(tokens[index - 3], ".", "?.")):
@@ -2880,6 +3007,9 @@ def select(root: Path, config: dict | None, changed: set[str], *, files: set[str
         files = tracked(root) if files is None else set(files)
     except Unavailable as error:
         return {"whole": True, "tests": [], "total": 0, "reasons": [str(error)]}
+    if not whole and not all(map(_representable, files | changed)):
+        # Selected paths are passed to a runner as arguments, one a line.
+        whole = "a path cannot be represented safely in the selection"
     selector = Selector(root, config, files, base)
     try:
         return selector.answer(changed, whole)
@@ -2890,6 +3020,11 @@ def select(root: Path, config: dict | None, changed: set[str], *, files: set[str
         # A source shape the reader does not expect: no narrower run is proven.
         return {"whole": True, "tests": [], "total": len(selector.specs),
                 "reasons": ["the selector could not read the sources"]}
+
+
+def _representable(path: str) -> bool:
+    return bool(path and path.isprintable() and not path.startswith(("/", "-")) and "\\" not in path
+                and ".." not in PurePosixPath(path).parts and PurePosixPath(path).as_posix() == path)
 
 
 def _listed(path: Path) -> set[str]:

@@ -3,7 +3,7 @@
 Browser specs (Playwright, Cypress and the like) do not import the application: they open
 addresses. An import graph from the spec files says almost nothing about which screens a spec
 tests, so a pull request that changes one screen would run every spec. `shipline select browser`
-reads, without running anything of the repository's, where each spec starts and where the
+reads, without running anything of the repository's (but a configured server command), where each spec starts and where the
 application can take it from there, and runs only the specs that can reach what changed.
 
 ```sh
@@ -21,8 +21,11 @@ checkout path per line, or separated by NUL bytes), and prints one JSON object:
 
 Run the whole browser suite when `whole` is true. Otherwise pass `tests` to the suite's runner;
 an empty list with `whole: false` needs no browser specs. To use it as the browser suite's
-selection, set `cloud_pre_push.suites.browser.select` (or `commands.browser_tests_for_changes`)
-to `shipline select browser`.
+selection, set `cloud_pre_push.suites.browser.select` to `shipline select browser`, or
+`commands.browser_tests_for_changes` to
+`{"run": "shipline select browser", "form": "json", "field": "tests"}` (a plain string there
+is read one spec a line). A path that cannot be passed to a runner as an argument (one
+starting with `-`, or holding a line break) runs the whole suite.
 
 ## Settings
 
@@ -66,7 +69,8 @@ Path globs follow the rules of `hot_paths`.
 
 The server command is run from the checkout as `<command> <base> --files-from <file>`, the file
 listing the changed server files, and answers the same JSON shape. Its `tests` must be spec
-files; `whole: true`, a failure, or anything else that cannot be read runs the whole suite.
+files; `whole: true`, a failure, an answer that takes over 120 seconds, or anything else that
+cannot be read runs the whole suite.
 
 ## Where a spec starts
 
@@ -87,6 +91,12 @@ address is resolved through the spec's own imports:
   `page.goto(url)`. Helpers are followed through default arguments, namespace imports
   (`helpers.visit(...)`), page objects (`new AboutPage(page).open()`) and fixtures
   (`test.extend({page: async ({page}, use) => { await page.goto("/") ... }})`).
+
+Code under `specs` that no spec imports is what a runner loads by its configuration, around or
+before every spec: a Cypress support file's `beforeEach(() => cy.visit("/settings"))`, a
+Playwright set-up project's `page.goto("/settings")`. Its starts are every spec's, and a
+destination there it cannot resolve makes every spec run for every change.
+`Cypress.Commands.add(...)` defines a command and is followed only where a spec calls it.
 
 An origin, a query and a fragment are ignored: `http://example-app.localhost/results/7?tab=x`
 starts on `/results/:id`. A fragment that holds a path (`/#/settings`, for a hash router) counts
@@ -129,9 +139,14 @@ every route, since every screen shows it. And so on, transitively, from each rou
   builder, does not make that screen reach every address it defines. An exported address no
   module imports, such as a route's `handle` or `meta`, is read by a framework, and counts as
   a reference of its module.
-- A standalone page is reached only by a spec that names its address, and its own links are
-  not followed: a spec that opens only standalone pages never runs for a file only the
-  application loads.
+- A standalone page is reached only by a spec that names its address. Its links into the
+  application (`<a href="/settings">`) are followed as starts of the spec; a spec that opens
+  only standalone pages with no such link never runs for a file only the application loads.
+- A link may be written as markup in a string (`el.innerHTML = '<a href="/settings">'`, a
+  lit `` html`...` `` template). A loader or guard the router file declares itself
+  (`loader: guard`) is read for its redirects.
+- `:id?` and a static segment marked optional (`/en?/settings`) may be left out, and
+  `[[...slug]]` stands for the rest of the address or nothing.
 
 ## What a change selects
 
@@ -154,7 +169,10 @@ load it:
   did not change, so a deleted module it matches selects the specs that load the importer. Any
   other deleted file counts as changed, since it may have been read by its address or path.
 - A module a bundler loads by its address, `new Worker(new URL("./worker.ts", import.meta.url))`,
-  counts as imported.
+  counts as imported, and so does what a stylesheet loads: `@import`, `@use` and `url(...)`.
+- `import.meta.glob(...)`, with type arguments or as `globEager`, loads the files it names; a
+  root-absolute pattern (`/src/widgets/*.tsx`) is read from the nearest folder above the
+  importer whose files it names.
 - `shipline.json`, a CI workflow, a `whole` file, a file outside `sources`, `specs` and
   `server` that no spec loads, a file under `specs` that no spec imports (it may be global
   setup), a non-code file under `sources` that no module imports (a page may fetch it by its
@@ -203,6 +221,8 @@ part of an address stands for one segment even when its value is unknown, so
 only in the places named above. A router whose routes are built by a function or spread from
 another module is read in part: the routes it cannot read are left to the shell, and a spec
 that opens one (whether it matches no route or only the catch-all) runs for every change.
-Text calls are found by name only. Check a selection over
+Text calls are found by name only, on their own or on an object (`i18n.getFixedT(null,
+"results")`, whose language comes first); a `t` passed in props or by a higher-order
+component (`withTranslation("results")`, unless listed in `calls`) names no namespace. Check a selection over
 the repository's history with `shipline select backtest`, which replays the last merged pull
 requests and reports any spec that failed on the default branch and would have been left out.
