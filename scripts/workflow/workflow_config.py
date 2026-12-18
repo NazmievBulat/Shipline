@@ -576,7 +576,7 @@ class Config:
                  'minimum_severity': 'high'},
         optional=True, position=25,
     )
-    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns whose matching tickets run separately and merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
+    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
     hunts: Hunts = section(position=12)
     install_folder: Path | None = option('name', None, 'The installation folder, resolved against the selected file; external configs use their parent when omitted.', example='.', serialize=lambda config: config.given.get("install_folder"), position=24)
     labels: Labels = section(position=7)
@@ -591,6 +591,7 @@ class Config:
     review: Review = section(position=16)
     runner: Runner = section(position=8)
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
+    share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
     tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
@@ -898,6 +899,11 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                     f"{FILE}: {name} must be a whole number from 0 to {MOST_COUNT}, "
                     f"not {json.dumps(value)}"
                 )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "positive-count":
+            value = given[key]
+            if type(value) is not int or value < 1:
+                raise ConfigError(f"{FILE}: {name} must be a positive integer")
             merged[key] = value
         elif DECLARATIONS[name].kind == "percent":
             value = given[key]

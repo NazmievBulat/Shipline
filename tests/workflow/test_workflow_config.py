@@ -117,6 +117,7 @@ _DEFAULTS = {
     "merge_window": 4,
     "tight_percent": 85,
     "weekly_tight_percent": 92,
+    "share_limit": 1,
     # No hot paths, and the conflict reviewer of today.
     "hot_paths": [],
     "conflict_review": None,
@@ -526,6 +527,23 @@ def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) 
     _write(repo, {"cloud_starts_per_tick": count})
 
     assert workflow_config.load(repo).cloud_starts_per_tick == count
+
+
+def test_share_limit_defaults_to_one_and_accepts_three(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+
+    assert workflow_config.load(repo).share_limit == 1
+    _write(repo, {"share_limit": 3})
+    assert workflow_config.load(repo).share_limit == 3
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", None])
+def test_share_limit_must_be_a_positive_integer(tmp_path: Path, value: Any) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"share_limit": value})
+
+    with pytest.raises(workflow_config.ConfigError, match="share_limit must be a positive integer"):
+        workflow_config.load(repo)
 
 
 @pytest.mark.parametrize("percent", [0, 50, 100])
@@ -2533,6 +2551,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
     original["merge_fast_lane"] = True
     original["merge_window"] = 4
+    original["share_limit"] = 1
     original.update(tight_percent=85, weekly_tight_percent=92)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
