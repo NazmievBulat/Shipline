@@ -57,10 +57,17 @@
 #   session room codex [--launch [N]|--review|--worker N]  check Codex count and memory;
 #                               --launch also checks the tick's launch budget, --review uses
 #                               reserved places; N names the ticket whose start is checked
+#   session codex-worker-occupancy <N>  print how many Codex places are taken for a start of
+#                               ticket N's worker: running Codex sessions and other pending
+#                               picks, up to the places workers may use (the tick asks)
+#   session check-worker-start <N>  under N's start lock, fail when another start of N is under
+#                               way or a session of N already runs (the tick asks before it
+#                               routes a selected worker)
 #   session resend <name>       type the instruction of a worker or an audit into it again;
 #                               only for one that is stopped on the usage limit
 #   session capacity-stop <name>  print a fingerprint of a Codex capacity stop, if present
 #   session capacity-retry <name> continue a stopped Codex turn, protecting owner input
+#   session would-capacity-retry <name>  capacity-retry's checks alone, continuing nothing
 #   session checks-finished <review-N> <head>
 #   session conflict-found <review-N> <head>
 #   session panel-finished <review-N> <head>
@@ -207,6 +214,8 @@ usage: session start <worker|audit|review> <N> [low|medium|high|xhigh|max] [opus
        session load
        session room
        session room codex [--launch [N]|--review|--worker N]
+       session codex-worker-occupancy <N>
+       session check-worker-start <N>
        session squeeze|protect|unprotect|stop <ticket-N|audit-N|review-N|hunt-name|analyst-name>
        session resend <ticket-N|audit-N|review-N>
        session capacity-stop|capacity-retry|would-capacity-retry <ticket-N|review-N|hunt-name>

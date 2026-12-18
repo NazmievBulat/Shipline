@@ -1417,3 +1417,29 @@ def test_the_checks_know_each_form_of_read() -> None:
     assert _LAST_READ.search('  [[ ! -r $f ]] || read -r x <"$f"')
     assert not _LAST_READ.search('  [[ ! -r $f ]] || read -r x <"$f" || true')
     assert not _LAST_READ.search('  read -r x <<<"$text" || true')
+
+
+# Every command `session` takes is named in its usage and in its header, internal ones too.
+
+
+def _session_commands(text: str) -> set[str]:
+    lines = text.splitlines()
+    start = lines.index("case ${1:-} in")
+    end = next(index for index in range(start, len(lines)) if lines[index] == "esac")
+    commands: set[str] = set()
+    for line in lines[start + 1:end]:
+        if re.fullmatch(r"  [a-z][a-z |-]*\)", line):
+            commands.update(word.strip() for word in line.strip()[:-1].split("|"))
+    return commands
+
+
+def test_every_session_command_is_in_the_usage_and_the_header() -> None:
+    text = (_READ_SCRIPTS / "session").read_text()
+    commands = _session_commands(text)
+    assert {"start", "room", "check-worker-start", "codex-worker-occupancy"} <= commands
+    usage = text.split("usage: session ", 1)[1].split("\nEOF\n", 1)[0]
+    header = text.split("\n\n", 1)[0]
+    for command in sorted(commands):
+        named = re.compile(rf"session (?:[a-z-]+\|)*{re.escape(command)}\b")
+        assert named.search("session " + usage), f"usage does not name {command}"
+        assert named.search(header), f"the header does not name {command}"
