@@ -137,6 +137,248 @@ def test_a_selected_run_notes_how_many_of_its_suite_ran(workflow: Workflow) -> N
     assert done.stdout.splitlines()[2:] == ["::notice title=Server tests::selected: 3 of 40 files"]
 
 
+@pytest.mark.parametrize(("numbers", "detail", "whole"), [
+    ([4], "shard 4 of 9", False),
+    ([1, 4, 9], "shards 1, 4, 9 of 9", False),
+    (list(range(1, 10)), "shards 1, 2, 3, 4, 5, 6, 7, 8, 9 of 9", True),
+])
+def test_shard_notes_and_job_names_do_not_give_the_gate_false_whole_proof(
+    workflow: Workflow, numbers: list[int], detail: str, whole: bool,
+) -> None:
+    (workflow.repo / "shipline.json").write_text(json.dumps({"checks": {"server_tests": "sweeps"}}))
+    merge, _, _ = _tested_merge(workflow)
+    written = _proof(workflow, "notes", "--whole", "server_tests",
+                     "--shards", "sweeps", "9", json.dumps(numbers))
+
+    assert written.returncode == 0, written.stderr
+    notes = annotations(written.stdout)
+    assert notes[2:] == [
+        {"title": "Server tests", "message": "whole" if whole else f"sampled: {detail}"},
+        {"title": "Shards tested", "message": f"sweeps: {detail}"},
+    ]
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        merge, notes, numbers, whole = json.loads(sys.argv[2])
+        g.api = lambda *args, **kwargs: notes
+        ok = {"status": "completed", "conclusion": "success"}
+        label = "" if whole else "sampled shard "
+        raw = [{"id": 1, "name": "CI: what to run", **ok},
+               {"id": 2, "name": "CI result", **ok},
+               *({"id": 10 + number, "name": f"sweeps ({label}{number} of 9)", **ok}
+                 for number in numbers)]
+        run = {"id": 20, **ok}
+        parts = g.checks(raw)
+        receipt = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": (run, parts)}))
+        print(json.dumps([g.verdict(run, parts)[0], g.server_tests_selected(parts),
+                          g.whole_server_tests(run, parts, merge), receipt["sources"][0]["jobs"],
+                          receipt["sources"][0].get("sampled")]))
+    """, json.dumps([merge, notes, numbers, whole]))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [
+        "green", not whole, whole, ["CI result", "CI: what to run"] + (["sweeps"] if whole else []),
+        None if whole else [f"sweeps: {detail}"],
+    ]
+
+
+@pytest.mark.parametrize(("names", "selected"), [
+    (["sweeps (sampled shard 4 of 9)"], True),
+    ([f"sweeps ({number} of 9)" for number in range(1, 10)], False),
+    ([*(f"sweeps ({number} of 9)" for number in range(1, 10)), "fuzz (sampled shard 2 of 3)"], False),
+])
+def test_a_sampled_server_check_needs_the_whole_suite_even_when_its_notes_say_whole(
+    workflow: Workflow, names: list[str], selected: bool,
+) -> None:
+    # A planner that leaves out `--shards` still notes the server suite whole.
+    (workflow.repo / "shipline.json").write_text(json.dumps({"checks": {"server_tests": "sweeps"}}))
+    _tested_merge(workflow)
+    written = _proof(workflow, "notes", "--whole", "server_tests")
+    assert written.returncode == 0, written.stderr
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        notes, names = json.loads(sys.argv[2])
+        g.api = lambda *args, **kwargs: notes
+        ok = {"status": "completed", "conclusion": "success"}
+        raw = [{"id": 1, "name": "CI: what to run", **ok},
+               *({"id": 10 + index, "name": name, **ok} for index, name in enumerate(names))]
+        print(json.dumps(g.server_tests_selected(g.checks(raw))))
+    """, json.dumps([annotations(written.stdout), names]))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) is selected
+
+
+def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI result", **ok},
+            {"name": "CI: sweeps (sampled shard 4 of 9)", **ok},
+            {"name": "CI: sweeps (sampled shard 7 of 9)", **ok},
+            {"name": "fuzz (sampled shard 2 of 3)", **ok},
+            {"name": "CI: huge (sampled shard 1 of 999999999)", **ok},
+            {"name": "CI: empty (sampled shard 1 of 0)", **ok},
+            {"name": "CI: past (sampled shard 5 of 3)", **ok},
+            {"name": "CI: long (sampled shard " + "9" * 5000 + " of 9)", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [
+        ["CI result", "success"],
+        ["CI: huge", "sampled"],
+        ["CI: empty", "sampled"],
+        ["CI: past", "sampled"],
+        ["CI: long", "sampled"],
+        ["CI: sweeps", "sampled"],
+        ["fuzz (1 of 3)", "sampled"],
+        ["fuzz (2 of 3)", "sampled"],
+        ["fuzz (3 of 3)", "sampled"],
+    ]
+
+
+def test_a_whole_run_on_the_tree_keeps_its_proof_over_a_sample(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI: sweeps (sampled shard 4 of 9)", **ok},
+            {"name": "CI: sweeps", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["CI: sweeps", "success"]]
+
+
+def test_main_runs_a_configured_sampled_job_itself_after_a_whole_gate_run(
+    workflow: Workflow,
+) -> None:
+    # Main's own CI plans every shard of a configured job, so its receipt never inherits it.
+    (workflow.repo / "shipline.json").write_text(
+        json.dumps({"sampled_shards": {"CI: sweeps": {}, "fuzz": {}}})
+    )
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI result", **ok},
+            {"name": "CI: sweeps", **ok},
+            {"name": "fuzz (1 of 2)", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [
+        ["CI result", "success"], ["CI: sweeps", "sampled"], ["fuzz (1 of 2)", "sampled"],
+    ]
+
+
+def test_each_proof_source_names_only_the_shards_of_its_own_run(workflow: Workflow) -> None:
+    # On the prefix-only path the pull request's checks also carry the gate run's checks.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        plan = {"id": 1, "name": "CI: what to run", **ok}
+        gate = [plan, {"id": 7, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        pull = [*gate, {"id": 4, "name": "sweeps (sampled shard 4 of 9)", **ok}]
+        proof = p.receipt(g.squash_proof("a" * 40, "b" * 40, {
+            "ci": ({"id": 20}, pull), "ci_suite": ({"id": 30}, gate),
+        }))
+        print(json.dumps([source["sampled"] for source in proof["sources"]]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["sweeps: shard 4 of 9"], ["sweeps: shard 7 of 9"]]
+
+
+def test_a_source_keeps_its_own_shard_that_the_gate_also_sampled(workflow: Workflow) -> None:
+    # Off the prefix-only path the pull request's checks are its own run's only. A sampling gate
+    # run may pick a shard the pull request also ran: two jobs of two runs, with one name.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        pull = [{"id": 1, "name": "CI: what to run", **ok},
+                {"id": 4, "name": "sweeps (sampled shard 4 of 9)", **ok},
+                {"id": 7, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        gate = [{"id": 101, "name": "CI: what to run", **ok},
+                {"id": 107, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        proof = p.receipt(g.squash_proof("a" * 40, "b" * 40, {
+            "ci": ({"id": 20}, pull), "ci_suite": ({"id": 30}, gate),
+        }))
+        print(json.dumps([source["sampled"] for source in proof["sources"]]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["sweeps: shards 4, 7 of 9"], ["sweeps: shard 7 of 9"]]
+
+
+def test_the_proof_never_lists_a_sampled_check_as_a_job(workflow: Workflow) -> None:
+    # A repository's own `run_proof` may not know the sampled suffix.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.passed_jobs = lambda parts: {job["name"] for job in parts}
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"id": 1, "name": "CI: what to run", **ok}, {"id": 2, "name": "CI result", **ok},
+                 {"id": 3, "name": "sweeps (sampled shard 4 of 9)", **ok}]
+        source = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": ({"id": 20}, parts)}))
+        print(json.dumps(source["sources"][0]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {
+        "workflow": "ci", "run": 20, "jobs": ["CI result", "CI: what to run"],
+        "sampled": ["sweeps: shard 4 of 9"],
+    }
+
+
+def test_the_proof_names_only_shards_a_matrix_can_hold(workflow: Workflow) -> None:
+    # The same bound as main's receipt: no matrix holds more than 256 jobs.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"id": 1, "name": "CI: what to run", **ok}, {"id": 8, "name": "CI result", **ok},
+                 {"id": 2, "name": "sweeps (sampled shard 4 of 9)", **ok},
+                 {"id": 3, "name": "fuzz (sampled shard 256 of 256)", **ok},
+                 {"id": 4, "name": "huge (sampled shard 257 of 257)", **ok},
+                 {"id": 5, "name": "empty (sampled shard 1 of 0)", **ok},
+                 {"id": 6, "name": "zero (sampled shard 0 of 9)", **ok},
+                 {"id": 7, "name": "past (sampled shard 5 of 3)", **ok},
+                 {"id": 9, "name": "long (sampled shard 1 of " + "9" * 5000 + ")", **ok}]
+        source = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": ({"id": 20}, parts)}))
+        print(json.dumps(source["sources"][0]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {
+        "workflow": "ci", "run": 20, "jobs": ["CI result", "CI: what to run"],
+        "sampled": ["fuzz: shard 256 of 256", "sweeps: shard 4 of 9"],
+    }
+
+
+@pytest.mark.parametrize("numbers",["[]", "[4, 4]", "[0]", "[10]", "[true]", "[4.0]", '"4"', "1,4"])
+def test_invalid_shard_notes_do_not_emit_a_proof(workflow: Workflow, numbers: str) -> None:
+    done = _proof(workflow, "notes", "--whole", "server_tests", "--shards", "sweeps", "9", numbers)
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert "distinct shard numbers" in done.stderr
+
+
+@pytest.mark.parametrize("total", ["0", "257", "999999999999"])
+def test_shard_notes_refuse_a_total_beyond_a_matrix(workflow: Workflow, total: str) -> None:
+    done = _proof(workflow, "notes", "--whole", "server_tests", "--shards", "sweeps", total, "[1]")
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert "--shards needs a total from 1 to 256" in done.stderr
+
+
 def test_a_skipped_suite_is_noted_as_none(workflow: Workflow) -> None:
     _tested_merge(workflow)
 
@@ -318,6 +560,17 @@ def test_a_job_in_parts_passed_once_every_part_passed(workflow: Workflow) -> Non
     assert done.stdout == "['CI result', 'CI: server tests']\n", done.stderr
 
 
+def test_only_explicitly_sampled_check_names_are_excluded_from_proof(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"name": "sweeps (sampled shard 1 of 2)", **ok},
+                 {"name": "other tests (shard 1 of 2)", **ok}]
+        print(sorted(p.passed_jobs(parts)))
+    """)
+
+    assert done.stdout == "['other tests (shard 1 of 2)']\n", done.stderr
+
+
 # What GitHub holds for a squash on main and the runs its proof names: the pull request's CI
 # run 20 on its head, whose planner (job 21) noted the merge it tested, and E2E run 30, whose
 # planner (job 31) noted its files.
@@ -477,6 +730,18 @@ def test_the_gate_records_a_renamed_web_job_only_with_whole_suite_notes(
     assert done.returncode == 0, done.stderr
     proof = json.loads(done.stdout.removeprefix("Workflow-Proof: "))
     assert ("Web tests" in proof["sources"][0]["jobs"]) == whole
+
+
+def test_main_runs_a_configured_sampled_job_even_with_full_gate_proof(workflow: Workflow) -> None:
+    name = "CI: sweeps"
+    (workflow.repo / "shipline.json").write_text(json.dumps({"sampled_shards": {name: {}}}))
+    github = _github(_receipt(sources=[{"workflow": "ci", "run": 20, "jobs": [name, "CI result"]}]))
+    ok = {"status": "completed", "conclusion": "success"}
+    github[f"{_API}/actions/runs/20/jobs?per_page=100"]["jobs"].extend(
+        {"id": 30 + number, "name": f"{name} ({number} of 3)", **ok} for number in (1, 2, 3)
+    )
+
+    assert _inherited(workflow, github) == {"CI result": 20}
 
 
 @pytest.mark.parametrize("invalid", [None, "tree", "failed", "fork", "missing part", "carried planner"])

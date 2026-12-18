@@ -197,6 +197,8 @@ from merge_github import (
     short_of_memory,
     workflow_runs,
 )
+from merge_checks import record_green as _record_green
+from merge_checks import server_tests_selected as _server_tests_selected
 from merge_checks import (
     _PART,
     _cancel_entry,
@@ -226,9 +228,7 @@ from merge_checks import (
     own_checks,
     proves_advisory_fix,
     proves_main_fix,
-    record_green,
     rerun_lost,
-    server_tests_selected,
     strict_jobs,
     tested_merge,
     verdict,
@@ -288,6 +288,7 @@ from merge_images import (
     path_filter,
     pull_request_paths,
 )
+from merge_squash import squash_proof as _squash_proof
 from merge_squash import (
     _batch_squash,
     _merge_tree,
@@ -296,7 +297,6 @@ from merge_squash import (
     commit_list,
     squash_attempt,
     squash_body,
-    squash_proof,
 )
 from merge_scratch import (
     Prefix,
@@ -348,6 +348,127 @@ from merge_train import (
     ready,
     train_status,
 )
+
+from ci_proof import shard_detail
+
+# A matrix holds at most this many jobs: a sampled check naming more shards is not believed.
+from sampled_shards import MOST_SHARDS
+
+
+def _sampled_shard(name: str) -> tuple[str, int, int] | None:
+    """The job, shard and total of a sampled check's name, as CI planned only some shards."""
+    suffix = workflow_config.SAMPLED_SHARD_SUFFIX.search(name)
+    if suffix is None:
+        return None
+    # A number longer than any shard total is not a shard: 0 keeps it out of every matrix.
+    number, total = (int(digits) if len(digits) <= 3 else 0
+                     for digits in re.findall(r"[0-9]+", suffix[0]))
+    return name[:suffix.start()], number, total
+
+
+def _in_a_matrix(sampled: tuple[str, int, int]) -> bool:
+    """Whether a sampled check names a shard a matrix can hold: one of at most 256."""
+    _, number, total = sampled
+    return 1 <= number <= total <= MOST_SHARDS
+
+
+def squash_proof(
+    base: str,
+    tree: str,
+    evidence: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]],
+) -> str:
+    """The squash's `Workflow-Proof` line, each source naming the sampled shards that passed in
+    it (`"sampled": ["CI: sweeps: shard 4 of 9"]`). A sampled check is never one of its `jobs`."""
+    line = _squash_proof(base, tree, evidence)
+    if RECEIPT is None or not line.startswith(RECEIPT):
+        return line
+    proof = json.loads(line.removeprefix(RECEIPT))
+    for source in proof["sources"]:
+        # A repository's own `passed_jobs` may not know a sampled check from a whole one.
+        source["jobs"] = [job for job in source["jobs"] if _sampled_shard(job) is None]
+    # The gate's whole-suite run of the tree is its own source: each source names only the
+    # shards that ran in its own run. A pull request's job is left out only where it is the
+    # very same job as one of the gate's, never for a shared name: a sampled gate run can pick
+    # a shard the pull request also ran.
+    suite_jobs = {_job_key(job) for job in evidence.get("ci_suite", (None, []))[1]}
+    for key, (run, parts) in evidence.items():
+        found: dict[tuple[str, int], set[int]] = {}
+        for job in parts:
+            if key == "ci" and _job_key(job) in suite_jobs:
+                continue
+            sampled = _sampled_shard(job.get("name", ""))
+            if sampled and job.get("conclusion") == "success" and _in_a_matrix(sampled):
+                found.setdefault((sampled[0], sampled[2]), set()).add(sampled[1])
+        if not found:
+            continue
+        for source in proof["sources"]:
+            if (source["workflow"], source["run"]) == (key.split("_", 1)[0], run["id"]):
+                source["sampled"] = [
+                    f"{job}: {shard_detail(numbers, total)}"
+                    for (job, total), numbers in sorted(found.items())
+                ]
+    return RECEIPT + json.dumps(proof, separators=(",", ":"))
+
+
+def _job_key(job: dict[str, Any]) -> Any:
+    """One job of one run: its id, or its name where a reader gave no id."""
+    return ("id", job["id"]) if job.get("id") is not None else ("name", job.get("name"))
+
+
+def record_green(
+    folder: Path,
+    base: str,
+    tree: str,
+    ci: dict[str, Any],
+    ci_jobs: list[dict[str, Any]],
+    images: list[dict[str, Any]],
+    image_jobs: list[dict[str, Any]],
+) -> None:
+    """Main's receipt of the tree it inherits. A sampled check passed some shards only: main's
+    whole check stays unproven there, so main waits for its own run of every shard and never
+    cancels that run as inherited."""
+    _record_green(folder, base, tree, ci, _whole_unproven(ci_jobs), images, image_jobs)
+
+
+def server_tests_selected(parts: list[dict[str, Any]]) -> bool:
+    """Whether a pull request's CI ran fewer than every server test. A sampled server check ran
+    some shards only, whatever the planner's notes say: a planner that left out `--shards`
+    still notes the suite whole."""
+    return _server_tests_selected(parts) or any(
+        (found := _sampled_shard(job.get("name", ""))) is not None
+        and found[0] == CONFIG.checks.server_tests
+        for job in parts
+    )
+
+
+def _whole_unproven(ci_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    whole: dict[str, None] = {}
+    sampled: list[dict[str, Any]] = []
+    kept = []
+    for job in ci_jobs:
+        found = _sampled_shard(job.get("name", ""))
+        if found is None:
+            kept.append(job)
+        elif not _in_a_matrix(found):
+            # Not a shard of a matrix: its whole job is unproven under its base name.
+            sampled.append({"name": found[0]})
+        else:
+            job_name, _, total = found
+            whole.update(dict.fromkeys(f"{job_name} ({n} of {total})" for n in range(1, total + 1)))
+    # Named as main's run names them: its parts one check where it groups them.
+    sampled += checks([{"name": name, "status": "queued", "conclusion": None} for name in whole])
+    # A whole run of a job on this very tree (the gate's own) proves it all the same, unless the
+    # job is configured as sampled: main's own CI plans every shard of that one regardless.
+    configured = []
+    for job in kept:
+        part = _PART.fullmatch(job["name"])
+        if (part[1] if part else job["name"]) in CONFIG.sampled_shards:
+            configured.append(job)
+    proven = {job["name"] for job in kept if job.get("conclusion") == "success"}
+    sampled = [job for job in sampled if job["name"] not in proven] + configured
+    unproven = {job["name"]: {**job, "status": "completed", "conclusion": "sampled"}
+                for job in sampled}
+    return [job for job in kept if job["name"] not in unproven] + list(unproven.values())
 
 
 def __getattr__(name: str) -> Any:

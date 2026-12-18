@@ -103,6 +103,9 @@ jobs:
             # tests/workflow/test_break_126.py: not yet measured
             # tests/workflow/test_break_129.py: not yet measured
             # tests/workflow/test_break_133.py: not yet measured
+            # tests/workflow/test_break_135.py: not yet measured
+            # tests/workflow/test_break_135_round2.py: not yet measured
+            # tests/workflow/test_break_135_round3.py: not yet measured
             # tests/workflow/test_break_93.py: not yet measured
             # tests/workflow/test_decisions.py: 63.50s
             # tests/workflow/test_flow_page.py: 31.79s
@@ -117,6 +120,9 @@ jobs:
               tests/workflow/test_break_126.py
               tests/workflow/test_break_129.py
               tests/workflow/test_break_133.py
+              tests/workflow/test_break_135.py
+              tests/workflow/test_break_135_round2.py
+              tests/workflow/test_break_135_round3.py
               tests/workflow/test_break_93.py
               tests/workflow/test_decisions.py
               tests/workflow/test_flow_page.py
