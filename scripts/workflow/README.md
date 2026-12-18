@@ -450,10 +450,13 @@ source run, as `"sampled": ["CI: sweeps: shard 4 of 9"]`, and never lists them a
 A repository's own `run_proof` reader must accept that key. If the job is the configured
 server suite, keep its usual `--whole server_tests` argument when all tests in the planned
 shards are selected. The notes downgrade that claim
-when the shard plan is partial, so the gate asks for the whole suite before merging.
+when the shard plan is partial, so the gate asks for the whole suite before merging. The gate
+also reads a sampled server check as a partial run, even where the notes still say `whole`.
 
 A failure in an unsampled shard is found when the whole job runs in the gate or on the
 default branch. The pull request's own CI can pass while that shard would fail.
+While a sampled job fails on the default branch, a pull request proves its fix only with a
+run of every shard. A fixing pull request can set the job's `pull_request` to its total.
 
 ## The repository's commands
 

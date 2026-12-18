@@ -602,7 +602,7 @@ class Config:
         'sampled-shards', {},
         'Sharded jobs by base check name, with pull_request (shards to run, default 1) and whole_on_gate (default true).',
         example={'CI: sweeps': {'pull_request': 1, 'whole_on_gate': True}},
-        optional=True, position=35,
+        optional=True, position=36,
     )
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
     share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)

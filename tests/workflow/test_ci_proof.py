@@ -180,6 +180,33 @@ def test_shard_notes_and_job_names_do_not_give_the_gate_false_whole_proof(
     ]
 
 
+@pytest.mark.parametrize(("names", "selected"), [
+    (["sweeps (sampled shard 4 of 9)"], True),
+    ([f"sweeps ({number} of 9)" for number in range(1, 10)], False),
+    ([*(f"sweeps ({number} of 9)" for number in range(1, 10)), "fuzz (sampled shard 2 of 3)"], False),
+])
+def test_a_sampled_server_check_needs_the_whole_suite_even_when_its_notes_say_whole(
+    workflow: Workflow, names: list[str], selected: bool,
+) -> None:
+    # A planner that leaves out `--shards` still notes the server suite whole.
+    (workflow.repo / "shipline.json").write_text(json.dumps({"checks": {"server_tests": "sweeps"}}))
+    _tested_merge(workflow)
+    written = _proof(workflow, "notes", "--whole", "server_tests")
+    assert written.returncode == 0, written.stderr
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        notes, names = json.loads(sys.argv[2])
+        g.api = lambda *args, **kwargs: notes
+        ok = {"status": "completed", "conclusion": "success"}
+        raw = [{"id": 1, "name": "CI: what to run", **ok},
+               *({"id": 10 + index, "name": name, **ok} for index, name in enumerate(names))]
+        print(json.dumps(g.server_tests_selected(g.checks(raw))))
+    """, json.dumps([annotations(written.stdout), names]))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) is selected
+
+
 def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: Workflow) -> None:
     done = _python(workflow, """
         import json

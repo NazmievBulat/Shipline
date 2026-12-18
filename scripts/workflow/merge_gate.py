@@ -198,6 +198,7 @@ from merge_github import (
     workflow_runs,
 )
 from merge_checks import record_green as _record_green
+from merge_checks import server_tests_selected as _server_tests_selected
 from merge_checks import (
     _PART,
     _cancel_entry,
@@ -227,7 +228,6 @@ from merge_checks import (
     proves_advisory_fix,
     proves_main_fix,
     rerun_lost,
-    server_tests_selected,
     strict_jobs,
     tested_merge,
     verdict,
@@ -427,6 +427,17 @@ def record_green(
     whole check stays unproven there, so main waits for its own run of every shard and never
     cancels that run as inherited."""
     _record_green(folder, base, tree, ci, _whole_unproven(ci_jobs), images, image_jobs)
+
+
+def server_tests_selected(parts: list[dict[str, Any]]) -> bool:
+    """Whether a pull request's CI ran fewer than every server test. A sampled server check ran
+    some shards only, whatever the planner's notes say: a planner that left out `--shards`
+    still notes the suite whole."""
+    return _server_tests_selected(parts) or any(
+        (found := _sampled_shard(job.get("name", ""))) is not None
+        and found[0] == CONFIG.checks.server_tests
+        for job in parts
+    )
 
 
 def _whole_unproven(ci_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
