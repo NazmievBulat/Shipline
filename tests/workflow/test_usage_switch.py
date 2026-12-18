@@ -696,10 +696,10 @@ def test_a_cut_run_whose_note_the_wake_sent_does_not_write_it_again(
 
 
 def test_a_lost_switch_numbers_its_next_note_after_one_still_waiting(
-    workflow: Workflow, monkeypatch: pytest.MonkeyPatch,
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(switch.workflow_config, "log_folder", lambda: workflow.root / "logs")
     notes = _notes(workflow)
+    monkeypatch.setattr(switch.workflow_config, "log_folder", lambda: workflow.root / "logs")
     _switch_note(notes, _NOW, 95)
     _switch_note(notes, _NOW + 180, 10)
     (notes / switch.STATE).unlink()

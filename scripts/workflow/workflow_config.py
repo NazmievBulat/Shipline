@@ -559,7 +559,7 @@ class Config:
     cloud_sessions: int = option('count', 20, 'Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it.', example=20, optional=True, position=28)
     cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
-    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept for Codex reviews, at most one fewer than codex_workers. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=35)
+    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept for Codex reviews, at most one fewer than codex_workers. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=36)
     codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, shell=(54, 'CODEX_WORKERS'), position=29)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
@@ -577,7 +577,7 @@ class Config:
                  'minimum_severity': 'high'},
         optional=True, position=25,
     )
-    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns whose matching tickets run separately and merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
+    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
     hunts: Hunts = section(position=12)
     install_folder: Path | None = option('name', None, 'The installation folder, resolved against the selected file; external configs use their parent when omitted.', example='.', serialize=lambda config: config.given.get("install_folder"), position=24)
     labels: Labels = section(position=7)
@@ -593,6 +593,7 @@ class Config:
     review_program: str = option('review-program', 'claude', 'Independent reviewer routing. claude keeps the existing routing. auto prefers Claude in the cloud and can use a local Codex reviewer for changes without screen work when Claude is tight or the cloud has no room.', example='claude', optional=True, shell=(58, 'REVIEW_PROGRAM'), position=37)
     runner: Runner = section(position=8)
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
+    share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
     tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
@@ -900,6 +901,11 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                     f"{FILE}: {name} must be a whole number from 0 to {MOST_COUNT}, "
                     f"not {json.dumps(value)}"
                 )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "positive-count":
+            value = given[key]
+            if type(value) is not int or value < 1:
+                raise ConfigError(f"{FILE}: {name} must be a positive integer")
             merged[key] = value
         elif DECLARATIONS[name].kind == "percent":
             value = given[key]

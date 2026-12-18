@@ -22,17 +22,19 @@ when the head moves.
 A pick takes the drafts without the label `workflow`, leaving out a cloud worker's (its
 `cloud-N` record, or the line `Worker: cloud`) and one only the owner starts (the line
 `Start: owner only`), and orders them by priority, then the older ticket. The first that may
-start is the one whose files overlap no running ticket's (an open pull request labelled
-`workflow`, one with a session or a cloud record, one in the merge train), except a ready
-train member with no session or cloud record, that shares no hot path of `shipline.json` with
-a running ticket or any train member, and that no line of `.local/workflow/start-plan` holds
-back:
+start is the one whose files have fewer than `share_limit` running holders each (default 1).
+A holder has the label `workflow`, a session, a cloud record or a place in the merge train.
+A ready train member without a session or cloud record holds only its hot paths. Hot paths
+allow one holder each. Blockers bypass both limits. A start also follows the lines in
+`.local/workflow/start-plan`:
 
     609 after 605     609 waits while 605 is open
     hold 590          590 does not start
     hold all          nothing starts by itself
 
 A line not understood holds every start too, as `hold all` does, until it is written so it is.
+A line `After #605` in a ticket's description also holds that ticket while 605 is open.
+These dependencies are combined with `after` rules in the start plan.
 
 It starts, by getting the label `workflow` (the next tick's worker start does the rest). Each
 start is routed as that worker start will route it (the ticket's recorded program, else the
@@ -132,6 +134,7 @@ OWNER_MARK = "Start: owner only"
 PATH = re.compile(r"[^\s`'\"<>|*?:/-][^\s`'\"<>|*?:]*")
 FILES_HEADING = re.compile(r"^#{1,6}[ \t]+Files[ \t]*:?[ \t]*$", re.IGNORECASE)
 ANY_HEADING = re.compile(r"^#{1,6}[ \t]")
+DESCRIPTION_AFTER = re.compile(r"After #([0-9]+)")
 PLAN_AFTER = re.compile(r"([0-9]+)[ \t]+after[ \t]+([0-9]+)")
 PLAN_HOLD = re.compile(r"hold[ \t]+([0-9]+|all)")
 
@@ -188,12 +191,13 @@ def heading_files(body: str) -> list[str]:
     paths: list[str] = []
     inside = False
     for line in body.splitlines():
-        if FILES_HEADING.match(line.strip()):
+        line = line.strip()
+        if FILES_HEADING.match(line):
             inside = True
             continue
-        if inside and ANY_HEADING.match(line.strip()):
+        if inside and ANY_HEADING.match(line):
             break
-        if not inside or not line.strip():
+        if not inside or not line or DESCRIPTION_AFTER.fullmatch(line):
             continue
         quoted = re.findall(r"`([^`]+)`", line)
         words = quoted or [re.sub(r"^\s*(?:[-*+]|[0-9]+[.)])\s+", "", line).split()[0]]
@@ -369,8 +373,14 @@ class Files:
         number, head = str(pull["number"]), pull["headRefOid"]
         body = pull.get("body") or ""
         kept = self.kept(number)
-        if kept and kept[1][-1] == head and (kept[1][0] == "diff" or kept[1][1] == digest(body)):
-            return kept[0]
+        if kept and kept[1][-1] == head:
+            kind = kept[1][0]
+            if kind == "diff" or (
+                kept[1][1] == digest(body)
+                # Older heading records may have read an After line as a file.
+                and (kind != "heading" or kept[0] == heading_files(body))
+            ):
+                return kept[0]
         if number in fetched:
             try:
                 if paths := self.diff(number):
@@ -404,8 +414,8 @@ class Files:
         failed.write_text(f"{digest(body)} {now()}\n")
         return None
 
-    def hot(self, paths: list[str]) -> set[str]:
-        """The hot paths these paths match: a folder's by the files of main inside it."""
+    def hot(self, paths: list[str], known: list[str]) -> set[str]:
+        """A folder matches by the files of main and other tickets' paths inside it."""
         if not CONFIG.hot_paths:
             return set()
         if self.files_of_main is None:
@@ -416,12 +426,13 @@ class Files:
             self.files_of_main = sorted(filter(None, listed.split("\0")))
         found: set[str] = set()
         for path in paths:
-            inside = self.files_of_main
-            if path != ".":
-                start = bisect.bisect_left(inside, path + "/")
-                inside = inside[start : bisect.bisect_left(inside, path + "0", start)]
-            for file in (path, *inside):
-                found.update(CONFIG.hot_paths_of(file))
+            found.update(CONFIG.hot_paths_of(path))
+            for files in (self.files_of_main, known):
+                if path != ".":
+                    start = bisect.bisect_left(files, path + "/")
+                    files = files[start : bisect.bisect_left(files, path + "0", start)]
+                for file in files:
+                    found.update(CONFIG.hot_paths_of(file))
         return found
 
     def asked_lately(self, number: str, body: str) -> bool:
@@ -801,63 +812,80 @@ class Queue:
             (number for number, found in self.waiting_files.items() if found is None), key=int
         )
 
-    def hot_shared(self, mine: set[str]) -> tuple[str, str] | None:
-        """The first hot path of `mine` that a running ticket or a train member holds, and it."""
-        holding = {
-            number: self.files.hot(found)
-            for number, found in {**self.busy_files, **self.waiting_files}.items()
-            if found is not None
-        }
-        return next(
-            (
-                (hot, other)
-                for other in sorted(holding, key=int)
-                for hot in CONFIG.hot_paths
-                if hot in mine and hot in holding[other]
-            ),
-            None,
-        )
+    def hot_reason(self, found: list[str]) -> str | None:
+        holding = {**self.busy_files, **self.waiting_files}
+        known = {path for paths in holding.values() for path in paths or []}
+        known.update(found)
+        paths = sorted(known)
+        mine = self.files.hot(found, paths)
+        if not mine:
+            return None
+        if unseen := self.unseen:
+            return f"the files of {', '.join(unseen)} are not known yet"
+        holders: dict[str, list[str]] = {}
+        for other in sorted(holding, key=int):
+            matches = self.files.hot(holding[other] or [], paths) & mine
+            for hot in CONFIG.hot_paths:
+                if hot in matches:
+                    holders.setdefault(hot, []).append(other)
+        if holders:
+            hot, numbers = next(iter(holders.items()))
+            return f"hot path {hot} with {', '.join(numbers)}"
+        return None
 
-    def sharing(self, found: list[str]) -> list[tuple[str, str]]:
-        """Each running ticket that shares a path with `found`, with the first path shared."""
-        shared = []
+    def files_at_limit(self, found: list[str]) -> dict[str, list[str]]:
+        """Shared paths at capacity, with each running holder counted once per path."""
+        shared: dict[str, set[str]] = {}
         for other, theirs in self.busy_files.items():
-            both = next(
-                (
-                    both
-                    for mine in found
-                    for their in theirs or []
-                    if (both := overlap(mine, their))
-                ),
-                None,
-            )
-            if both:
-                shared.append((other, both))
-        return shared
+            for mine in found:
+                for their in theirs or []:
+                    if both := overlap(mine, their):
+                        shared.setdefault(both, set()).add(other)
+
+        full: dict[str, list[str]] = {}
+        for path, direct in shared.items():
+            holders = direct.copy()
+            holders.update(shared.get(".", ()))
+            # A folder's holders count on every path inside it. Sibling paths stay separate.
+            parent = path
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                holders.update(shared.get(parent, ()))
+            if len(holders) >= CONFIG.share_limit:
+                full[path] = sorted(holders, key=int)
+        return full
 
     def reason(self, pull: dict[str, Any], found: list[str] | None) -> str | None:
         """Why this draft does not start now, by the plan and the files; None when it may."""
         number = str(pull["number"])
         if number in self.held:
             return f"hold {number} in start-plan"
-        if waits := sorted(self.after.get(number, set()) & set(self.open_pulls), key=int):
-            return f"{number} after {', '.join(waits)} in start-plan"
+        planned = self.after.get(number, set()) & self.open_pulls.keys()
+        described = {
+            match[1].lstrip("0")
+            for line in (pull.get("body") or "").splitlines()
+            if (match := DESCRIPTION_AFTER.fullmatch(line.strip()))
+        } & self.open_pulls.keys()
+        if waits := sorted(planned | described, key=int):
+            sources = "start-plan" if planned else "description"
+            if planned and described:
+                sources += " and description"
+            return f"{number} after {', '.join(waits)} in {sources}"
         if pull.get("baseRefName") != "main":
             base = pull.get("baseRefName")
             branches = {other.get("headRefName"): n for n, other in self.open_pulls.items()}
             return f"built on {branches.get(base, base)}, not on main"
         if found is None:
             return "its files are not known yet"
+        if priority.of(pull.get("labels")) == "blocker":
+            return None
         if unknown := self.unknown:
             return f"the files of {', '.join(unknown)} are not known yet"
-        if mine := self.files.hot(found):
-            if unseen := self.unseen:
-                return f"the files of {', '.join(unseen)} are not known yet"
-            if hot := self.hot_shared(mine):
-                return f"hot path {hot[0]} with {hot[1]}"
-        if shared := self.sharing(found):
-            other, both = shared[0]
-            return f"shares {both} with {other}"
+        if CONFIG.hot_paths and (reason := self.hot_reason(found)):
+            return reason
+        if full := self.files_at_limit(found):
+            path, holders = next(iter(full.items()))
+            return f"shares {path} with {', '.join(holders)}"
         return None
 
 

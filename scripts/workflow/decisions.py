@@ -21,8 +21,8 @@ pending line, does the act itself and writes the line that closes it, so record 
 drift apart. The record's line is printed, for the orchestrator to quote in a message:
 
 - `start`: a draft without the label `workflow`, with a priority label, the next in priority and
-  age, while the 5-hour window allows a start and no running ticket shares its files; with
-  `--after M` a start that shares files with M becomes a hold. A ticket marked `Start: owner
+  age, while the 5-hour window and file-sharing limits allow it. With `--after M`, a start held
+  by the ordinary file limit can wait for holder M. A ticket marked `Start: owner
   only` needs the owner's word, which lifts the order and overlap checks too, never the usage
   window's. The act adds the label.
 - `hold`: N waits for M, which shares its files (another reason needs the owner's word). The act
@@ -439,12 +439,11 @@ def check_start(context: Context, number: int, after: int | None, owner: str | N
     if reason is not None and not reason.startswith("shares "):
         raise Refused(reason)
     if reason is not None:
-        shared = queue.sharing(found)
-        sharing = "; ".join(f"shares {path} with {other}" for other, path in shared)
         if after is None:
-            raise Refused(f"{sharing}: a start needs no shared files, or --after for a hold")
-        if str(after) not in {other for other, _ in shared}:
-            raise Refused(f"{sharing}, not with {after}")
+            raise Refused(f"{reason}: a file is at its share limit; use --after for a hold")
+        full = queue.files_at_limit(found or [])
+        if not any(str(after) in holders for holders in full.values()):
+            raise Refused(f"{reason}; {after} holds no file at its share limit")
         return hold_plan(context, pull, after, found, evidence, via="start")
     # Ahead of it, a ticket that could start now goes first.
     for other in queue.candidates:
@@ -454,9 +453,10 @@ def check_start(context: Context, number: int, after: int | None, owner: str | N
             name = priority.of(other.get("labels"))
             raise Refused(f"out of order: {other['number']} goes first (priority {name})")
     evidence.append("next in priority and age")
-    evidence.append(f"files {', '.join(found or [])}; no running ticket shares one")
+    evidence.append(f"files {', '.join(found or [])}")
+    evidence.append("file-sharing limits allow the start")
     if after is not None:
-        evidence.append(f"--after {after} not needed: nothing shared")
+        evidence.append(f"--after {after} not needed: the ticket can start now")
     return Plan("start", f"start {number}", details, evidence)
 
 
