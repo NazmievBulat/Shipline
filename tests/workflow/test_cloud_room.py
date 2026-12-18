@@ -1136,7 +1136,7 @@ def test_a_start_that_cannot_be_kept_leaves_no_earlier_program_to_name(
     _published_round(workflow, head, _NOW + 900)
 
     assert _reported_line(workflow, notes) is None
-    assert runs.exists()
+    assert not runs.exists()
     monkeypatch.undo()
     _published_round(workflow, head, _NOW + 1500)
     starts.record_run(notes, "7", "1", head, "Claude", at=_NOW + 1200)  # type: ignore[attr-defined]
@@ -1186,6 +1186,19 @@ def test_a_cloud_launch_that_cannot_be_kept_leaves_no_earlier_program_to_name(
     _published_round(workflow, head, _NOW + 900)
 
     assert _reported_line(workflow, notes) is None
+
+
+def test_an_emptied_run_file_goes_without_a_reviews_read(workflow: Workflow, notes: Path) -> None:
+    """Starts emptied in place, where their folder kept the file, name no round: the reporter
+    drops the file and reads no reviews for it."""
+    workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("")
+
+    assert _reported_line(workflow, notes) is None
+    assert not runs.exists()
+    assert not [call for call in workflow.calls("gh") if "pulls/7/reviews" in call]
 
 
 def test_an_unreadable_run_file_is_emptied_by_the_next_start(workflow: Workflow, notes: Path) -> None:

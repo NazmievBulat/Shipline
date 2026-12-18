@@ -68,11 +68,16 @@ def record_run(
 
 
 def _forget_runs(folder: Path, number: str, round_number: str = "") -> None:
-    """Empty the kept starts of a round, or of every round of pull request N, in place: a start
-    that could not be kept is the latest, and the reporter then names no program rather than an
-    earlier one. Emptying a file needs no new entry in its folder nor room on a full disk."""
+    """Drop the kept starts of a round, or of every round of pull request N: a start that could
+    not be kept is the latest, and the reporter then names no program rather than an earlier
+    one. A file that cannot go is emptied in place, which needs no room on a full disk."""
     pattern = f"{number}-{round_number}.json" if round_number else f"{number}-*.json"
     for path in (folder / "review-runs").glob(pattern):
+        try:
+            path.unlink(missing_ok=True)
+            continue
+        except OSError:
+            pass
         try:
             with path.open("r+") as stream:
                 stream.truncate()
@@ -150,6 +155,13 @@ def _report_round(folder: Path, path: Path, number: str, round_number: str, acti
             path.unlink()
             return
         raise
+    if not runs:
+        # Emptied starts name no round: they go as soon as their folder lets them.
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
     reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
     for review in reviews:
         if _published_round(review) == int(round_number) and (program := _publisher(folder, runs, review)):

@@ -1896,6 +1896,24 @@ def test_review_program_routes_a_scope_its_start_would_drop_as_an_ordinary_revie
     assert any(word.startswith("Review pull request 7 ") for word in args)
 
 
+def test_a_shadow_tick_reads_the_codex_conflict_reviewer_without_writing_git_objects(
+    workflow: Workflow,
+) -> None:
+    """Measuring the conflict writes git objects; a shadow tick keeps none of them."""
+    now = _tight_conflict(workflow)
+    objects = Path(workflow.git("rev-parse", "--path-format=absolute", "--git-common-dir",
+                                cwd=workflow.repo)) / "objects"
+    before = sorted(path for path in objects.rglob("*") if path.is_file())
+
+    done = workflow.run_script("tick", "--shadow", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(path for path in objects.rglob("*") if path.is_file()) == before
+    assert "waits for Claude" not in done.stdout
+    assert not workflow.is_running("codex-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+
+
 def test_review_program_holds_the_codex_conflict_reviewer_while_both_are_tight(
     workflow: Workflow,
 ) -> None:

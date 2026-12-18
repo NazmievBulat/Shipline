@@ -1332,7 +1332,9 @@ while read -r name state _; do
       fi
       continue
     fi
-    if said_finished "$name"; then
+    # A build that finished while its pull request is a draft keeps its bridge recovery.
+    if { [[ $name != ticket-* ]] || ! grep -qE "^${name#ticket-} true " <<<"$pulls"; } &&
+        said_finished "$name"; then
       codex_finished=true
     elif bridge_parse_failed "$name"; then
       session bridge "$name" || tick_failed
@@ -2190,6 +2192,23 @@ auto_route() {
     "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
 }
 
+# Whether the reviewer that would start now for pull request N is the Codex one `conflict_review`
+# names. Measuring the conflict writes git objects: a shadow tick keeps them in a folder of its
+# own, which goes, and reads the repository's.
+names_codex() {
+  local objects quarantine named=0
+  if ((shadow == 0)); then
+    python3 -B "$here/conflict_review.py" names-codex "$main/$SHIPLINE_STATE_FOLDER" "$1" 9>&-
+    return
+  fi
+  objects=$(command git -C "$main" rev-parse --path-format=absolute --git-common-dir 9>&-)/objects &&
+    quarantine=$(mktemp -d 9>&-) || return 1
+  GIT_OBJECT_DIRECTORY=$quarantine GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects \
+    python3 -B "$here/conflict_review.py" names-codex "$main/$SHIPLINE_STATE_FOLDER" "$1" 9>&- || named=1
+  rm -rf -- "$quarantine"
+  return "$named"
+}
+
 # Where the reviewer of pull request N at its published head starts, in `route`: cloud, codex,
 # claude (local, or the Codex reviewer `conflict_review` names for a conflict resolution) or wait.
 review_route() {
@@ -2208,8 +2227,7 @@ review_route() {
       [[ $(python3 -B "$here/conflict_review.py" sentence "$main/$SHIPLINE_STATE_FOLDER" "$number" \
         9>&-) == "Review conflict resolution "* ]]; then
     route=claude
-    if ((claude_tight)) && { ((codex_tight)) ||
-        ! python3 -B "$here/conflict_review.py" names-codex "$main/$SHIPLINE_STATE_FOLDER" "$number" 9>&-; }; then
+    if ((claude_tight)) && { ((codex_tight)) || ! names_codex "$number"; }; then
       route=wait
     fi
     return 0
