@@ -1355,3 +1355,39 @@ def test_a_go_test_a_build_constraint_excludes_inside_a_data_glob_still_reads_th
     plan = made.answer("jobs", base)
     assert plan["whole"] or "e2e" in _names(plan), plan
     assert "server/scenarios/e2e_test.go" in made.answer("data", base)["tests"]
+
+
+@needs_go
+def test_go_ignores_only_names_inside_the_module(tmp_path: Path) -> None:
+    """A module under `_example/` still builds its files: the loader there reads the scenario."""
+    files = {"_example/server/go.mod": "module example-app\n\ngo 1.22\n",
+             "_example/server/scenarios/a.json": "{}\n",
+             "_example/server/scenarios/loader.go": 'package scenarios\nconst F = "a.json"\n',
+             "_example/server/scenarios/loader_test.go": ('package scenarios\nimport "testing"\n'
+                                                          'func TestF(t *testing.T) { _ = F }\n'),
+             "_example/server/other/other_test.go": ('package other\nimport "testing"\n'
+                                                     'func TestO(t *testing.T) { _ = "a.json" }\n')}
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app",
+                                  "go": {"module": "_example/server"},
+                                  "data": {"paths": ["_example/server/scenarios/**"]},
+                                  "jobs": {"s": {"go": ["./scenarios"]}, "o": {"go": ["./other"]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"_example/server/scenarios/a.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert answer["whole"] or "./scenarios" in answer["tests"], answer
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "s" in _names(plan), plan
+
+
+@needs_go
+def test_a_go_generator_go_never_builds_stays_data(tmp_path: Path) -> None:
+    files = {**GO_FILES, "server/scenarios/a.json": "{}\n",
+             "server/scenarios/gen.go": '//go:build ignore\n\npackage main\nconst F = "a.json"\n',
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "a.json"\n'}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS), "data": {"paths": ["server/scenarios/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/scenarios/a.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"leaf", "ext", "root"}, plan

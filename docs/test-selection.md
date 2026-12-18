@@ -138,12 +138,15 @@ and symbolic links, whose tracked targets are scanned on their own. Code, script
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
 names. A file a data glob matches is data in this way, unless it is code that is loaded by
-package or module rather than by its file name: a Go or TypeScript file, or a file in
-another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
+package or module rather than by its file name: a Go, TypeScript or JavaScript file, or a
+file in another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
 `.php` and the like). Such a file, for instance a loader beside its scenarios, is a reader of
-what it names as well as passing the change on. A Go file that Go never builds (under a
-`testdata` folder, or a name starting with `_` or `.`), a note, a snapshot or a script stays
-data. A Go test behind a build constraint is code: as a reader its selector runs whole.
+what it names as well as passing the change on. A Go file that Go never builds stays data:
+one under a `testdata` folder or a name starting with `_` or `.` inside the module, or one
+whose build constraint is `//go:build ignore`, as for a generator. So do a note, a snapshot
+and a shell or SQL script. A Go file behind any other build constraint is code: as a reader,
+since its graph does not hold it, its selector runs whole. In the job matrix every job runs,
+or, where a job's `paths` cover the file, that job and every job of its selector.
 A CI workflow is a reader even when a data glob matches it. In the job matrix, a changed data
 file that a graph holds, such as a loader or a file a Go package embeds, is placed through
 that graph even when nothing names it.
