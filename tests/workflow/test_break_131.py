@@ -988,3 +988,28 @@ def test_r4_a_claude_round_whose_start_could_not_be_kept_is_not_named_codex(
     assert code == 0
     told = pending.read_text() if pending.exists() else ""
     assert "Codex" not in told, told
+
+
+# Round 5: the conflict resolution's Codex reviewer under `review_program auto` (63400a4), the
+# hand-back prepared before routing, the shadow tick's measure, and the default setting's order.
+
+
+@pytest.mark.parametrize("claude_percent", [20, 95])
+@pytest.mark.parametrize("worker_program", ["claude", "codex"])
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r5_a_codex_conflict_reviewer_while_codex_is_tight_does_not_hang_on_claudes_usage(
+    workflow: Workflow, review_program: str, worker_program: str, claude_percent: int,
+) -> None:
+    """`conflict_review` names Codex for this small conflict, and Codex's usage is tight. Under
+    a worker program other than `auto`, `review_program claude` starts `codex-7` whatever
+    Claude's usage. `review_program auto` must not decide that Codex reviewer's start by
+    Claude's usage: it starts with Claude at 20%, so it starts with Claude at 95% too."""
+    _conflict_hand_back(workflow)
+    _config(workflow, review_program=review_program)
+    _claude(workflow, claude_percent)
+    _codex_tight(workflow)
+
+    done = workflow.run_script("tick", env=_env(worker_program))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), (review_program, claude_percent, done.stdout)
