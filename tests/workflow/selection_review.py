@@ -504,19 +504,72 @@ def test_a_tracked_symbolic_link_elsewhere_does_not_make_data_whole(tmp_path: Pa
 
 
 @needs_ts
-def test_a_stylesheet_import_is_an_edge_to_the_stylesheet(tmp_path: Path) -> None:
+def test_an_image_import_is_an_edge_to_the_image(tmp_path: Path) -> None:
     made = _browser_repo(tmp_path, {
-        "web/src/types.d.ts": 'declare module "*.css";\n',
-        "web/src/style.css": "body {}\n",
-        "web/src/reader.ts": 'import "./style.css";\nexport {value} from "@/value";\n',
+        "web/src/types.d.ts": 'declare module "*.png";\n',
+        "web/src/logo.png": "png\n",
+        "web/src/reader.ts": 'import logo from "./logo.png";\nexport const src = logo;\nexport {value} from "@/value";\n',
     })
     base = made.git("rev-parse", "HEAD")
     made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
     assert made.answer("ts", base)["tests"] == ["web/specs/page.spec.ts"]
     base = made.git("rev-parse", "HEAD")
-    made.commit({"web/src/style.css": "body { color: red }\n"})
+    made.commit({"web/src/logo.png": "png2\n"})
     answer = made.answer("ts", base)
     assert answer["tests"] == ["web/specs/reader.spec.ts"] and not answer["whole"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("asset", [("style.css", "body {}\n"), ("a.module.css", '@value primary from "./colors.css";\n'),
+                                   ("a.less", '@plugin "./plug.js";\n'), ("logo.svg", "<svg/>\n")],
+                         ids=["plain-css", "css-modules-value", "less-plugin", "svg"])
+def test_a_stylesheet_or_svg_import_runs_the_typescript_suite_whole(tmp_path: Path, asset: tuple) -> None:
+    """A stylesheet or an SVG can load other files in ways the graph does not read."""
+    name, text = asset
+    made = _browser_repo(tmp_path, {
+        "web/src/types.d.ts": 'declare module "*.css";\ndeclare module "*.less";\ndeclare module "*.svg";\n',
+        f"web/src/{name}": text,
+        "web/src/reader.ts": f'import "./{name}";\nexport {{value}} from "@/value";\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import could not be resolved"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("loader", [
+    'declare const module: any;\nexport const v = module["require"]("../src/value");\n',
+    'declare const require: any;\nexport const v = require("node:module")["createRequire"](__filename)("../src/value");\n',
+    'declare const require: any;\nexport const v = require("node:module")._load("../src/value", null);\n',
+    'export const v = eval("require")("../src/value");\n',
+    'export const v = new Function("return require")()("../src/value");\n',
+    'declare const require: any;\nconst {require: load} = {require};\nexport const v = load("../src/value");\n',
+    'export function f({require}: any) { return require("../src/value"); }\n',
+    'declare const createModule: any;\nconst require = createModule();\nexport const v = require("../src/value");\n',
+], ids=["element-require", "element-create-require", "module-load", "eval", "function", "shorthand",
+        "binding-parameter", "initialised-require"])
+def test_computed_require_forms_run_the_typescript_suite_whole(tmp_path: Path, loader: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": loader})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import is computed at runtime"], answer
+
+
+@needs_both
+def test_a_go_file_under_a_deeper_typescript_root_is_go_s_only(tmp_path: Path) -> None:
+    """TypeScript cannot import a Go file, so a deeper TypeScript root adds no claim on it."""
+    made = Repo(tmp_path, {**TS_FILES, "go.mod": "module example-app\n\ngo 1.21\n",
+                           "web/handler.go": "package web\nconst H = 1\n",
+                           "web/handler_test.go": 'package web\nimport "testing"\nfunc TestH(t *testing.T) { _ = H }\n'},
+                {"repository": "example-org/example-app", "go": {"module": "."},
+                 "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+                 "jobs": {"CI: go": {"go": ["./**"]}, "CI: browser": {"ts": ["web/specs/**"]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/handler.go": "package web\nconst H = 2\n"})
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"CI: go"}, plan
 
 
 # Round four, review three.

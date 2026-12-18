@@ -90,9 +90,9 @@ const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
 const declaration = /\.d\.[cm]?ts$/;
 const javascript = /\.[cm]?jsx?$/;
+const loaderNames = new Set(["require", "createRequire", "_load"]);
 const inertAssets = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp",
   ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm", ".wav", ".ogg", ".txt", ".csv"]);
-const styles = new Set([".css", ".scss", ".sass", ".less"]);
 // Test framework calls that load or replace a module named by their first argument.
 const frameworkLoaders = new Set(["requireActual", "importActual", "requireMock", "importMock", "mock",
   "doMock", "unmock", "dontMock", "createMockFromModule", "genMockFromModule", "unstable_mockModule"]);
@@ -201,12 +201,11 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
     if (!resolved && !isBuiltin(name)) {
       // A relative import of a tracked file the compiler does not resolve, such as a
       // stylesheet or an image, is an edge to that file.
-      // Only a file that cannot import anything in turn is a leaf: an image, a font, media,
-      // or a stylesheet with no @import, @use, @forward, composes or url().
+      // Only a file that cannot load anything in turn is a leaf: a raster image, a font,
+      // media or plain text. A stylesheet, an SVG or a component can load other files.
       const target = /^\.\.?\//.test(name) ? path.resolve(path.dirname(absolute), name) : null;
       const suffix = target === null ? "" : path.extname(target).toLowerCase();
-      if (target === null || !files.has(relative(target)) || !(inertAssets.has(suffix) ||
-          (styles.has(suffix) && !/@import|@use|@forward|composes\s*:|url\s*\(/i.test(checkedRead(target))))) {
+      if (target === null || !files.has(relative(target)) || !inertAssets.has(suffix)) {
         throw new Error("a TypeScript import could not be resolved");
       }
       add(target);
@@ -245,8 +244,11 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       (ts.isPropertyAccessExpression(parent) && parent.expression === self) ||
       ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent) ||
       (ts.isQualifiedName(parent) && parent.left === node) ||
+      // A declared name only: a parameter, a destructured binding or an initialised variable
+      // named require can hold any loader.
       (parent.name === node && !ts.isShorthandPropertyAssignment(parent) &&
-       !ts.isPropertyAccessExpression(parent) && !ts.isPropertyAccessChain?.(parent));
+       !ts.isPropertyAccessExpression(parent) && !ts.isBindingElement(parent) && !ts.isParameter(parent) &&
+       !(ts.isVariableDeclaration(parent) && parent.initializer));
   }
   function moduleUrl(node) {
     const base = node && bare(node);
@@ -277,6 +279,9 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
         resolve(undefined);
       } else if (object && (named(object, "jest") || named(object, "vi")) && frameworkLoaders.has(member.name.text)) {
         resolve(node.arguments[0]);
+      } else if (named(callee, "eval") || named(callee, "Function")) {
+        // Code built at run time can load anything.
+        resolve(undefined);
       } else if (named(callee, "createRequire") || (member && member.name.text === "createRequire")) {
         // A require of its own, which the graph cannot follow.
         resolve(undefined);
@@ -286,8 +291,16 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       resolve(undefined);
     } else if (named(node, "require") && !boundRequire(node)) {
       resolve(undefined);
-    } else if (named(node, "createRequire")) {
-      // Imported, aliased or read from the module object, it makes a require of its own.
+    } else if (named(node, "createRequire") || named(node, "_load")) {
+      // Imported, aliased or read from the module object, each loads modules of its own.
+      resolve(undefined);
+    } else if (ts.isElementAccessExpression(node) && (!ts.isStringLiteralLike(node.argumentExpression) ||
+               loaderNames.has(node.argumentExpression.text)) &&
+               (named(bare(node.expression), "require") || named(bare(node.expression), "module") ||
+                (ts.isStringLiteralLike(node.argumentExpression) && loaderNames.has(node.argumentExpression.text)))) {
+      // module["require"], require[name] and the like.
+      resolve(undefined);
+    } else if (ts.isNewExpression(node) && named(bare(node.expression), "Function")) {
       resolve(undefined);
     } else if (ts.isPropertyAccessExpression(node) && (named(node.expression, "exports") ||
                (named(node.expression, "module") && node.name.text === "exports"))) {

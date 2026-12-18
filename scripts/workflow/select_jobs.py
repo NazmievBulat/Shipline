@@ -133,9 +133,11 @@ class Selection:
         if not owned:
             return language | depth.keys()
         # A nearer tree of another selector, such as the Go module under roots of `.`, claims
-        # the file as well.
+        # the file as well, when that selector can load it: Go can embed any file, while
+        # TypeScript cannot import a Go file.
         nearest = max(depth[kind] for kind in owned)
-        return owned | {kind for kind, level in depth.items() if level > nearest}
+        return owned | {kind for kind, level in depth.items()
+                        if level > nearest and not (kind == "ts" and "go" in language)}
 
     def impact(self, kind: str, path: str, sources: set[str], *,
                unclaimed: bool = True) -> tuple[set[str] | None, str | None]:
