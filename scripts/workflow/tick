@@ -28,7 +28,9 @@
 #      reviewer. A reviewer that restored draft and said "review sent back" hands back to a
 #      worker. A reviewed stack head waits for its base without repeated reviews. Starts go
 #      by priority (`priority.jq`), then the older ticket; one that waits for memory keeps
-#      the ones after it waiting too.
+#      the local ones after it waiting too, and a local Claude start that waits on load keeps
+#      the later local Claude starts waiting before their worktrees are made. Codex starts go
+#      on after a load wait, and cloud starts after either.
 #   7. A reviewer marked as waiting for checks is woken once per head when all checks finish,
 #      even before publishing its round. Without a wait note, an idle reviewer needs a round
 #      it published on the head or an earlier commit of it. Owner questions are left alone

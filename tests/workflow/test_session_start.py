@@ -1428,8 +1428,14 @@ def _session_commands(text: str) -> set[str]:
     end = next(index for index in range(start, len(lines)) if lines[index] == "esac")
     commands: set[str] = set()
     for line in lines[start + 1:end]:
-        if re.fullmatch(r"  [a-z][a-z |-]*\)", line):
-            commands.update(word.strip() for word in line.strip()[:-1].split("|"))
+        # Every arm at the case's own depth names commands, or is the catch-all.
+        if not line.startswith("  ") or line.startswith("   ") or line.lstrip().startswith(("#", ";;")):
+            continue
+        arm = line.strip()
+        if arm.startswith("*)"):
+            continue
+        assert re.fullmatch(r"[a-z][a-z-]*( \| [a-z][a-z-]*)*\)", arm), arm
+        commands.update(word.strip() for word in arm[:-1].split("|"))
     return commands
 
 
@@ -1440,6 +1446,6 @@ def test_every_session_command_is_in_the_usage_and_the_header() -> None:
     usage = text.split("usage: session ", 1)[1].split("\nEOF\n", 1)[0]
     header = text.split("\n\n", 1)[0]
     for command in sorted(commands):
-        named = re.compile(rf"session (?:[a-z-]+\|)*{re.escape(command)}\b")
+        named = re.compile(rf"session (?:[a-z-]+\|)*{re.escape(command)}(?=[\s|<\[]|$)", re.M)
         assert named.search("session " + usage), f"usage does not name {command}"
         assert named.search(header), f"the header does not name {command}"
