@@ -724,6 +724,41 @@ def test_a_dependency_under_the_files_heading_is_skipped(workflow: Workflow, cac
     assert (notes / "files-7").read_text() == "web\n"
 
 
+def test_a_heading_record_is_reused_within_one_pick(workflow: Workflow) -> None:
+    """A second look at a fetched ticket keeps its heading files without reading the diff again."""
+    body = "## Files\nweb\n\nAfter #9\n"
+    program = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(workflow.script.parent)!r})\n"
+        "from pathlib import Path\n"
+        "import ticket_starts\n"
+        f"files = ticket_starts.Files(Path({str(workflow.repo)!r}))\n"
+        "calls = []\n"
+        "def diff(number):\n"
+        "    calls.append(number)\n"
+        "    if len(calls) > 1:\n"
+        "        raise OSError('the diff was read again')\n"
+        "    return []\n"
+        "files.diff = diff\n"
+        f"pull = {{'number': 7, 'headRefOid': 'head', 'body': {body!r}}}\n"
+        "print(files.of(pull, {'7'}), files.of(pull, {'7'}), len(calls))\n"
+    )
+    _notes(workflow)
+
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", program],
+        cwd=workflow.repo,
+        env=workflow.env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "['web'] ['web'] 1\n"
+
+
 def test_the_model_is_asked_once_per_ticket_until_the_description_changes(
     workflow: Workflow,
 ) -> None:

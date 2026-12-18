@@ -375,7 +375,11 @@ class Files:
         kept = self.kept(number)
         if kept and kept[1][-1] == head:
             kind = kept[1][0]
-            if kind == "diff" or (kind == "description" and kept[1][1] == digest(body)):
+            if kind == "diff" or (
+                kept[1][1] == digest(body)
+                # Older heading records may have read an After line as a file.
+                and (kind != "heading" or kept[0] == heading_files(body))
+            ):
                 return kept[0]
         if number in fetched:
             try:
@@ -396,11 +400,7 @@ class Files:
             # shares with a draft.
             return None
         if paths := heading_files(body):
-            # Older heading records may have treated an After line as a file.
-            source = ["heading", digest(body), seen]
-            if kept == (paths, source):
-                return paths
-            return self.keep(number, paths, *source)
+            return self.keep(number, paths, "heading", digest(body), seen)
         if kept and kept[1][0] == "description" and kept[1][1] == digest(body):
             return self.keep(number, kept[0], "description", digest(body), seen)
         if self.model_calls <= 0 or number in self.asked or self.asked_lately(number, body):
