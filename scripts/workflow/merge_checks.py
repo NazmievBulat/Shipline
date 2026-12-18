@@ -199,6 +199,9 @@ def matrix_unproven(
         if len(counts) != 1:
             continue
         count = counts.pop()
+        # The count comes from a row's name: check the row count before naming every row.
+        if len(rows) != max(count, 1):
+            continue
         whole = {job} if count == 0 else {f"{job} ({index} of {count})" for index in range(1, count + 1)}
         if rows.keys() == whole and all(
             len(row) == 1 and row[0].get("status") == "completed" and row[0].get("conclusion") == "success"

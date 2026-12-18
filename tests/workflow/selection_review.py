@@ -953,6 +953,13 @@ LOADER_NARROW = [
     ("settimeout-function", 'export const t = setTimeout(() => 1, 0);\n'),
     ("fire-event-window", 'declare const fireEvent: any;\nfireEvent.scroll(window, {target: {scrollY: 100}});\nexport const x = 1;\n'),
     ("fetch-mock", 'declare const fetchMock: any;\nfetchMock.mock("/api", 200);\nexport const x = 1;\n'),
+    ("calendar-default-view", 'declare const props: {defaultView: string};\nexport const view = props.defaultView;\nconst options: any = {};\noptions.defaultView = "timeGridWeek";\n'),
+    ("import-top", 'import {value as top} from "../src/value";\nexport const p = {placement: top};\n'),
+    ("import-parent-default", 'import parent from "../src/value";\nexport const p = parent;\n'),
+    ("define-property-in-callback", 'declare const beforeEach: any;\nbeforeEach(() => Object.defineProperty(window, "innerWidth", {value: 500, writable: true}));\nexport const x = 1;\n'),
+    ("define-property-computed-key", 'const m: Record<string, number> = {a: 1};\nObject.entries(m).forEach(([key, value]) => { Object.defineProperty(window, key, {value}); });\nexport const x = 1;\n'),
+    ("define-properties", 'Object.defineProperties(window, {innerWidth: {value: 500}});\nexport const x = 1;\n'),
+    ("prototype-clone", 'export function Foo(this: any) {}\nFoo.prototype.clone = function (this: any) { return new this.constructor(); };\n'),
 ]
 
 
@@ -1171,3 +1178,44 @@ def test_a_module_that_vendors_its_dependencies_is_read_from_the_vendor_folder(t
     made.commit({"server/shared/shared.go": "package shared\nconst S = 3\n"})
     answer = made.answer("go", base)
     assert not answer["whole"] and "./user" in answer["tests"], answer
+
+
+# Round four, the regression review of the whole-diff fixes.
+
+@needs_go
+@pytest.mark.parametrize("namer, text, changed", [
+    (".github/workflows/ci.yml",
+     "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./scripts/check.sh\n",
+     "scripts/check.sh"),
+    ("Makefile", "check:\n\t./scripts/check.sh\n", "scripts/check.sh"),
+    ("mkdocs.yml", "site_name: x\nnav:\n  - guide.md\n", "scripts/guide.md"),
+], ids=["ci-config", "makefile", "mkdocs"])
+def test_a_loose_file_named_by_a_file_no_job_runs_keeps_its_path_jobs(
+        tmp_path: Path, namer: str, text: str, changed: str) -> None:
+    made = Repo(tmp_path, {**GO_FILES, changed: "x\n", namer: text}, _go_config(**{
+        "CI: server tests": {"go": ["./**"]}, "CI: scripts": {"paths": ["scripts/**"]}}))
+    base = made.git("rev-parse", "HEAD")
+    made.commit({changed: "y\n"})
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"CI: scripts"}, plan
+
+
+@needs_go
+def test_a_loose_file_its_path_jobs_miss_runs_the_whole_matrix_whoever_names_it(tmp_path: Path) -> None:
+    files = {**GO_FILES, "config/settings.yaml": "a: 1\n",
+             "image/Dockerfile": "FROM scratch\nCOPY config/settings.yaml /app/settings.yaml\n"}
+    made = Repo(tmp_path, files, _go_config(**{
+        "CI: server tests": {"go": ["./**"]},
+        "CI: image": {"paths": ["image/**"], "image": "example-app"}}))
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"config/settings.yaml": "a: 2\n"})
+    assert made.answer("jobs", base)["whole"]
+
+
+def test_the_gate_answers_at_once_for_a_huge_shard_count(tmp_path: Path) -> None:
+    config = _go_config(**{"CI: server tests": {"shards": [{"go": ["./leaf/**"]}, {"go": ["./**"]}]}})
+    made = Repo(tmp_path, GO_FILES, config)
+    __import__("time").perf_counter()
+    started = __import__("time").perf_counter()
+    answer = _gate(made, [("CI: server tests (1 of 999999999999)", "success")])
+    assert answer and __import__("time").perf_counter() - started < 5, answer

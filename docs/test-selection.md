@@ -94,19 +94,20 @@ So do loaders the graph cannot follow:
   interface that names one, and a JSX component of the same name. A method of the same name
   on another object, such as `redis.eval` or `this._load`, is not the loader;
 - the global object (`globalThis`, `window`, `self`, `global`, `top`, `parent`, `frames`,
-  `opener`, the `defaultView` of any document, `this` outside every function), `module`, `jest`
-  and `vi` read by a computed key or a key that names a loader, or kept, passed or aliased as
-  a whole value. A spy (`spyOn`, `replaceProperty`) on a key that names no loader, an
-  `Object.defineProperty` or `Object.assign` whose result is dropped, and a test event
-  (`fireEvent`, `fromEvent`) are safe. A variable a scope around the use declares, such as
-  `const self = this`, is its own, and a property, attribute or `declare global` of the same
-  name is not the global object;
+  `opener`, `document.defaultView`, `this` outside every function), `module`, `jest` and `vi`
+  read by a computed key or a key that names a loader, or kept, passed or aliased as a whole
+  value. A spy (`spyOn`, `replaceProperty`) on a key that names no loader, an
+  `Object.defineProperty`, `Object.defineProperties` or `Object.assign` whose result is dropped
+  or returned from a callback, and a test event (`fireEvent`, `fromEvent`) are safe. A variable
+  or import a scope around the use declares, such as `const self = this`, is its own (an import
+  of `jest` or `vi` names the framework), and a property, attribute or `declare global` of the
+  same name is not the global object;
 - a Jest or Vitest loader read as a value, as in `const {requireActual} = jest`;
 - a loader or a host object imported or exported under another name, as in
   `import {Worker as W}` or `import e = globalThis.eval`;
 - a constructor reached from a value, as in `(() => 0).constructor` or
-  `const {constructor: F} = f`, other than `this.constructor` in a class, its `name` or a
-  comparison with it;
+  `const {constructor: F} = f`, other than `this.constructor` inside a function or class, its
+  `name` or a comparison with it;
 - an import of `module`, `vm`, `child_process` or `cluster`, which run a file or code by a
   path or text the graph cannot follow, and the same through `process.getBuiltinModule`. A
   framework mock of one runs nothing and is safe;
@@ -169,8 +170,10 @@ keep their own TypeScript files.
 
 In the job matrix, every reader must reach a job, as it would if it changed alone, or the
 whole matrix runs. A changed file that is not data and that no selector claims, such as a
-migration outside every module and root, is scanned for readers by name in the job matrix as
-data is: each reader must reach a job as well, besides the jobs whose `paths` match the file. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+migration outside every module and root, runs the jobs whose `paths` match it, or the whole
+matrix if none do. In the job matrix it is also scanned for readers by name, as data is, and
+the jobs its readers reach run as well. Those readers only add jobs; a reader that is CI
+configuration adds none. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
 runs that selector's jobs, as it runs its suite whole.
 

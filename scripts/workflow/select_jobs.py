@@ -85,8 +85,8 @@ class Selection:
     @cached_property
     def loose_readers(self) -> dict[str, set[str]]:
         """Readers, found by name as for data, of changed files that are not data and that no
-        selector claims. The job matrix places such a file through its readers as well as its
-        `paths`; a suite runs whole for it."""
+        selector claims. In the job matrix their jobs run besides the file's own `paths` jobs; a
+        suite runs whole for such a file."""
         config = self.config.data or {}
         data = select_data.data_paths(self.changed, config)
         loose = {path for path in self.changed - data if not self.claims(path)}
@@ -310,10 +310,6 @@ class Selection:
                 readers = self.data_readers.get(path)
                 if readers is not None and not readers:
                     return full(f"unmapped data input: {path}")
-                if readers is None:
-                    # A file outside every tree that is not data, such as a migration a Go test
-                    # reads, reaches the jobs of its readers as data does, besides its paths.
-                    readers = self.loose_readers.get(path) or None
                 # A reader that is selection or CI configuration, or a schema, runs the whole
                 # matrix, as it would if it changed alone.
                 for reader in sorted((readers or set()) - {path}):
@@ -329,6 +325,14 @@ class Selection:
                     if not reached:
                         return full(f"change reaches no configured job: {reader} reads {path}")
                     direct |= reached
+                # A file outside every tree that is not data, such as a migration a Go test
+                # reads, also reaches the jobs of the readers that name it. They only add jobs:
+                # its own paths still decide whether it reaches any, and a reader that is CI
+                # configuration, or that reaches no job, such as a Makefile, adds none.
+                if readers is None:
+                    for reader in sorted(self.loose_readers.get(path, set()) - {path}):
+                        if not self.whole_for("data", reader):
+                            direct |= self._direct(parts, kinds, reader, {reader})
                 selected.update(direct)
             order = TopologicalSorter()
             by_job: dict[str, list[JobPart]] = {}

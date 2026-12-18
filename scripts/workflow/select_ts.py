@@ -488,14 +488,6 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       ((operator === kind.InstanceOfKeyword || operator === kind.InKeyword) && parent.right === self) ||
       (operator === kind.AmpersandAmpersandToken && parent.left === self);
   }
-  // `this` in a class's method, constructor, accessor or field is an instance of it.
-  function classThis(node) {
-    for (let parent = node.parent; parent; parent = parent.parent) {
-      if (ts.isClassLike(parent)) return true;
-      if (ts.isFunctionLike(parent) && !ts.isArrowFunction(parent)) return Boolean(parent.parent && ts.isClassLike(parent.parent));
-    }
-    return false;
-  }
   // `this` outside every function and class is the global object, or the module's exports.
   function topLevelThis(node) {
     for (let parent = node.parent; parent; parent = parent.parent) {
@@ -532,6 +524,20 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       }
     }
     const body = ts.isSourceFile(scope) ? scope : ts.isFunctionLike(scope) ? scope.body : null;
+    if (ts.isSourceFile(scope) || ts.isModuleBlock(scope)) {
+      // An import binds its name too, except jest and vi, which name the framework.
+      for (const statement of scope.statements) {
+        const clause = ts.isImportDeclaration(statement) ? statement.importClause : null;
+        const bound = [];
+        if (clause?.name) bound.push(clause.name);
+        if (clause?.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) bound.push(clause.namedBindings.name);
+          else for (const element of clause.namedBindings.elements) bound.push(element.name);
+        }
+        if (ts.isImportEqualsDeclaration(statement)) bound.push(statement.name);
+        for (const name of bound) if (name.text !== "jest" && name.text !== "vi") names.add(name.text);
+      }
+    }
     if (ts.isFunctionLike(scope)) {
       for (const parameter of scope.parameters || []) bindingNames(parameter.name, names);
       if ((ts.isFunctionExpression(scope) || ts.isClassExpression(scope)) && scope.name) names.add(scope.name.text);
@@ -579,14 +585,20 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
   function host(node) {
     return hostNames.has(node.text) && reference(node) && !boundLocally(node);
   }
+  // document.defaultView, el.ownerDocument.defaultView: the window of a document.
+  function documentView(node) {
+    if (!ts.isPropertyAccessExpression(node) || node.name.text !== "defaultView") return false;
+    const object = bare(node.expression);
+    return (named(object, "document") && !boundLocally(object)) ||
+      (ts.isPropertyAccessExpression(object) && ["document", "ownerDocument"].includes(object.name.text));
+  }
   // The global object under any of its names, or a test framework object.
   function hostObject(node) {
     node = bare(node);
     if (ts.isIdentifier(node)) return host(node);
     if (node.kind === ts.SyntaxKind.ThisKeyword) return topLevelThis(node);
-    // document.defaultView, el.ownerDocument.defaultView: a window, whatever holds it.
-    return ts.isPropertyAccessExpression(node) && (node.name.text === "defaultView" ||
-      (hostMembers.has(node.name.text) && hostObject(node.expression)));
+    return ts.isPropertyAccessExpression(node) && ((hostMembers.has(node.name.text) && hostObject(node.expression)) ||
+      documentView(node));
   }
   // Calls that take a host object only to change, watch or dispatch on one of its properties:
   // a spy or a property definition on a key that names no loader, whose result, for the
@@ -598,11 +610,20 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
     const object = bare(callee.expression);
     if (named(object, "fireEvent")) return true;
     const key = call.arguments[1];
-    const safeKey = key && ts.isStringLiteralLike(key) && !loaderKey(key.text);
-    if (named(object, "Object") && callee.name.text === "assign") return tested(call);
-    if (named(object, "Object") && callee.name.text === "defineProperty") return safeKey && tested(call);
+    // Object.assign and Object.defineProperty return their target: safe when the result is
+    // dropped, or handed back from a callback, as in beforeEach(() => Object.defineProperty(…)).
+    if (named(object, "Object") && ["assign", "defineProperty", "defineProperties"].includes(callee.name.text)) {
+      return tested(call) || callbackResult(call);
+    }
     return (named(object, "jest") || named(object, "vi")) && ["spyOn", "replaceProperty"].includes(callee.name.text) &&
-      safeKey;
+      key && ts.isStringLiteralLike(key) && !loaderKey(key.text);
+  }
+  // The result of an arrow's expression body, where that arrow is passed to a call.
+  function callbackResult(call) {
+    const [self, parent] = outer(call);
+    if (!ts.isArrowFunction(parent) || parent.body !== self) return false;
+    const [arrow, use] = outer(parent);
+    return ts.isCallExpression(use) && use.arguments.includes(arrow);
   }
   // A key that reaches a loader, another name of the global object, or a constructor.
   function loaderKey(key) {
@@ -635,7 +656,7 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
   // own this.constructor, its name and a comparison with it are safe.
   function guardConstructor(node) {
     const object = bare(node.expression);
-    if (object.kind === ts.SyntaxKind.ThisKeyword && classThis(object)) return;
+    if (object.kind === ts.SyntaxKind.ThisKeyword && !topLevelThis(object)) return;
     const [self, parent] = outer(node);
     if ((ts.isPropertyAccessExpression(parent) && parent.expression === self && parent.name.text === "name") ||
         tested(self)) {
@@ -751,8 +772,7 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       resolve(undefined);
     } else if ((ts.isIdentifier(node) && host(node)) ||
                (node.kind === ts.SyntaxKind.ThisKeyword && topLevelThis(node)) ||
-               (ts.isPropertyAccessExpression(node) && (hostMembers.has(node.name.text) || node.name.text === "defaultView") &&
-                hostObject(node))) {
+               (ts.isPropertyAccessExpression(node) && hostObject(node))) {
       guardHost(node);
     } else if ((ts.isPropertyAccessExpression(node) && node.name.text === "constructor") ||
                (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) &&
