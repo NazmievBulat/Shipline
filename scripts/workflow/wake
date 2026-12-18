@@ -876,7 +876,8 @@ read_idle_holding() {
   holding_lines=()
   holding_at=0
   groups=$(jq -r '[.[] | strings |
-      capture("^(?<ticket>[0-9]+) waits: shares .+ with (?<holder>[0-9]+)$")?] |
+      capture("^(?<ticket>[0-9]+) waits: shares .+ with (?<holders>[0-9]+(, [0-9]+)*)$")? |
+      .ticket as $ticket | (.holders | split(", ")[]) as $holder | {$ticket, $holder}] |
     group_by(.holder) | sort_by(.[0].holder | tonumber) | .[] |
     "\(.[0].holder)\t\(map(.ticket) | unique | sort_by(tonumber) | join(", "))"' \
     "$main/$SHIPLINE_STATE_FOLDER/start-status.json" 2>/dev/null) || return 0
