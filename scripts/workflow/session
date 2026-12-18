@@ -1426,7 +1426,7 @@ cmd_start_hunt() {
     rmdir "$report" 2>/dev/null || true
     exit 1
   fi
-  if [[ $(<"$worktree/$SHIPLINE_STATE_FOLDER/hunt-settings.json") != '{}' ]]; then
+  if [[ $(cat -- "$worktree/$SHIPLINE_STATE_FOLDER/hunt-settings.json" 2>/dev/null) != '{}' ]]; then
     [[ $prompt == *. ]] || prompt+=.
     prompt+=" Keep the settings already recorded at the top of report.md when writing the report."
   fi
@@ -2224,7 +2224,7 @@ answer_checks() {
   [[ ! -e $notes.codex ]] || die "$name is a Codex worker; its bridge relays"
   [[ ! -e $notes.interaction-blocked ]] || die "$name is waiting on a prompt for the owner"
   # The owner may have answered since the tick read the notes: that is no failure.
-  if ! [[ -e $notes.idle && -r $notes.asking && $(<"$notes.asking") == "$asked" ]] ||
+  if ! [[ -e $notes.idle && -r $notes.asking && $(cat -- "$notes.asking" 2>/dev/null) == "$asked" ]] ||
     ! reply=$(jq -er --arg asked "$asked" \
       'select(.asked == $asked and .owner_only == "no") | .reply | strings' "$notes.question" 2>/dev/null); then
     echo "$name no longer asks that question; nothing was typed into it" >&2
@@ -2234,7 +2234,7 @@ answer_checks() {
   read_prompt_box
   # Only this reply, typed by an earlier tick and not sent, is sent from the box: another message
   # of the tick's left there would go in its place.
-  if [[ -n $typed ]] && ! { [[ -r $notes.typed && $(<"$notes.typed") == "$reply" ]] && holds_own_text "$name"; }; then
+  if [[ -n $typed ]] && ! { [[ -r $notes.typed && $(cat -- "$notes.typed" 2>/dev/null) == "$reply" ]] && holds_own_text "$name"; }; then
     echo "$name has text in its box that was not sent; nothing was typed into it" >&2
     exit 3
   fi
