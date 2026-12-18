@@ -1381,6 +1381,30 @@ def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(
     assert not hand_back.exists()
 
 
+@pytest.mark.parametrize("held", ["tight", "local starts held"])
+def test_review_program_claude_holds_a_review_before_reading_the_pull_request(
+    workflow: Workflow, held: str,
+) -> None:
+    """Under the default `review_program claude`, a review that waits, for Claude's usage or for
+    held local starts, spends no read of its pull request, as before."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    if held == "tight":
+        workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    else:
+        # A draft's start ahead of it waits for memory, which holds the later local starts.
+        env["WORKFLOW_WORKER_PROGRAM"] = "claude"
+        workflow.add_pull_request(6)
+        workflow.pressure_file.write_text("some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    # A start deferred for memory fails the tick, as on main.
+    assert done.returncode == (0 if held == "tight" else 1), done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert not [call for call in workflow.calls("gh pr view 7")], workflow.calls("gh pr view")
+
+
 def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) -> None:
     workflow.add_pull_request(7, draft=False)
     env = {**_auto(workflow), "WORKFLOW_WORKER_PROGRAM": "claude"}
