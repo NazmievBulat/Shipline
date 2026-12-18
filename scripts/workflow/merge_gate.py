@@ -197,6 +197,7 @@ from merge_github import (
     short_of_memory,
     workflow_runs,
 )
+from merge_checks import record_green as _record_green
 from merge_checks import (
     _PART,
     _cancel_entry,
@@ -225,7 +226,6 @@ from merge_checks import (
     own_checks,
     proves_advisory_fix,
     proves_main_fix,
-    record_green,
     rerun_lost,
     server_tests_selected,
     strict_jobs,
@@ -287,6 +287,7 @@ from merge_images import (
     path_filter,
     pull_request_paths,
 )
+from merge_squash import squash_proof as _squash_proof
 from merge_squash import (
     _batch_squash,
     _merge_tree,
@@ -295,7 +296,6 @@ from merge_squash import (
     commit_list,
     squash_attempt,
     squash_body,
-    squash_proof,
 )
 from merge_scratch import (
     Prefix,
@@ -347,6 +347,84 @@ from merge_train import (
     ready,
     train_status,
 )
+
+from ci_proof import shard_detail
+
+# A matrix holds at most this many jobs: a sampled check naming more shards is not believed.
+MOST_SHARDS = 256
+
+
+def _sampled_shard(name: str) -> tuple[str, int, int] | None:
+    """The job, shard and total of a sampled check's name, as CI planned only some shards."""
+    suffix = workflow_config.SAMPLED_SHARD_SUFFIX.search(name)
+    if suffix is None:
+        return None
+    number, total = map(int, re.findall(r"[0-9]+", suffix[0]))
+    return name[:suffix.start()], number, total
+
+
+def squash_proof(
+    base: str,
+    tree: str,
+    evidence: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]],
+) -> str:
+    """The squash's `Workflow-Proof` line, each source naming the sampled shards that passed in
+    it (`"sampled": ["CI: sweeps: shard 4 of 9"]`). A sampled check is never one of its `jobs`."""
+    line = _squash_proof(base, tree, evidence)
+    if RECEIPT is None or not line.startswith(RECEIPT):
+        return line
+    proof = json.loads(line.removeprefix(RECEIPT))
+    for key, (run, parts) in evidence.items():
+        found: dict[tuple[str, int], set[int]] = {}
+        for job in parts:
+            sampled = _sampled_shard(job.get("name", ""))
+            if sampled and job.get("conclusion") == "success" and 1 <= sampled[1] <= sampled[2]:
+                found.setdefault((sampled[0], sampled[2]), set()).add(sampled[1])
+        if not found:
+            continue
+        for source in proof["sources"]:
+            if (source["workflow"], source["run"]) == (key.split("_", 1)[0], run["id"]):
+                source["sampled"] = [
+                    f"{job}: {shard_detail(numbers, total)}"
+                    for (job, total), numbers in sorted(found.items())
+                ]
+    return RECEIPT + json.dumps(proof, separators=(",", ":"))
+
+
+def record_green(
+    folder: Path,
+    base: str,
+    tree: str,
+    ci: dict[str, Any],
+    ci_jobs: list[dict[str, Any]],
+    images: list[dict[str, Any]],
+    image_jobs: list[dict[str, Any]],
+) -> None:
+    """Main's receipt of the tree it inherits. A sampled check passed some shards only: main's
+    whole check stays unproven there, so main waits for its own run of every shard and never
+    cancels that run as inherited."""
+    _record_green(folder, base, tree, ci, _whole_unproven(ci_jobs), images, image_jobs)
+
+
+def _whole_unproven(ci_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    whole: dict[str, None] = {}
+    sampled: list[dict[str, Any]] = []
+    kept = []
+    for job in ci_jobs:
+        found = _sampled_shard(job.get("name", ""))
+        if found is None:
+            kept.append(job)
+        elif found[2] > MOST_SHARDS:
+            sampled.append({"name": found[0]})
+        else:
+            job_name, _, total = found
+            whole.update(dict.fromkeys(f"{job_name} ({n} of {total})" for n in range(1, total + 1)))
+    # Named as main's run names them: its parts one check where it groups them.
+    sampled += checks([{"name": name, "status": "queued", "conclusion": None} for name in whole])
+    names = {job["name"] for job in sampled}
+    return [job for job in kept if job["name"] not in names] + [
+        {**job, "status": "completed", "conclusion": "sampled"} for job in sampled
+    ]
 
 
 def __getattr__(name: str) -> Any:

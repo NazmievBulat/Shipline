@@ -58,7 +58,7 @@ import re
 import subprocess
 from contextlib import chdir
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -142,6 +142,13 @@ def notes(suites: dict[str, str]) -> list[str]:
         notice(titles.files_tested, _git("rev-parse", "HEAD^{tree}")),
         *(notice(getattr(titles, suite), state) for suite, state in suites.items()),
     ]
+
+
+def shard_detail(numbers: Iterable[int], total: int) -> str:
+    """The shards of a job that ran, as the notes and the gate's proof word them."""
+    ordered = sorted(numbers)
+    label = "shard" if len(ordered) == 1 else "shards"
+    return f"{label} {', '.join(map(str, ordered))} of {total}"
 
 
 def _suite_jobs(config: workflow_config.Config) -> dict[str, str]:
@@ -422,8 +429,7 @@ def _shard_notes(
                 or not all(type(number) is int and 1 <= number <= total for number in numbers)
                 or len(numbers) != len(set(numbers))):
             parser.error("--shards needs distinct shard numbers from 1 to TOTAL")
-        label = "shard" if len(numbers) == 1 else "shards"
-        detail = f"{label} {', '.join(map(str, sorted(numbers)))} of {total}"
+        detail = shard_detail(numbers, total)
         details.append(notice(SHARDS_TESTED, f"{job}: {detail}"))
         if suite := suite_jobs.get(job):
             if suites.get(suite) == "none":

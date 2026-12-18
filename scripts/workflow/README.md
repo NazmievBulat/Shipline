@@ -419,15 +419,15 @@ shard numbers, and `sampled`, a JSON boolean. Use `shards` as the matrix's shard
 the original total to the test command. Name a sampled check `CI: sweeps (sampled shard 4 of 9)`.
 For a full run, use the ordinary `CI: sweeps (4 of 9)` names. Keep the CI result check for
 branch protection so it can report the result of whichever shards the planner scheduled.
-Main's `ci_proof.py inherited` leaves configured sampled jobs for main to run. If the gate
-cancels redundant main CI runs, give it a check that is skipped on the PR and on its scratch
-run, and that passes on main only after the sweep passes. The gate waits for that check on
-main and leaves the run active while the sweep is in progress.
+Main's `ci_proof.py inherited` leaves configured sampled jobs for main to run. The gate's
+receipt for main lists a sampled check's whole job as unproven, so main waits for its own run
+of every shard, and the gate never cancels that run as inherited.
 
 In the planner's `ci_proof.py notes` call, pass the same shard output, for example
 `--shards 'CI: sweeps' 9 "$SHARDS"`. The proof annotation says which shards were planned,
 for example `CI: sweeps: shard 4 of 9`. The gate checks the completed jobs for whole-run
-proof. If the job is the configured server suite, keep its usual `--whole server_tests`
+proof. Its squash's `Workflow-Proof` line names the sampled shards that passed in each
+source run, as `"sampled": ["CI: sweeps: shard 4 of 9"]`, and never lists them as `jobs`. If the job is the configured server suite, keep its usual `--whole server_tests`
 argument when all tests in the planned shards are selected. The notes downgrade that claim
 when the shard plan is partial, so the gate asks for the whole suite before merging.
 

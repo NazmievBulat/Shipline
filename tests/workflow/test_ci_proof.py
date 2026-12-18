@@ -170,11 +170,37 @@ def test_shard_notes_and_job_names_do_not_give_the_gate_false_whole_proof(
         parts = g.checks(raw)
         receipt = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": (run, parts)}))
         print(json.dumps([g.verdict(run, parts)[0], g.server_tests_selected(parts),
-                          g.whole_server_tests(run, parts, merge), receipt["sources"][0]["jobs"]]))
+                          g.whole_server_tests(run, parts, merge), receipt["sources"][0]["jobs"],
+                          receipt["sources"][0].get("sampled")]))
     """, json.dumps([merge, notes, numbers, whole]))
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == [
         "green", not whole, whole, ["CI result", "CI: what to run"] + (["sweeps"] if whole else []),
+        None if whole else [f"sweeps: {detail}"],
+    ]
+
+
+def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI result", **ok},
+            {"name": "CI: sweeps (sampled shard 4 of 9)", **ok},
+            {"name": "CI: sweeps (sampled shard 7 of 9)", **ok},
+            {"name": "fuzz (sampled shard 2 of 3)", **ok},
+            {"name": "CI: huge (sampled shard 1 of 999999999)", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [
+        ["CI result", "success"],
+        ["CI: huge", "sampled"],
+        ["CI: sweeps", "sampled"],
+        ["fuzz (1 of 3)", "sampled"],
+        ["fuzz (2 of 3)", "sampled"],
+        ["fuzz (3 of 3)", "sampled"],
     ]
 
 
