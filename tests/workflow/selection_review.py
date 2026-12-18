@@ -1380,14 +1380,32 @@ def test_go_ignores_only_names_inside_the_module(tmp_path: Path) -> None:
 
 
 @needs_go
-def test_a_go_generator_go_never_builds_stays_data(tmp_path: Path) -> None:
+@pytest.mark.parametrize("header", ["//go:build ignore\n\n", "/*\n//go:build ignore\n*/\n\n"])
+def test_a_go_file_beside_the_data_is_a_reader_whatever_its_header_says(tmp_path: Path, header: str) -> None:
+    """A generator behind `//go:build ignore` is never built, but a header Go reads otherwise is:
+    Shipline does not parse headers, so either one is a reader and Go runs whole."""
     files = {**GO_FILES, "server/scenarios/a.json": "{}\n",
-             "server/scenarios/gen.go": '//go:build ignore\n\npackage main\nconst F = "a.json"\n',
+             "server/scenarios/gen.go": header + 'package scenarios\nconst F = "a.json"\n',
              "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "a.json"\n'}
     made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS), "data": {"paths": ["server/scenarios/**"]}})
     base = made.git("rev-parse", "HEAD")
     made.commit({"server/scenarios/a.json": '{"a":1}\n'})
     answer = made.answer("go", base)
-    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+    assert answer["whole"] or "./scenarios" in answer["tests"], answer
+
+
+@needs_go
+@pytest.mark.parametrize("folder", ["_u", "testdata/u"])
+def test_a_package_go_would_skip_is_a_reader_once_imported(tmp_path: Path, folder: str) -> None:
+    files = {**GO_FILES, "fixtures/a.json": "{}\n",
+             f"server/{folder}/u.go": 'package u\nconst F = "a.json"\n',
+             "server/user/user.go": f'package user\nimport "example-app/{folder}"\nconst U = u.F\n',
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "a.json"\n'}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS),
+                                  "data": {"paths": ["fixtures/**", f"server/{folder}/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"fixtures/a.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert answer["whole"] or "./user" in answer["tests"], answer
     plan = made.answer("jobs", base)
-    assert not plan["whole"] and _names(plan) == {"leaf", "ext", "root"}, plan
+    assert plan["whole"] or "user" in _names(plan), plan

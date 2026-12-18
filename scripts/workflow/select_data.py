@@ -1,6 +1,7 @@
 """Locate readers of changed data without running repository code."""
 
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 from selection import Unavailable, inside, languages, matches, matching, under
@@ -53,37 +54,34 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
     return found
 
 
-def _ignored_by_go(root: Path, path: str, module: str | None) -> bool:
-    """Whether Go never builds the file: it is under a `testdata` folder or a name starting with
-    `_` or `.` inside the module, or its build constraint is `ignore`, as for a generator."""
+def _ignored_by_go(path: str, module: str | None) -> bool:
+    # Go's `./...` skips a `testdata` folder and names starting with `_` or `.` inside the module.
     if module is None or not under(path, module):
         return False
     parts = PurePosixPath(path).relative_to(module).parts
-    if "testdata" in parts[:-1] or any(part.startswith(("_", ".")) for part in parts):
-        return True
-    try:
-        head = inside(root, path).read_bytes()[:8192].split(b"\npackage ", 1)[0]
-    except (OSError, Unavailable):
-        return False
-    return re.search(rb"(?m)^//go:build ignore[ \t]*\r?$", head) is not None
+    return "testdata" in parts[:-1] or any(part.startswith(("_", ".")) for part in parts)
 
 
-def _reads(root: Path, source: str, data: list[str], module: str | None) -> bool:
+def _reads(source: str, data: list[str], module: str | None,
+           built: Callable[[str], bool] | None) -> bool:
     # CI configuration that names a changed file must run the whole matrix, data glob or not.
     if not matches(source, data) or under(source, ".github/workflows"):
         return True
     # Code is imported by package or module, not by its file name, so a loader beside its
-    # scenarios reads them itself. A Go file that Go never builds, such as a fixture under
-    # `testdata`, is data.
+    # scenarios reads them itself. A Go fixture, such as one under `testdata`, is data only
+    # where Go skips it and the Go graph confirms that it builds no package from it: another
+    # package can still import such a folder.
     if languages(source):
-        return not (languages(source) == {"go"} and _ignored_by_go(root, source, module))
+        return not (languages(source) == {"go"} and _ignored_by_go(source, module)
+                    and built is not None and not built(source))
     return Path(source).suffix.lower() in _MODULES
 
 
-def readers(root: Path, files: set[str], paths: set[str], config: dict,
-            module: str | None = None) -> dict[str, set[str]]:
+def readers(root: Path, files: set[str], paths: set[str], config: dict, module: str | None = None,
+            built: Callable[[str], bool] | None = None) -> dict[str, set[str]]:
     """Each data path's readers, through any data files that name it in turn. `module` is the
-    configured Go module folder, if any."""
+    configured Go module folder, if any, and `built` says whether the Go graph, once read,
+    builds a file; without it, every Go file is code."""
     if not paths:
         return {}
     data = config.get("paths", [])
@@ -110,7 +108,7 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict,
             for source in edges.get(pending.pop(), ()):
                 # Code that a data glob also matches reads what it names, besides passing the
                 # change on as data.
-                if _reads(root, source, data, module):
+                if _reads(source, data, module, built):
                     reached.add(source)
                 if matches(source, data) and source not in seen:
                     seen.add(source)

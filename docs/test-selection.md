@@ -141,11 +141,12 @@ names. A file a data glob matches is data in this way, unless it is code that is
 package or module rather than by its file name: a Go, TypeScript or JavaScript file, or a
 file in another such language (`.py`, `.rb`, `.java`, `.kt`, `.cs`, `.rs`,
 `.php` and the like). Such a file, for instance a loader beside its scenarios, is a reader of
-what it names as well as passing the change on. A Go file that Go never builds stays data:
-one under a `testdata` folder or a name starting with `_` or `.` inside the module, or one
-whose build constraint is `//go:build ignore`, as for a generator. So do a note, a snapshot
-and a shell or SQL script. A Go file behind any other build constraint is code: as a reader,
-since its graph does not hold it, its selector runs whole. In the job matrix every job runs,
+what it names as well as passing the change on. A Go fixture stays data where Go's `./...`
+skips it, under a `testdata` folder or a name starting with `_` or `.` inside the module, and
+the Go graph builds no package from it; another package can import such a folder. So do a
+note, a snapshot and a shell or SQL script. Any other Go file is code, even one behind a build
+constraint such as a `//go:build ignore` generator: as a reader its graph does not hold, its
+selector runs whole. In the job matrix every job runs,
 or, where a job's `paths` cover the file, that job and every job of its selector.
 A CI workflow is a reader even when a data glob matches it. In the job matrix, a changed data
 file that a graph holds, such as a loader or a file a Go package embeds, is placed through
