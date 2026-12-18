@@ -1238,3 +1238,59 @@ def test_code_inside_a_data_glob_is_a_reader_of_the_data_it_names(tmp_path: Path
     made.commit({"scenarios/basic.json": '{"a":1}\n'})
     answer = made.answer("data", base)
     assert answer["tests"] == ["scenarios/load.go", "scenarios/load.ts", "tools/list.sh"], answer
+
+
+def test_code_of_another_language_inside_a_data_glob_is_not_dropped(tmp_path: Path) -> None:
+    """A Python loader inside the data glob is imported by module, as `data.loader`, so nothing
+    names `loader.py`. It reads the data itself: its tests must run, or the whole matrix."""
+    files = {"data/x.json": "{}\n", "data/__init__.py": "", "data/loader.py": 'FILE = "x.json"\n',
+             "tests/test_loader.py": "from data.loader import FILE\n",
+             "tools/check.sh": "jq . data/x.json\n"}
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app",
+                                  "data": {"paths": ["data/**"]},
+                                  "jobs": {"pytests": {"paths": ["tests/**"]},
+                                           "lint": {"paths": ["tools/**"]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/x.json": '{"a":1}\n'})
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "pytests" in _names(plan), plan
+    assert made.answer("data", base)["tests"] == ["data/loader.py", "tools/check.sh"]
+
+
+_PACKAGE_JOBS = {"leaf": {"go": ["./leaf"]}, "user": {"go": ["./user"]}, "ext": {"go": ["./ext"]},
+                 "root": {"go": ["."]}, "shared": {"go": ["./shared"]}}
+
+
+@needs_go
+def test_a_go_fixture_the_module_does_not_build_stays_data(tmp_path: Path) -> None:
+    """Go skips `testdata`, so a `.go` fixture there is no package: it is data like the golden
+    file it names, and the change stays with the test that names that file."""
+    files = {**GO_FILES,
+             "server/leaf/leaf_test.go": ('package leaf\nimport "testing"\n'
+                                          'func TestG(t *testing.T) { _ = "testdata/golden.json" }\n'),
+             "server/leaf/testdata/golden.json": "{}\n",
+             "server/leaf/testdata/input.go": "package input\n// expected output: golden.json\n"}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS),
+                                  "data": {"paths": ["server/**/testdata/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/leaf/testdata/golden.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"leaf", "ext", "root"}, plan
+
+
+@needs_go
+def test_a_changed_go_loader_inside_a_data_glob_is_placed_by_its_package(tmp_path: Path) -> None:
+    """Nothing names `load.go`, but the module builds it: its package's job runs, not every job."""
+    files = {**GO_FILES, "server/leaf/scen/basic.json": "{}\n",
+             "server/leaf/scen/load.go": 'package scen\nconst F = "basic.json"\n',
+             "server/leaf/scen/load_test.go": ('package scen\nimport "testing"\n'
+                                               'func TestF(t *testing.T) { _ = F }\n')}
+    made = Repo(tmp_path, files, {**_go_config(**_PACKAGE_JOBS, scen={"go": ["./leaf/scen"]}),
+                                  "data": {"paths": ["server/leaf/scen/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/leaf/scen/load.go": 'package scen\nconst F = "basic.json"\nconst G = 1\n'})
+    assert made.answer("go", base)["tests"] == ["./leaf/scen"]
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"scen"}, plan

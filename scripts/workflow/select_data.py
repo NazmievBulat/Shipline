@@ -1,6 +1,7 @@
 """Locate readers of changed data without running repository code."""
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from selection import Unavailable, inside, languages, matches, matching
@@ -9,6 +10,11 @@ from workflow_config import FILE
 # Documentation names files without reading them. Every other tracked file can read data: code,
 # scripts, build files, compose files and CI configuration alike.
 _DOCUMENTS = {".md", ".markdown", ".rst", ".adoc"}
+# A file a data glob matches with one of these suffixes is data only: it passes a change on to
+# the files that name it. Any other file a data glob matches is code as well, and reads what it
+# names itself.
+_DATA = {".json", ".jsonc", ".json5", ".jsonl", ".ndjson", ".geojson", ".yaml", ".yml", ".toml",
+         ".csv", ".tsv", ".xml", ".txt", ".ini", ".properties"}
 
 
 def schema(path: str, config: dict) -> bool:
@@ -47,8 +53,24 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
     return found
 
 
-def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
-    """Each data path's readers, through any data files that name it in turn."""
+def _reads(source: str, data: list[str], built: Callable[[str], bool] | None) -> bool:
+    if not matches(source, data):
+        return True
+    if Path(source).suffix.lower() in _DATA:
+        return False
+    # Code is imported by package or module, not by its file name, so a loader beside its
+    # scenarios reads them itself. A Go or TypeScript file that its graph does not build, such
+    # as a fixture under Go's `testdata`, is data.
+    return built is None or not languages(source) or built(source)
+
+
+def readers(root: Path, files: set[str], paths: set[str], config: dict,
+            built: Callable[[str], bool] | None = None) -> dict[str, set[str]]:
+    """Each data path's readers, through any data files that name it in turn.
+
+    `built` says whether a Go or TypeScript file is in its selector's graph; without it, every
+    such file is code.
+    """
     if not paths:
         return {}
     data = config.get("paths", [])
@@ -73,10 +95,9 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[
         reached, seen, pending = set(), {path}, [path]
         while pending:
             for source in edges.get(pending.pop(), ()):
-                # Go or TypeScript code that a data glob also matches, such as a loader beside
-                # its scenarios, is imported by package or module, not by its file name. It
-                # reads what it names itself, besides passing the change on as data.
-                if not matches(source, data) or languages(source):
+                # Code that a data glob also matches reads what it names, besides passing the
+                # change on as data.
+                if _reads(source, data, built):
                     reached.add(source)
                 if matches(source, data) and source not in seen:
                     seen.add(source)

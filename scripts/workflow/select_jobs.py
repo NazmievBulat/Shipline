@@ -81,7 +81,8 @@ class Selection:
     def data_readers(self) -> dict[str, set[str]]:
         config = self.config.data or {}
         changed = select_data.data_paths(self.changed, config)
-        return select_data.readers(self.root, self.files, changed, config)
+        return select_data.readers(self.root, self.files, changed, config,
+                                   lambda source: self.built(source, unknown=True))
 
     @cached_property
     def loose_readers(self) -> dict[str, set[str]]:
@@ -91,7 +92,8 @@ class Selection:
         config = self.config.data or {}
         data = select_data.data_paths(self.changed, config)
         loose = {path for path in self.changed - data if not self.claims(path)}
-        return select_data.readers(self.root, self.files, loose, config)
+        return select_data.readers(self.root, self.files, loose, config,
+                                   lambda source: self.built(source, unknown=True))
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -107,6 +109,20 @@ class Selection:
                                    (self.config.main, self.live_checkout))
         except Unavailable as error:
             return str(error)
+
+    def built(self, source: str, *, unknown: bool) -> bool:
+        """Whether a Go or TypeScript graph holds the file. `unknown` answers for a language
+        whose selector is not configured or whose graph cannot be read."""
+        for kind in sorted(languages(source)):
+            loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
+            if not loaded or isinstance(loaded, str):
+                if unknown:
+                    return True
+                continue
+            graph, setup = (loaded, set()) if kind == "go" else loaded
+            if source in graph.owners or source in setup:
+                return True
+        return False
 
     def whole_for(self, kind: str, path: str) -> str | None:
         if path == workflow_config.FILE or under(path, ".github/workflows"):
@@ -308,7 +324,9 @@ class Selection:
                 if reason := self.whole_for("data", path):
                     return full(reason)
                 readers = self.data_readers.get(path)
-                if readers is not None and not readers:
+                # A data path that a graph builds, such as a loader beside its scenarios, is
+                # placed through that graph even when nothing names it.
+                if readers is not None and not readers and not self.built(path, unknown=False):
                     return full(f"unmapped data input: {path}")
                 # A reader that is selection or CI configuration, or a schema, runs the whole
                 # matrix, as it would if it changed alone.
