@@ -1013,3 +1013,252 @@ def test_r5_a_codex_conflict_reviewer_while_codex_is_tight_does_not_hang_on_clau
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-7"), (review_program, claude_percent, done.stdout)
+
+
+# Round 6: neither program's usage holds a conflict resolution's Codex reviewer (60e2fd8), the
+# wait names Claude when only Claude's usage holds a start, and a start's exit is judged as on
+# `main` unless Codex's count or start lock held it (8375a63).
+
+
+def _r6_conflict(workflow: Workflow, **conflict_review: object) -> None:
+    """A small conflict's prepared hand-back on a head that passed round 1."""
+    import test_conflict_review as conflicts
+
+    head, _ = conflicts._codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    _published(workflow, head, _NOW - _HOUR)
+    if conflict_review:
+        _config(workflow, conflict_review=conflict_review)
+
+
+def _r6_both_usages(workflow: Workflow, claude_percent: int, codex_tight: bool) -> None:
+    _claude(workflow, claude_percent)
+    if codex_tight:
+        _codex_tight(workflow)
+
+
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_r6_codex_usage_does_not_hold_a_conflict_resolutions_claude_reviewer(
+    workflow: Workflow, worker_program: str,
+) -> None:
+    """`conflict_review` names Claude. Claude has room and Codex is tight: Codex's usage must not
+    decide this Claude reviewer's start, whatever the worker program."""
+    _r6_conflict(workflow, program="claude")
+    _config(workflow, review_program="auto")
+    _r6_both_usages(workflow, 20, True)
+
+    done = workflow.run_script("tick", env=_env(worker_program))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7"), done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert " waits" not in done.stdout.replace("waits for the next tick", ""), done.stdout
+
+
+@pytest.mark.parametrize("codex_tight", [False, True])
+@pytest.mark.parametrize("worker_program", ["claude", "codex"])
+def test_r6_a_claude_conflict_reviewer_waits_for_claude_whatever_codex_usage(
+    workflow: Workflow, worker_program: str, codex_tight: bool,
+) -> None:
+    """With Claude tight, a conflict resolution's Claude reviewer waits, and the reason is the
+    same whether Codex is tight or not: Codex's usage does not decide it or its wake line."""
+    _r6_conflict(workflow, program="claude")
+    _config(workflow, review_program="auto")
+    _r6_both_usages(workflow, 95, codex_tight)
+
+    done = workflow.run_script("tick", env=_env(worker_program))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+    assert "7 waits for Claude: its usage is tight" in done.stdout, done.stdout
+    assert (workflow.repo / ".local/workflow/merge-review-7").exists()
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r6_a_codex_conflict_reviewer_held_by_the_start_lock_waits_a_tick_without_failing(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """Two runs at once: another Codex start holds the start lock while the tick starts a
+    conflict resolution's Codex reviewer. The tick does not fail, the hand-back is kept, and the
+    reviewer starts at the next tick."""
+    import os
+
+    _r6_conflict(workflow)
+    _config(workflow, review_program=review_program)
+    _r6_both_usages(workflow, 95, True)
+    handle = _lock_codex_starts(workflow)
+    try:
+        first = workflow.run_script("tick", env=_env("claude"))
+    finally:
+        os.close(handle)
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    if workflow.is_running("codex-7"):
+        return
+    assert (workflow.repo / ".local/workflow/merge-review-7").exists(), first.stdout
+    later = workflow.run_script("tick", env={**_env("claude"), "WORKFLOW_NOW": str(_NOW + 180)})
+    assert later.returncode == 0, later.stdout + later.stderr
+    assert workflow.is_running("codex-7"), later.stdout + later.stderr
+
+
+def test_r6_an_ordinary_codex_hand_back_held_by_the_start_lock_waits_a_tick_without_failing(
+    workflow: Workflow,
+) -> None:
+    """A hand-back whose scope its start drops is an ordinary review, routed to Codex while
+    Claude is tight. Another Codex start holds the lock: the tick must not fail, must keep the
+    hand-back, must not hold later local starts, and starts the reviewer at the next tick."""
+    import os
+
+    _r6_conflict(workflow, program="claude")
+    _config(workflow, review_program="auto")
+    (workflow.state / "reviews-7.json").write_text("[]")
+    _r6_both_usages(workflow, 95, False)
+    handle = _lock_codex_starts(workflow)
+    try:
+        first = workflow.run_script("tick", env=_env("claude"))
+    finally:
+        os.close(handle)
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert not workflow.is_running("codex-7"), first.stdout
+    assert not workflow.is_running("review-7"), first.stdout
+    assert (workflow.repo / ".local/workflow/merge-review-7").exists(), first.stdout
+
+    later = workflow.run_script("tick", env={**_env("claude"), "WORKFLOW_NOW": str(_NOW + 180)})
+
+    assert later.returncode == 0, later.stdout + later.stderr
+    assert workflow.is_running("codex-7"), later.stdout + later.stderr
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r6_a_codex_conflict_reviewer_deferred_for_load_is_judged_as_on_main(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """A hand-back's reviewer held for the processors is no failure on `main` (75), whatever
+    reviewer `conflict_review` names. The Codex one is judged the same under both settings."""
+    _r6_conflict(workflow)
+    _config(workflow, review_program=review_program)
+    _r6_both_usages(workflow, 20, False)
+    workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+
+    done = workflow.run_script("tick", env=_env("claude"))
+
+    assert done.returncode == 0, (review_program, done.stdout + done.stderr)
+    assert not workflow.is_running("codex-7")
+    assert (workflow.repo / ".local/workflow/merge-review-7").exists()
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r6_an_ordinary_review_deferred_for_load_fails_the_tick_whichever_program_reviews(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """Claude is tight, so under `auto` the non-screen review goes to Codex; under `claude` it is
+    local Claude. Held for the processors, both are judged as `main` judges a review start: the
+    same exit, and no reviewer."""
+    workflow.add_pull_request(7, draft=False)
+    _config(workflow, review_program=review_program)
+    _r6_both_usages(workflow, 95, False)
+    workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+
+    done = workflow.run_script("tick", env=_env("claude"))
+
+    assert "load 9.00 over 5 minutes" in done.stdout + done.stderr, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+    assert done.returncode == 1, (review_program, done.stdout + done.stderr)
+
+
+def test_r6_a_codex_wait_of_one_start_does_not_excuse_a_later_start_deferred_for_load(
+    workflow: Workflow,
+) -> None:
+    """In one tick, pull request 7's Codex reviewer meets the start lock (a Codex wait, no
+    failure), and pull request 9's local Claude reviewer (screen work, Claude has room, the cloud
+    is full) is held for the processors. 7's Codex wait must not excuse 9's deferral: `main`
+    fails the tick on a review start held for the load."""
+    import os
+
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(9, draft=False)
+    (workflow.state / "diff-9").write_text(_SCREEN_DIFF)
+    _config(workflow, review_program="auto", cloud_sessions=1)
+    _full_cloud(workflow)
+    _r6_both_usages(workflow, 20, False)
+    workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+    handle = _lock_codex_starts(workflow)
+    try:
+        done = workflow.run_script("tick", env=_env("claude"))
+    finally:
+        os.close(handle)
+
+    assert "another Codex start is under way" in done.stdout + done.stderr, done.stdout + done.stderr
+    assert "load 9.00 over 5 minutes" in done.stdout + done.stderr, done.stdout + done.stderr
+    assert not workflow.is_running("review-9")
+    assert not workflow.is_running("codex-7")
+    assert done.returncode == 1, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("claude_percent", [20, 95])
+@pytest.mark.parametrize("codex_tight", [False, True])
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_r6_a_codex_conflict_reviewer_starts_under_every_usage_and_worker_program(
+    workflow: Workflow, worker_program: str, codex_tight: bool, claude_percent: int,
+) -> None:
+    """60e2fd8's rule at all four usage corners: `review_program auto` starts the Codex
+    reviewer `conflict_review` names, never waiting on either program's usage."""
+    _r6_conflict(workflow)
+    _config(workflow, review_program="auto")
+    _r6_both_usages(workflow, claude_percent, codex_tight)
+
+    done = workflow.run_script("tick", env=_env(worker_program))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert not (workflow.repo / ".local/workflow/merge-review-7").exists()
+
+
+def test_r6_a_shadow_tick_names_the_same_wait_as_the_real_tick(workflow: Workflow) -> None:
+    """Under both usages tight, a conflict resolution's Claude reviewer: the shadow tick reads
+    the same route and the same reason as the real tick, and starts nothing."""
+    _r6_conflict(workflow, program="claude")
+    _config(workflow, review_program="auto")
+    _r6_both_usages(workflow, 95, True)
+
+    shadow = workflow.run_script("tick", "--shadow", env=_env("claude"))
+    real = workflow.run_script("tick", env=_env("claude"))
+
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert "7 waits for Claude: its usage is tight" in real.stdout, real.stdout
+    assert "7 waits for Claude: its usage is tight" in shadow.stdout, shadow.stdout
+
+
+@pytest.mark.parametrize("claude_percent", [20, 95])
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r6_a_codex_conflict_reviewer_restarted_after_it_stopped_is_not_held_by_usage(
+    workflow: Workflow, review_program: str, claude_percent: int,
+) -> None:
+    """A step that fails halfway: the hand-back's Codex reviewer starts, then stops before it
+    publishes. The next tick starts the pull request's reviewer again. `conflict_review` names
+    Codex and Codex is now tight. Whatever Claude's usage, `review_program auto` makes the same
+    start as `review_program claude`."""
+    _r6_conflict(workflow)
+    _config(workflow, review_program=review_program)
+    _r6_both_usages(workflow, 20, False)
+    first = workflow.run_script("tick", env=_env("claude"))
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert workflow.is_running("codex-7"), first.stdout + first.stderr
+    stopped = workflow.run("stop", "review-7")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    assert not workflow.is_running("codex-7")
+    # The resolution's merge is committed in the kept worktree, as the reviewer leaves it.
+    worktree = workflow.repo / ".claude/worktrees/ticket-7"
+    workflow.git("add", "-A", cwd=worktree)
+    workflow.git("commit", "-q", "--no-edit", cwd=worktree)
+    _r6_both_usages(workflow, claude_percent, True)
+
+    done = workflow.run_script("tick", env={**_env("claude"), "WORKFLOW_NOW": str(_NOW + 600)})
+
+    started = {name for name in ("codex-7", "review-7") if workflow.is_running(name)}
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "codex-7" in started, (review_program, claude_percent, done.stdout)
