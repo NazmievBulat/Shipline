@@ -668,3 +668,176 @@ def test_r2_the_default_reserve_holds_a_seventh_build_under_the_worker_program_c
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert workflow.is_running("codex-8"), done.stdout + done.stderr
+
+
+# Round 3: the builder counts only the worker program auto's Codex builds, takes the Codex start
+# lock for every Codex start under `review_program auto`, and measures the cloud's ceiling only
+# under the worker program auto.
+
+
+def _lock_codex_starts(workflow: Workflow) -> int:
+    import fcntl
+    import os
+
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    handle = os.open(notes / "codex-start.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_r3_a_ticket_recorded_codex_under_the_worker_program_auto_builds_uncounted(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """The default worker program is auto, but ticket 8 is recorded `codex`: its build is not the
+    worker program auto's, so a full `codex_workers` must not hold it, through the tick."""
+    _codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "worker-program-8").write_text("codex\n")
+    _config(workflow, review_program=review_program, codex_workers=1, codex_review_reserve=0)
+
+    done = workflow.run_script("tick", env=_env("auto"))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-8"), done.stdout + done.stderr
+
+
+def test_r3_a_held_start_lock_defers_a_codex_build_one_tick_without_failing_it(
+    workflow: Workflow,
+) -> None:
+    """Every Codex start under `review_program auto` now takes the start lock. A build of the
+    worker program codex that meets another start's lock waits a tick, never fails the tick,
+    and starts at the next one."""
+    import os
+
+    workflow.add_pull_request(8)
+    _config(workflow, review_program="auto")
+    handle = _lock_codex_starts(workflow)
+    try:
+        first = workflow.run_script("tick", env=_env("codex"))
+    finally:
+        os.close(handle)
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert not workflow.is_running("codex-8"), first.stdout + first.stderr
+
+    later = workflow.run_script("tick", env={**_env("codex"), "WORKFLOW_NOW": str(_NOW + 180)})
+
+    assert later.returncode == 0, later.stdout + later.stderr
+    assert workflow.is_running("codex-8"), later.stdout + later.stderr
+
+
+def test_r3_a_codex_build_and_a_codex_review_at_once_both_start_within_the_rules(
+    workflow: Workflow,
+) -> None:
+    """Under the worker program codex, a build (uncounted) and a review (counted, one place) start
+    at once. Neither fails; the review never makes a second Codex review; the build starts, at
+    the latest when tried again."""
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(8)
+    _config(workflow, review_program="auto", codex_workers=1, codex_review_reserve=0)
+    defer = {"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "codex"}
+    results: dict[str, int] = {}
+
+    def start(key: str, *args: str) -> None:
+        results[key] = workflow.run("start", *args, env=defer).returncode
+
+    threads = [
+        threading.Thread(target=start, args=("review", "review", "7", "codex")),
+        threading.Thread(target=start, args=("build", "worker", "8", "medium", "codex")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert all(code in (0, 75) for code in results.values()), results
+    if results["build"] == 75:
+        again = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
+        assert again.returncode == 0, again.stdout + again.stderr
+    assert workflow.is_running("codex-8"), results
+
+
+def test_r3_a_review_past_the_reserve_beside_uncounted_builds_names_the_machine(
+    workflow: Workflow,
+) -> None:
+    """Under the worker program codex, one Codex review holds the one reserved place and a Codex
+    build fills the rest: the next eligible review waits, and the tick says why."""
+    workflow.add_pull_request(9, draft=False)
+    _config(workflow, review_program="auto", codex_workers=2, codex_review_reserve=1)
+    started = workflow.run("start", "review", "9", "codex",
+                           env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert started.returncode == 0, started.stdout + started.stderr
+    _codex_worker(workflow, 5)
+    workflow.add_pull_request(7, draft=False)
+    _claude(workflow, 95)
+
+    done = workflow.run_script("tick", env=_env("codex"))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert "7 waits: no room for Codex on the machine" in done.stdout
+
+
+# The description edit of a move, as `test_cloud_room.py` stands it in.
+_GH_PATCH = """#!/bin/bash
+if [[ "$1 $2 $3 $5" == "api -X PATCH -F" && $4 == repos/*/pulls/* && $6 == body=@* ]]; then
+  echo "gh $*" >> "@STATE@/calls.log"
+  cp "${6#body=@}" "@STATE@/body-${4##*/}"
+  exit 0
+fi
+exec bash "@STATE@/gh-usual" "$@"
+"""
+
+
+@pytest.mark.parametrize("worker_program", ["auto", "claude"])
+def test_r3_a_cloud_that_refused_a_reviewer_has_no_room_whatever_the_worker_program(
+    workflow: Workflow, worker_program: str,
+) -> None:
+    """Done means 2: an eligible review goes to Codex while the cloud has no room. With
+    `cloud_sessions` 2, a cloud reviewer that came to life runs, and a second one launched 20
+    minutes ago never came to life: the cloud is full, and the tick's watch moves it to the
+    machine. Under the worker program auto the ceiling drops to 1 and the room the tick's
+    `review_route` reads is 0, so pull request 7 gets Codex. Under the worker program claude the
+    same cloud must read as full too, not as one free place to launch into again."""
+    usual = workflow.bin / "gh"
+    (workflow.state / "gh-usual").write_text(usual.read_text())
+    workflow.fake("gh", _GH_PATCH)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    pulls: dict[str, dict[str, object]] = {}
+    for number, started, life in ((9, _NOW - 10 * _MINUTE, _NOW - 9 * _MINUTE),
+                                  (8, _NOW - 20 * _MINUTE, None)):
+        head = workflow.add_pull_request(number, draft=False)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        record = {
+            "url": f"https://example.invalid/session-{number}", "status": "working",
+            "started_at": started, "launch_head": head, "role": "review", "round_before": 0,
+            "last_comment_id": 0, "last_comment_at": None,
+        }
+        if life:
+            record["first_report_at"] = life
+        (notes / f"cloud-{number}").write_text(json.dumps(record) + "\n")
+        pulls[str(number)] = {"number": number, "state": "OPEN", "isDraft": False,
+                              "headRefOid": head, "baseRefName": "main"}
+    head = workflow.add_pull_request(7, draft=False)
+    pulls["7"] = {"number": 7, "state": "OPEN", "isDraft": False, "headRefOid": head,
+                  "baseRefName": "main"}
+    snapshot = workflow.root / "pulls.json"
+    snapshot.write_text(json.dumps(pulls))
+    _config(workflow, review_program="auto", cloud_sessions=2)
+    env = {"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"}
+
+    watched = workflow.run_python(
+        "cloud_workers.py", "watch", str(workflow.repo), str(snapshot), worker_program, env=env
+    )
+    assert watched.returncode == 0, watched.stdout + watched.stderr
+    assert not (notes / "cloud-8").exists(), "the reviewer with no life was not moved"
+    room = workflow.run_python("cloud_workers.py", "room", str(workflow.repo), str(snapshot), env=env)
+
+    assert room.returncode == 0, room.stderr
+    assert room.stdout.strip() == "0", (worker_program, room.stdout)
