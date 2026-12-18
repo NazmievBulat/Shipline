@@ -191,17 +191,55 @@ def test_main_receipt_holds_a_sampled_check_unproven_as_main_names_it(workflow: 
             {"name": "CI: sweeps (sampled shard 7 of 9)", **ok},
             {"name": "fuzz (sampled shard 2 of 3)", **ok},
             {"name": "CI: huge (sampled shard 1 of 999999999)", **ok},
+            {"name": "CI: empty (sampled shard 1 of 0)", **ok},
+            {"name": "CI: past (sampled shard 5 of 3)", **ok},
         ])]))
     """)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == [
         ["CI result", "success"],
         ["CI: huge", "sampled"],
+        ["CI: empty", "sampled"],
+        ["CI: past", "sampled"],
         ["CI: sweeps", "sampled"],
         ["fuzz (1 of 3)", "sampled"],
         ["fuzz (2 of 3)", "sampled"],
         ["fuzz (3 of 3)", "sampled"],
     ]
+
+
+def test_a_whole_run_on_the_tree_keeps_its_proof_over_a_sample(workflow: Workflow) -> None:
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        ok = {"status": "completed", "conclusion": "success"}
+        print(json.dumps([[job["name"], job["conclusion"]] for job in g._whole_unproven([
+            {"name": "CI: sweeps (sampled shard 4 of 9)", **ok},
+            {"name": "CI: sweeps", **ok},
+        ])]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["CI: sweeps", "success"]]
+
+
+def test_the_proof_never_lists_a_sampled_check_as_a_job(workflow: Workflow) -> None:
+    # A repository's own `run_proof` may not know the sampled suffix.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.passed_jobs = lambda parts: {job["name"] for job in parts}
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"id": 1, "name": "CI: what to run", **ok}, {"id": 2, "name": "CI result", **ok},
+                 {"id": 3, "name": "sweeps (sampled shard 4 of 9)", **ok}]
+        source = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": ({"id": 20}, parts)}))
+        print(json.dumps(source["sources"][0]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {
+        "workflow": "ci", "run": 20, "jobs": ["CI result", "CI: what to run"],
+        "sampled": ["sweeps: shard 4 of 9"],
+    }
 
 
 @pytest.mark.parametrize("numbers", ["[]", "[4, 4]", "[0]", "[10]", "[true]", "[4.0]", '"4"', "1,4"])

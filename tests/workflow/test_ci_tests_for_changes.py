@@ -370,6 +370,21 @@ def test_shard_planning_distinguishes_gate_dispatch_from_other_events(
         assert selected == list(range(1, 10))
 
 
+def test_the_gate_always_plans_every_shard_of_the_server_suite(workflow: Workflow) -> None:
+    # The gate asks for the whole server suite on its dispatch; a sample would never give it.
+    (workflow.repo / "shipline.json").write_text(json.dumps({
+        "checks": {"server_tests": "sweeps"},
+        "merge": {"scratch_prefix": "ci/prefix-"},
+        "sampled_shards": {"sweeps": {"whole_on_gate": False}},
+    }))
+    gate = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/ci/prefix-one"}
+    pull = {"GITHUB_EVENT_NAME": "pull_request"}
+    assert _shard_plan(_run(workflow, "--sampled-shards", "sweeps", "9", env=gate)) == (
+        list(range(1, 10)), False,
+    )
+    assert _shard_plan(_run(workflow, "--sampled-shards", "sweeps", "9", env=pull))[1] is True
+
+
 def test_an_unconfigured_job_plans_every_shard_on_a_pull_request(workflow: Workflow) -> None:
     done = _run(workflow, "--sampled-shards", "sweeps", "3", env={"GITHUB_EVENT_NAME": "pull_request"})
     assert _shard_plan(done) == ([1, 2, 3], False)

@@ -410,7 +410,8 @@ chooses distinct shards from the checked-out merge commit, so retrying the same 
 the same job and shard counts chooses the same sample. Pushes, scheduled runs and ordinary
 manual runs plan every shard. The gate's dispatches on branches under `merge.scratch_prefix`
 also plan every shard by default. Set `whole_on_gate` to `false` to keep the sample on those
-dispatches too. A gate that requires the whole suite still needs a full run to accept it.
+dispatches too. The configured server suite (`checks.server_tests`) always runs whole on
+them, since the gate dispatches there for the whole suite.
 
 After the existing selection decides the job is needed, call
 `shipline ci-tests-for-changes --sampled-shards 'CI: sweeps' 9` in the planner, with the
@@ -427,8 +428,10 @@ In the planner's `ci_proof.py notes` call, pass the same shard output, for examp
 `--shards 'CI: sweeps' 9 "$SHARDS"`. The proof annotation says which shards were planned,
 for example `CI: sweeps: shard 4 of 9`. The gate checks the completed jobs for whole-run
 proof. Its squash's `Workflow-Proof` line names the sampled shards that passed in each
-source run, as `"sampled": ["CI: sweeps: shard 4 of 9"]`, and never lists them as `jobs`. If the job is the configured server suite, keep its usual `--whole server_tests`
-argument when all tests in the planned shards are selected. The notes downgrade that claim
+source run, as `"sampled": ["CI: sweeps: shard 4 of 9"]`, and never lists them as `jobs`.
+A repository's own `run_proof` reader must accept that key. If the job is the configured
+server suite, keep its usual `--whole server_tests` argument when all tests in the planned
+shards are selected. The notes downgrade that claim
 when the shard plan is partial, so the gate asks for the whole suite before merging.
 
 A failure in an unsampled shard is found when the whole job runs in the gate or on the

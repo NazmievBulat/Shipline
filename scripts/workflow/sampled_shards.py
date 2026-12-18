@@ -19,7 +19,9 @@ def choose(
     if count > total:
         raise ConfigError(f"{config.path}: sampled_shards.{job}.pull_request of {count} exceeds its {total} shards")
     gate = event == "workflow_dispatch" and ref.startswith(f"refs/heads/{config.merge.scratch_prefix}")
-    if count == total or not (event == "pull_request" or (gate and not settings.whole_on_gate)):
+    # The gate dispatches for the whole server suite: a sample of it could never prove it.
+    sample_on_gate = not settings.whole_on_gate and job != config.checks.server_tests
+    if count == total or not (event == "pull_request" or (gate and sample_on_gate)):
         return list(numbers)
 
     def score(number: int) -> bytes:
