@@ -363,6 +363,12 @@ def _sampled_shard(name: str) -> tuple[str, int, int] | None:
     return name[:suffix.start()], number, total
 
 
+def _in_a_matrix(sampled: tuple[str, int, int]) -> bool:
+    """Whether a sampled check names a shard a matrix can hold: one of at most 256."""
+    _, number, total = sampled
+    return 1 <= number <= total <= MOST_SHARDS
+
+
 def squash_proof(
     base: str,
     tree: str,
@@ -388,7 +394,7 @@ def squash_proof(
             if key == "ci" and _job_key(job) in suite_jobs:
                 continue
             sampled = _sampled_shard(job.get("name", ""))
-            if sampled and job.get("conclusion") == "success" and 1 <= sampled[1] <= sampled[2]:
+            if sampled and job.get("conclusion") == "success" and _in_a_matrix(sampled):
                 found.setdefault((sampled[0], sampled[2]), set()).add(sampled[1])
         if not found:
             continue
@@ -429,7 +435,7 @@ def _whole_unproven(ci_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         found = _sampled_shard(job.get("name", ""))
         if found is None:
             kept.append(job)
-        elif not 1 <= found[1] <= found[2] <= MOST_SHARDS:
+        elif not _in_a_matrix(found):
             # Not a shard of a matrix: its whole job is unproven under its base name.
             sampled.append({"name": found[0]})
         else:

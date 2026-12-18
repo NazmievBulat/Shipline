@@ -306,7 +306,31 @@ def test_the_proof_never_lists_a_sampled_check_as_a_job(workflow: Workflow) -> N
     }
 
 
-@pytest.mark.parametrize("numbers", ["[]", "[4, 4]", "[0]", "[10]", "[true]", "[4.0]", '"4"', "1,4"])
+def test_the_proof_names_only_shards_a_matrix_can_hold(workflow: Workflow) -> None:
+    # The same bound as main's receipt: no matrix holds more than 256 jobs.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        parts = [{"id": 1, "name": "CI: what to run", **ok}, {"id": 8, "name": "CI result", **ok},
+                 {"id": 2, "name": "sweeps (sampled shard 4 of 9)", **ok},
+                 {"id": 3, "name": "fuzz (sampled shard 256 of 256)", **ok},
+                 {"id": 4, "name": "huge (sampled shard 257 of 257)", **ok},
+                 {"id": 5, "name": "empty (sampled shard 1 of 0)", **ok},
+                 {"id": 6, "name": "zero (sampled shard 0 of 9)", **ok},
+                 {"id": 7, "name": "past (sampled shard 5 of 3)", **ok}]
+        source = p.receipt(g.squash_proof("a" * 40, "b" * 40, {"ci": ({"id": 20}, parts)}))
+        print(json.dumps(source["sources"][0]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {
+        "workflow": "ci", "run": 20, "jobs": ["CI result", "CI: what to run"],
+        "sampled": ["fuzz: shard 256 of 256", "sweeps: shard 4 of 9"],
+    }
+
+
+@pytest.mark.parametrize("numbers",["[]", "[4, 4]", "[0]", "[10]", "[true]", "[4.0]", '"4"', "1,4"])
 def test_invalid_shard_notes_do_not_emit_a_proof(workflow: Workflow, numbers: str) -> None:
     done = _proof(workflow, "notes", "--whole", "server_tests", "--shards", "sweeps", "9", numbers)
 
