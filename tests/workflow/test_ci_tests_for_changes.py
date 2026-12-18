@@ -390,6 +390,19 @@ def test_an_unconfigured_job_plans_every_shard_on_a_pull_request(workflow: Workf
     assert _shard_plan(done) == ([1, 2, 3], False)
 
 
+@pytest.mark.parametrize("job", ["sweeps", "other"])
+def test_a_shard_total_beyond_a_matrix_is_a_usage_error(workflow: Workflow, job: str) -> None:
+    # No matrix holds more than 256 jobs: a larger total is a wrong call, refused before any work.
+    (workflow.repo / "shipline.json").write_text(json.dumps({"sampled_shards": {"sweeps": {}}}))
+    pull = {"GITHUB_EVENT_NAME": "pull_request"}
+    done = _run(workflow, "--sampled-shards", job, "999999999999", env=pull)
+    assert done.returncode == 2
+    assert "TOTAL must be a whole number from 1 to 256" in done.stderr
+    assert "Traceback" not in done.stderr
+    assert _run(workflow, "--sampled-shards", job, "256", env=pull).returncode == 0
+    assert _run(workflow, "--sampled-shards", job, "257", env=pull).returncode == 2
+
+
 def test_a_shard_sample_larger_than_the_job_is_refused(workflow: Workflow) -> None:
     (workflow.repo / "shipline.json").write_text(json.dumps({
         "sampled_shards": {"sweeps": {"pull_request": 10}}

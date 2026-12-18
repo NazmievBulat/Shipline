@@ -349,9 +349,8 @@ from merge_train import (
 )
 
 from ci_proof import shard_detail
-
 # A matrix holds at most this many jobs: a sampled check naming more shards is not believed.
-MOST_SHARDS = 256
+from sampled_shards import MOST_SHARDS
 
 
 def _sampled_shard(name: str) -> tuple[str, int, int] | None:
@@ -377,13 +376,14 @@ def squash_proof(
     for source in proof["sources"]:
         # A repository's own `passed_jobs` may not know a sampled check from a whole one.
         source["jobs"] = [job for job in source["jobs"] if _sampled_shard(job) is None]
-    # The gate's whole-suite run of the tree is its own source; its checks also join the pull
-    # request's on the prefix-only path, but name only the shards that ran in it.
-    suite_names = {job.get("name") for job in evidence.get("ci_suite", (None, []))[1]}
+    # The gate's whole-suite run of the tree is its own source; its jobs also join the pull
+    # request's on the prefix-only path, but name only the shards that ran in it. The same job,
+    # not the same name: a sampled gate run can pick a shard the pull request also ran.
+    suite_jobs = {_job_key(job) for job in evidence.get("ci_suite", (None, []))[1]}
     for key, (run, parts) in evidence.items():
         found: dict[tuple[str, int], set[int]] = {}
         for job in parts:
-            if key == "ci" and job.get("name") in suite_names:
+            if key == "ci" and _job_key(job) in suite_jobs:
                 continue
             sampled = _sampled_shard(job.get("name", ""))
             if sampled and job.get("conclusion") == "success" and 1 <= sampled[1] <= sampled[2]:
@@ -397,6 +397,11 @@ def squash_proof(
                     for (job, total), numbers in sorted(found.items())
                 ]
     return RECEIPT + json.dumps(proof, separators=(",", ":"))
+
+
+def _job_key(job: dict[str, Any]) -> Any:
+    """One job of one run: its id, or its name where a reader gave no id."""
+    return ("id", job["id"]) if job.get("id") is not None else ("name", job.get("name"))
 
 
 def record_green(

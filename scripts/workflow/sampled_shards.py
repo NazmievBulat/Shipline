@@ -4,13 +4,16 @@ import hashlib
 
 from workflow_config import Config, ConfigError
 
+# A GitHub Actions matrix holds at most this many jobs: no sharded job has more shards.
+MOST_SHARDS = 256
+
 
 def choose(
     config: Config, job: str, total: int, commit: str, event: str, ref: str,
 ) -> list[int]:
     """Choose distinct 1-based shards, retaining their numbers in the full job."""
-    if total < 1:
-        raise ValueError("the shard total must be positive")
+    if not 1 <= total <= MOST_SHARDS:
+        raise ValueError(f"the shard total must be from 1 to {MOST_SHARDS}")
     settings = config.sampled_shards.get(job)
     numbers = range(1, total + 1)
     if settings is None:

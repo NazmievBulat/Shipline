@@ -264,6 +264,28 @@ def test_each_proof_source_names_only_the_shards_of_its_own_run(workflow: Workfl
     assert json.loads(done.stdout) == [["sweeps: shard 4 of 9"], ["sweeps: shard 7 of 9"]]
 
 
+def test_a_source_keeps_its_own_shard_that_the_gate_also_sampled(workflow: Workflow) -> None:
+    # Off the prefix-only path the pull request's checks are its own run's only. A sampling gate
+    # run may pick a shard the pull request also ran: two jobs of two runs, with one name.
+    done = _python(workflow, """
+        import json
+        import merge_gate as g
+        g.api = lambda *args, **kwargs: []
+        ok = {"status": "completed", "conclusion": "success"}
+        pull = [{"id": 1, "name": "CI: what to run", **ok},
+                {"id": 4, "name": "sweeps (sampled shard 4 of 9)", **ok},
+                {"id": 7, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        gate = [{"id": 101, "name": "CI: what to run", **ok},
+                {"id": 107, "name": "sweeps (sampled shard 7 of 9)", **ok}]
+        proof = p.receipt(g.squash_proof("a" * 40, "b" * 40, {
+            "ci": ({"id": 20}, pull), "ci_suite": ({"id": 30}, gate),
+        }))
+        print(json.dumps([source["sampled"] for source in proof["sources"]]))
+    """)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["sweeps: shards 4, 7 of 9"], ["sweeps: shard 7 of 9"]]
+
+
 def test_the_proof_never_lists_a_sampled_check_as_a_job(workflow: Workflow) -> None:
     # A repository's own `run_proof` may not know the sampled suffix.
     done = _python(workflow, """
@@ -291,6 +313,15 @@ def test_invalid_shard_notes_do_not_emit_a_proof(workflow: Workflow, numbers: st
     assert done.returncode == 2
     assert done.stdout == ""
     assert "distinct shard numbers" in done.stderr
+
+
+@pytest.mark.parametrize("total", ["0", "257", "999999999999"])
+def test_shard_notes_refuse_a_total_beyond_a_matrix(workflow: Workflow, total: str) -> None:
+    done = _proof(workflow, "notes", "--whole", "server_tests", "--shards", "sweeps", total, "[1]")
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert "--shards needs a total from 1 to 256" in done.stderr
 
 
 def test_a_skipped_suite_is_noted_as_none(workflow: Workflow) -> None:

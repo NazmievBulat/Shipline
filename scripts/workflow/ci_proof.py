@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 import workflow_config
+from sampled_shards import MOST_SHARDS
 from merge_images import path_filter, pull_request_paths
 
 # The squash's proof line, and the line of a refresh commit that asks CI for every suite whole.
@@ -425,6 +426,8 @@ def _shard_notes(
             numbers = json.loads(numbers_text)
         except (ValueError, RecursionError, argparse.ArgumentTypeError):
             parser.error("--shards needs a total and a JSON array of distinct shard numbers")
+        if not 1 <= total <= MOST_SHARDS:
+            parser.error(f"--shards needs a total from 1 to {MOST_SHARDS}")
         if (not isinstance(numbers, list) or not numbers
                 or not all(type(number) is int and 1 <= number <= total for number in numbers)
                 or len(numbers) != len(set(numbers))):

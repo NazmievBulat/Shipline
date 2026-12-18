@@ -412,8 +412,8 @@ def main(argv: list[str]) -> int:
         if arguments.base or arguments.run or arguments.extra_only or arguments.server_part:
             parser.error("--sampled-shards is a separate CI planning mode")
         job, total = arguments.sampled_shards
-        if not total.isascii() or not total.isdecimal() or int(total) < 1:
-            parser.error("TOTAL must be a positive whole number")
+        if not total.isascii() or not total.isdecimal() or not 1 <= int(total) <= sampled_shards.MOST_SHARDS:
+            parser.error(f"TOTAL must be a whole number from 1 to {sampled_shards.MOST_SHARDS}")
         return _plan_shards(job, int(total))
     if arguments.extra_only and not arguments.run:
         parser.error("--extra-only goes with --run")
