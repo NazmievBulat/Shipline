@@ -22,6 +22,7 @@ import itertools
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -99,13 +100,17 @@ READER_KINDS = {
     "load.mjs": 'export const file = "{name}";\n',
     "load.go": 'package {package}\nconst F = "{name}"\n',
     "seed.unknown": "{name}\n",
+    # Build files in a plain format run what they name.
+    "CMakeLists.txt": "add_test(NAME t COMMAND runner {name})\n",
+    "package.json": '{{"scripts": {{"seed": "load {name}"}}}}\n',
     # Plain data: it names the file but reads nothing; inside a data glob it passes the change on.
     "notes.txt": "{name}\n",
     "index.json": '["{name}"]\n',
     "basic.feature": "Given {name}\n",
     "out.golden": "{name}\n",
+    "index.md": "![scenario]({name})\n",
 }
-PLAIN = {"notes.txt", "index.json", "basic.feature", "out.golden"}
+PLAIN = {"notes.txt", "index.json", "basic.feature", "out.golden", "index.md"}
 # Inside the data glob, outside every tree, and inside the Go module.
 PLACES = {"inside": "fixtures", "outside": "tools", "module": "server"}
 FOUND = ("named", "declared")
@@ -138,11 +143,13 @@ def reader_answers(tmp_path_factory: pytest.TempPathFactory) -> dict:
         files[data] = "{}\n"
         files[reader] = text
         files[f"ci/w{index:03d}.txt"] = f"run {reader}\n"
+        files[f"ci/v{index:03d}.txt"] = f"run ci/w{index:03d}.txt\n"
         names.append(Path(data).name)
         jobs[f"own {index:03d}"] = {"paths": [reader]}
         if kind == "load.go" and place == "module":
             jobs[f"own {index:03d}"]["go"] = [f"./r{index:03d}"]
         jobs[f"wrap {index:03d}"] = {"paths": [f"ci/w{index:03d}.txt"]}
+        jobs[f"outer {index:03d}"] = {"paths": [f"ci/v{index:03d}.txt"]}
         if found == "declared":
             readers[data] = [reader]
     files["server/leaf/leaf.go"] = f'package leaf\nconst V = 1\nconst F = "{" ".join(names)}"\n'
@@ -178,10 +185,15 @@ def test_a_reader_keeps_what_it_keeps_when_it_changes_itself(reader_answers: dic
     index, kind, place, found = case
     data_path, reader_path, _ = _reader_case(*case)
     data, reader = reader_answers[case]
+    own = {f"own {index:03d}", f"wrap {index:03d}", f"outer {index:03d}"}
     if kind in PLAIN and place == "inside" and found == "named":
-        # Plain data reads nothing. It passes the change on: the jobs that name it still run.
-        assert data["jobs"]["whole"] or f"own {index:03d}" in _names(data["jobs"]), data["jobs"]
+        # Plain data reads nothing. It passes the change on: the jobs whose paths cover it, and
+        # the files that name it and the files naming those, still run.
+        assert data["jobs"]["whole"] or own <= _names(data["jobs"]), data["jobs"]
         assert reader_path not in data["data"]["tests"], data["data"]
+        return
+    if kind == "index.md" and found == "named":
+        # Documentation outside a data glob names files without reading them.
         return
     assert _covers(data["jobs"], reader["jobs"], "matrix"), (data["jobs"], reader["jobs"])
     # A suite runs whole for any change its graph does not hold, but a reader that another
@@ -189,9 +201,9 @@ def test_a_reader_keeps_what_it_keeps_when_it_changes_itself(reader_answers: dic
     if not (Path(reader_path).suffix in {".ts", ".mjs"} and place != "module"):
         assert _covers(data["go"], reader["go"], "tests"), (data["go"], reader["go"])
     assert data["data"]["whole"] or reader_path in data["data"]["tests"], data["data"]
-    # The reader's own job and the wrapper that runs it are never skipped.
-    assert data["jobs"]["whole"] or {f"own {index:03d}", f"wrap {index:03d}"} <= _names(data["jobs"]), (
-        data_path, data["jobs"])
+    # The reader's own job, the wrapper that runs it and the one that runs the wrapper are never
+    # skipped.
+    assert data["jobs"]["whole"] or own <= _names(data["jobs"]), (data_path, data["jobs"])
 
 
 @needs_go
@@ -199,6 +211,88 @@ def test_the_reader_property_is_not_vacuous(reader_answers: dict) -> None:
     """Most cases must stay narrow, or the property above proves nothing."""
     narrow = [case for case, (data, _) in reader_answers.items() if not data["jobs"]["whole"]]
     assert len(narrow) >= len(READER_CASES) // 2, len(narrow)
+
+
+def _read(package: str, name: str) -> str:
+    return (f'package {package}\nimport ("testing"; "os")\n'
+            f'func TestRead(t *testing.T) {{ _, _ = os.ReadFile("{name}") }}\n')
+
+
+_TESTDATA = {**_go_config(leaf={"go": ["./leaf", ".", "./ext"]}, user={"go": ["./user"]},
+                          shared={"go": ["./shared"]}), "data": {"paths": ["server/**/testdata/**"]}}
+
+
+@needs_go
+def test_data_that_reads_is_placed_by_its_own_readers(tmp_path: Path) -> None:
+    """A manifest in `testdata` that includes another fixture is data and a reader at once.
+    A change to the included fixture is placed by the manifest's readers, as the manifest's own
+    change is, rather than running every job."""
+    files = {**GO_FILES, "server/leaf/testdata/base.yaml": "kind: x\n",
+             "server/leaf/testdata/kustomization.yaml": "resources: [base.yaml]\n",
+             "server/leaf/leaf_test.go": _read("leaf", "testdata/kustomization.yaml")}
+    made = Repo(tmp_path, files, _TESTDATA)
+    answers = _evaluate(made, [{"server/leaf/testdata/base.yaml"},
+                               {"server/leaf/testdata/kustomization.yaml"}])
+    for answer in answers:
+        assert not answer["jobs"]["whole"] and _names(answer["jobs"]) == {"leaf"}, answer["jobs"]
+        assert answer["go"]["tests"] == [".", "./ext", "./leaf"], answer["go"]
+
+
+@needs_go
+def test_the_readers_of_a_reader_are_followed(tmp_path: Path) -> None:
+    """A migration is run by a script, and a Go test runs the script. The migration's change
+    reaches the test's job, as the script's own change does."""
+    files = {**GO_FILES, "db/001.sql": "select 1;\n", "scripts/migrate.sh": "psql -f db/001.sql\n",
+             "server/leaf/leaf_test.go": _read("leaf", "../../scripts/migrate.sh")}
+    made = Repo(tmp_path, files, _go_config(leaf={"go": ["./leaf"]}, rest={"go": ["./user", "./ext", "./shared", "."]},
+                                            db={"paths": ["db/**"]}, scripts={"paths": ["scripts/**"]}))
+    migration, script = _evaluate(made, [{"db/001.sql"}, {"scripts/migrate.sh"}])
+    assert _names(migration["jobs"]) == _names(script["jobs"]) | {"db"} == {"db", "scripts", "leaf", "rest"}, (
+        migration["jobs"], script["jobs"])
+
+
+@needs_go
+def test_a_test_that_names_an_embedded_file_is_selected_in_the_suite_and_the_matrix(tmp_path: Path) -> None:
+    files = {**GO_FILES, "server/leaf/seed.sql": "select 1;\n",
+             "server/leaf/leaf.go": 'package leaf\nimport _ "embed"\n//go:embed seed.sql\nvar Seed string\nconst V = 1\n',
+             "server/user/seed_test.go": _read("user", "../leaf/seed.sql")}
+    made = Repo(tmp_path, files, {key: value for key, value in _TESTDATA.items() if key != "data"})
+    [answer] = _evaluate(made, [{"server/leaf/seed.sql"}])
+    assert answer["go"]["tests"] == [".", "./ext", "./leaf", "./user"], answer["go"]
+    assert _names(answer["jobs"]) == {"leaf", "user"}, answer["jobs"]
+
+
+@needs_go
+def test_documentation_and_a_link_inside_a_data_glob_pass_a_change_on(tmp_path: Path) -> None:
+    """A page of fixtures that shows an image, and a tracked link to the current version of a
+    fixture, each name a file. Tests read the page and the link, not the file."""
+    files = {**GO_FILES, "server/leaf/testdata/a.png": "png\n", "server/leaf/testdata/v2.json": "{}\n",
+             "server/leaf/testdata/index.md": "![logo](a.png)\n",
+             "server/leaf/leaf_test.go": ('package leaf\nconst Page, Current = '
+                                          '"testdata/index.md", "testdata/current.json"\n'),
+             "server/user/user_test.go": GO_FILES["server/user/user_test.go"]
+             + "// ../leaf/testdata/a.png ../leaf/testdata/v2.json\n"}
+    made = Repo(tmp_path, files, _TESTDATA)
+    made.git("rm", "--quiet", "--cached", "server/leaf/testdata/v2.json")
+    (made.repo / "server/leaf/testdata/current.json").symlink_to("v2.json")
+    made.git("add", "-A")
+    made.git("commit", "--quiet", "-m", "Link")
+    for answer in _evaluate(made, [{"server/leaf/testdata/a.png"}, {"server/leaf/testdata/v2.json"}]):
+        assert {"leaf", "user"} <= _names(answer["jobs"]) and not answer["jobs"]["whole"], answer["jobs"]
+        assert {"./leaf", "./user"} <= set(answer["go"]["tests"]), answer["go"]
+
+
+def test_a_long_chain_of_data_is_read_once(tmp_path: Path) -> None:
+    """Each file is read once however long a chain of data files naming each other is."""
+    files = {f"data/c{at:04d}.json": f'["c{at + 1:04d}.json"]\n' for at in range(300)}
+    files.update({f"other/f{at:04d}.txt": "x" * 2000 + "\n" for at in range(2000)})
+    files["tools/check.sh"] = "load data/c0000.json\n"
+    made = Repo(tmp_path, files, {"repository": REPOSITORY, "data": {"paths": ["data/**"]},
+                                  "jobs": {"check": {"paths": ["tools/**"]}, "other": {"paths": ["other/**"]}}})
+    started = time.monotonic()
+    [answer] = _evaluate(made, [{"data/c0299.json"}])
+    assert time.monotonic() - started < 20
+    assert _names(answer["jobs"]) == {"check"} and answer["data"]["tests"] == ["tools/check.sh"], answer
 
 
 # 2. A whole-suite request read from the wrong commit.

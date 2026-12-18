@@ -133,16 +133,18 @@ installation separate from untrusted checkout contents.
 Set `data.paths` to data globs and `data.schemas` to schemas whose changes require whole
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
 paths constructed at runtime. Shipline also scans every tracked file for the changed file's
-path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`, and a `README`,
-`LICENSE`, `NOTICE`, `CHANGELOG`, `AUTHORS` or `COPYING` without a suffix), `shipline.json`
-and symbolic links, whose tracked targets are scanned on their own.
+path or name, except `shipline.json` and documentation outside the data globs (`.md`,
+`.markdown`, `.rst`, `.adoc`, and a `README`, `LICENSE`, `NOTICE`, `CHANGELOG`, `AUTHORS` or
+`COPYING` without a suffix). A tracked symbolic link names its target. Each file is read once.
 
 Every file that names a changed data file, or that `data.readers` declares, is a reader, wherever
 it is and whether a data glob matches it or not: code, scripts, build files such as a `Makefile`
 or `Dockerfile`, compose files, configuration, CI configuration and files of any other kind. The
 one exception is plain data that a data glob matches and that `data.readers` does not declare:
 JSON (`.json`, `.jsonl`, `.ndjson`, `.json5`, `.jsonc`, `.geojson`), `.csv`, `.tsv`, `.txt`,
-`.golden`, `.snap`, `.feature`, images, PDFs and documentation. Plain data reads nothing. A
+`.golden`, `.snap`, `.feature`, images, PDFs and documentation, except build and tool files in
+those formats, such as `CMakeLists.txt`, `requirements.txt`, `package.json` or a
+`tsconfig.json`, which are readers. Plain data reads nothing. A
 plain data file that names another, such as an index of scenarios, passes the change on: the
 files that name it become readers of the file it names, and the graph that holds it and the jobs
 whose `paths` cover it are reached as well. Any other kind is a reader, so a kind Shipline does
@@ -150,7 +152,9 @@ not know can only widen a selection. YAML, TOML and XML are readers, since compo
 build configuration use them. A file a data glob matches that is not plain data, such as a
 loader or a seed script beside its scenarios, is data and a reader at once. Changed itself, it
 is placed as code, by its graph and its `paths` jobs, and the files that name it are its
-readers. A CI workflow is a reader even when a data glob matches it.
+readers. As a reader of another data file it is placed the same way, by its own readers: a
+manifest in `testdata` that includes another fixture is placed by the test that reads the
+manifest. A CI workflow is a reader even when a data glob matches it.
 
 The scan sees names, not paths built at run time: a reader that lists a folder, as in
 `os.ReadDir("../data/scenarios")`, must be declared in `data.readers`, or a change that
@@ -192,8 +196,11 @@ runs less than a change to one of its readers. A changed file that is not data a
 selector claims, such as a migration outside every module and root, runs the jobs whose
 `paths` match it, or the whole matrix if none do. In the job matrix every changed file that
 is not data, and every reader that is not data, is also scanned for readers by name, as data
-is, and the jobs those readers reach run as well. An example is a CI script that runs a seed
-inside the Go module. Those readers only add jobs; a reader that is CI configuration adds none. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+is, and so are those readers in turn; the jobs they reach run as well. Examples are a CI script
+that runs a seed inside the Go module, and a Go test that runs a migration script. Those
+readers only add jobs; a reader that is CI configuration adds none and is not followed. A suite
+adds, in the same way, the tests its graph reaches through such readers, such as a test that
+reads a file another package embeds. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
 runs that selector's jobs, as it runs its suite whole.
 

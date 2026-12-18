@@ -1,12 +1,13 @@
 """Locate readers of changed data without running repository code."""
 
+import os
 import re
 from pathlib import Path, PurePosixPath
 
 from selection import Unavailable, inside, matches, matching, under
 from workflow_config import FILE
 
-# Documentation names files without reading them, so it is never a reader.
+# Documentation names files without reading them: outside a data glob it is never a reader.
 _DOCUMENTS = {".md", ".markdown", ".rst", ".adoc"}
 _DOCUMENT_NAMES = {"readme", "license", "licence", "notice", "changelog", "authors", "copying"}
 # Plain data: formats that hold values and run nothing. A file of one of these kinds that a data
@@ -16,6 +17,13 @@ _DOCUMENT_NAMES = {"readme", "license", "licence", "notice", "changelog", "autho
 _PLAIN = _DOCUMENTS | {".json", ".jsonl", ".ndjson", ".json5", ".jsonc", ".geojson", ".csv",
                        ".tsv", ".txt", ".golden", ".snap", ".feature", ".png", ".jpg", ".jpeg",
                        ".gif", ".webp", ".ico", ".pdf"}
+
+
+# Build and tool configuration in a plain format, which runs or loads the files it names.
+_BUILD = re.compile(r"cmakelists\.txt|requirements.*\.txt|constraints.*\.txt|package\.json"
+                    r"|(?:ts|js)config.*\.json|.*config.*\.json5?|.*rc\.json|deno\.jsonc?"
+                    r"|composer\.json|(?:project|workspace|angular|nx|turbo|lerna|vercel|firebase)"
+                    r"\.json|app\.json|manifest\.json|devcontainer\.json|.*\.(?:runsettings|tasks)\.json")
 
 
 def document(path: str) -> bool:
@@ -31,32 +39,68 @@ def data_paths(files: set[str], config: dict) -> set[str]:
     return matching(files, config.get("paths", []))
 
 
-def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[str]]:
-    """The candidates that name each path, by its path or its basename."""
-    by_name: dict[str, set[str]] = {}
-    for path in paths:
-        by_name.setdefault(Path(path).name, set()).add(path)
-    found: dict[str, set[str]] = {path: set() for path in paths}
-    # Include the basename so a path relative to a spec, package or fixture directory also
-    # counts. A basename shared by several data files may select additional readers.
-    names = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
-        re.escape(name.encode()) for name in sorted(by_name)) + rb")(?![\w.-])")
-    for source in candidates:
-        path = root / source
+_TOKEN = re.compile(rb"[\w.-]+")
+
+
+class Names:
+    """Which tracked files name which file names. Each file is read once, however many files a
+    selection asks about: a name counts where it stands alone, between characters that cannot
+    be part of a file name, so an index of the words in each file answers every name."""
+
+    def __init__(self, root: Path, files: set[str]):
+        self.root = root
+        self.files = sorted(path for path in files if path != FILE)
+        self._index: dict[bytes, set[str]] | None = None
+
+    def _text(self, source: str) -> bytes | None:
+        path = self.root / source
         try:
-            if path.is_symlink() or path.is_dir():
-                # A link's tracked target is scanned on its own, and a submodule's files are
-                # not this checkout's.
-                continue
-            text = inside(root, source).read_bytes()
+            if path.is_symlink():
+                # A link names its target, as a reader names a file.
+                parent = PurePosixPath(source).parent.as_posix()
+                inside(self.root, parent)
+                return os.fsencode(os.readlink(path))
+            if path.is_dir():
+                # A submodule's files are not this checkout's.
+                return None
+            return inside(self.root, source).read_bytes()
         except OSError as error:
-            if isinstance(error, FileNotFoundError) and not path.exists():
-                continue
+            if isinstance(error, FileNotFoundError) and not path.exists() and not path.is_symlink():
+                return None
             raise Unavailable("a potential data reader could not be read") from None
-        for match in names.finditer(text):
-            for named in by_name[match[0].decode()]:
-                found[named].add(source)
-    return found
+
+    def named(self, names: set[str]) -> dict[str, set[str]]:
+        """The files that name each name."""
+        if self._index is None:
+            self._index = {}
+            for source in self.files:
+                for word in set(_TOKEN.findall(self._text(source) or b"")):
+                    self._index.setdefault(word, set()).add(source)
+        found = {}
+        odd = set()
+        for name in names:
+            if _TOKEN.fullmatch(name.encode()):
+                found[name] = set(self._index.get(name.encode(), ()))
+            else:
+                odd.add(name)
+        if odd:
+            # A name with a character outside the index, such as a space, is searched for.
+            pattern = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
+                re.escape(name.encode()) for name in sorted(odd)) + rb")(?![\w.-])")
+            for name in odd:
+                found[name] = set()
+            for source in self.files:
+                for match in pattern.finditer(self._text(source) or b""):
+                    found[match[0].decode()].add(source)
+        return found
+
+
+def _named(names: Names, candidates: set[str], paths: set[str]) -> dict[str, set[str]]:
+    """The candidates that name each path, by its path or its basename."""
+    # The basename counts, so a path relative to a spec, package or fixture directory also
+    # does. A basename shared by several data files may select additional readers.
+    found = names.named({PurePosixPath(path).name for path in paths})
+    return {path: found[PurePosixPath(path).name] & candidates for path in paths}
 
 
 def declared(path: str, config: dict) -> bool:
@@ -67,22 +111,27 @@ def plain(path: str, config: dict) -> bool:
     """Whether a data file only passes a change on, and reads nothing itself."""
     return (matches(path, config.get("paths", [])) and not under(path, ".github/workflows")
             and (document(path) or PurePosixPath(path).suffix.lower() in _PLAIN)
+            and not _BUILD.fullmatch(PurePosixPath(path).name.lower())
             and not declared(path, config))
 
 
-def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
+def readers(root: Path, files: set[str], paths: set[str], config: dict,
+            names: Names | None = None) -> dict[str, set[str]]:
     """Each path's readers: every file that names it or is declared to read it, and in turn
     every file that names one of those that a data glob matches. A plain data file among them,
     such as an index of scenarios, only passes the change on; `plain` tells it apart."""
     if not paths:
         return {}
     data = config.get("paths", [])
-    candidates = sorted(path for path in files
-                        if path != FILE and not document(path))
+    names = names or Names(root, files)
+    # Documentation names files without reading them. Inside a data glob it is plain data that
+    # passes a change on, such as a page of fixtures that embeds an image.
+    candidates = {path for path in files
+                  if path != FILE and (not document(path) or matches(path, data))}
     edges: dict[str, set[str]] = {}
     frontier = set(paths)
     while frontier:
-        level = _named(root, candidates, frontier)
+        level = _named(names, candidates, frontier)
         for path in frontier:
             level[path] |= set().union(*(
                 matching(files, globs) for glob, globs in config.get("readers", {}).items()

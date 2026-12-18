@@ -83,8 +83,13 @@ class Selection:
         it in turn. Found once per path, so a file reads the same whether it changed itself or
         is the reader of a change."""
         if missing := paths - self._namers.keys():
-            self._namers.update(select_data.readers(self.root, self.files, missing, self.config.data or {}))
+            self._namers.update(select_data.readers(self.root, self.files, missing, self.config.data or {},
+                                                    self.names))
         return {path: self._namers[path] for path in paths}
+
+    @cached_property
+    def names(self) -> select_data.Names:
+        return select_data.Names(self.root, self.files)
 
     def data(self, path: str) -> bool:
         return bool(self.config.data) and bool(select_data.data_paths({path}, self.config.data))
@@ -105,6 +110,18 @@ class Selection:
         if self.data(path):
             return set()
         return self.namers({path})[path] - {path}
+
+    def soft(self, path: str) -> set[str]:
+        """The readers of a file that is not data, and their readers in turn, such as a script
+        that runs a migration and the test that runs the script. A reader that is CI
+        configuration is left out: it names every script it runs."""
+        found, pending = set(), [path]
+        while pending:
+            for reader in sorted(self.loose(pending.pop()) - found - {path}):
+                if not self.whole_for("data", reader):
+                    found.add(reader)
+                    pending.append(reader)
+        return found
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -206,6 +223,12 @@ class Selection:
                 # Data, such as an index that names the changed file, reads nothing itself:
                 # only its language, or the graph that holds it, places it.
                 unmapped = kind in self.claims(source, tree=False)
+            elif self.data(source) and kind not in self.claims(source, tree=False):
+                # Data that reads too, such as a manifest that includes the changed file, is
+                # placed by its own readers, as it is when it changes itself.
+                claimed = self.claims(source)
+                unmapped = (kind in claimed or (unclaimed and not claimed)) and not (
+                    self.namers({source})[source] & mapped)
             else:
                 claimed = self.claims(source)
                 unmapped = kind in claimed or (unclaimed and not claimed)
@@ -250,14 +273,25 @@ class Selection:
                     if not picks:
                         reason = f"unmapped data input: {path}"
                 else:
-                    picks, reason = self.impact(kind, path, {path} | self.data_readers.get(path, set()))
+                    readers = self.data_readers.get(path, set())
+                    picks, reason = self.impact(kind, path, {path} | readers)
                 if reason or picks is None:
                     return Answer(set(), total, reason or f"unmapped {kind} input: {path}", True)
                 tests.update(picks)
+                if kind != "data":
+                    tests.update(self._soft_tests(kind, {path} | readers))
             return Answer(tests, total, "selected by data readers" if kind == "data"
                           else f"selected by {kind} dependencies and data readers")
         except Unavailable as error:
             return Answer(set(), total, self.whole or str(error), True)
+
+    def _soft_tests(self, kind: str, sources: set[str]) -> set[str]:
+        """Tests the graph reaches through the readers of a changed file or of its readers
+        that name it, such as a test that reads a file a package embeds. They only add tests."""
+        loaded = self.go_graph if kind == "go" else self.ts_graph
+        graph = loaded if kind == "go" else loaded[0]
+        readers = set().union(*(self.soft(source) for source in sources if not self.data(source)))
+        return graph.reached(readers & graph.owners.keys())
 
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
         impacts = {}
@@ -316,13 +350,12 @@ class Selection:
         direct = self._direct(parts, kinds, path, {path})
         if not direct:
             return direct
-        for reader in sorted(self.loose(path)):
-            if not self.whole_for("data", reader):
-                direct |= self._direct(parts, kinds, reader, {reader})
+        for reader in sorted(self.soft(path)):
+            direct |= self._direct(parts, kinds, reader, {reader})
         return direct
 
     def _place(self, parts: list[JobPart], kinds: set[str], path: str,
-               readers: set[str] | None) -> set[str] | str:
+               readers: set[str] | None, placing: frozenset[str] = frozenset()) -> set[str] | str:
         """The jobs a changed path reaches, or why the whole matrix runs. Each reader is placed
         here as it would be if it had changed itself, so a change to data never reaches less
         than a change to one of its readers."""
@@ -347,7 +380,17 @@ class Selection:
         # Each reader that is not plain data must reach a job of its own, as it would if it
         # changed itself, even when another reader already reaches one.
         for reader in sorted(reader for reader in readers if not self.plain(reader)):
-            reached = self._own(parts, kinds, reader)
+            if reader in placing:
+                continue
+            if self.data(reader):
+                # Data that reads too, such as a manifest that includes the changed file, is
+                # placed by its own readers, as it is when it changes itself.
+                reached = self._place(parts, kinds, reader, self.namers({reader})[reader],
+                                      placing | {path})
+                if isinstance(reached, str):
+                    return reached
+            else:
+                reached = self._own(parts, kinds, reader)
             if not reached:
                 return f"change reaches no configured job: {reader} reads {path}"
             direct |= reached
