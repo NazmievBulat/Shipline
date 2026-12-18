@@ -1221,6 +1221,36 @@ def test_selection_gate_proves_omitted_shards_only_on_the_noted_tree(selection_r
     assert passed == ["CI: what to run"]
 
 
+@pytest.mark.parametrize("listed, excused", [
+    (["CI: sweep (2 of 2)", "CI: server tests", "CI: browser (1 of 2)", "CI: browser (2 of 2)",
+      "CI: image", "CI: deploy"], True),
+    (["CI: sweep (2 of 2)", "CI: sweep (2 of 2)", "CI: server tests", "CI: browser (1 of 2)",
+      "CI: browser (2 of 2)", "CI: image", "CI: deploy"], False),
+], ids=["each-once", "one-twice"])
+def test_selection_gate_reads_one_notice_listing_every_skip(
+    selection_repo: Workflow, listed: list[str], excused: bool
+) -> None:
+    done = _python(selection_repo, textwrap.dedent("""\
+        import json
+        import merge_gate as g
+        from merge_checks import matrix_unproven
+        tree, merge, head = "a" * 40, "b" * 40, "c" * 40
+        template = {"status": "completed", "conclusion": "success"}
+        parts = [{"name": "CI: what to run", **template}, {"name": "CI: sweep (1 of 2)", **template}]
+        listed = json.loads(sys.argv[2])
+        g.job_notes = lambda job: [
+            {"title": "Merge tested", "message": merge}, {"title": "Files tested", "message": tree},
+            {"title": "Shipline job skipped",
+             "message": json.dumps([{"name": name, "reason": "no matching inputs"} for name in listed])},
+        ]
+        g.api = lambda *args: {"tree": {"sha": tree}, "parents": [{"sha": "d" * 40}, {"sha": head}]}
+        print(json.dumps(matrix_unproven({"event": "pull_request", "head_sha": head}, parts)))
+        """), json.dumps(listed))
+    assert done.returncode == 0, done.stderr
+    unproven = json.loads(done.stdout)
+    assert unproven == ([] if excused else ["CI: sweep (2 of 2)"]), unproven
+
+
 def test_selection_backtest_prints_a_miss_first(selection_repo: Workflow) -> None:
     base = selection_repo.git("rev-parse", "HEAD")
     (selection_repo.repo / "image/Dockerfile").write_text("FROM scratch\n# build\n")
@@ -1327,7 +1357,10 @@ def test_selection_jobs_writes_github_matrix_and_notices(selection_repo: Workflo
     assert {note["title"]: note["message"] for note in notes}["Files tested"] == selection_repo.git(
         "rev-parse", "HEAD^{tree}"
     )
-    assert len([note for note in notes if note["title"] == "Shipline job skipped"]) == 5
+    # One notice lists every skipped row, so a large matrix stays inside GitHub's per-step
+    # annotation limits.
+    skips = [note for note in notes if note["title"] == "Shipline job skipped"]
+    assert len(skips) == 1 and len(json.loads(skips[0]["message"])) == 5, skips
 
     output.unlink()
     done = selection_repo.shipline("select", "jobs", "HEAD^2", "--github", env=env)

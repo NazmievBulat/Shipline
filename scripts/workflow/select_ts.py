@@ -7,8 +7,8 @@ from pathlib import Path
 
 from selection import GRAPH_SECONDS, Graph, Unavailable, inside, matches, run, under
 
-_TESTS = ["**/*.test.ts", "**/*.spec.ts", "**/*.test.tsx", "**/*.spec.tsx",
-          "**/*.test.mts", "**/*.spec.mts", "**/*.test.cts", "**/*.spec.cts"]
+_TESTS = [f"**/*.{kind}.{suffix}" for suffix in ("ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs")
+          for kind in ("test", "spec")]
 _MANIFESTS = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml",
               "yarn.lock", "bun.lock", "bun.lockb"}
 
@@ -196,7 +196,13 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       }
     }
     if (!resolved && !isBuiltin(name)) {
-      throw new Error("a TypeScript import could not be resolved");
+      // A relative import of a tracked file the compiler does not resolve, such as a
+      // stylesheet or an image, is an edge to that file.
+      const target = /^\.\.?\//.test(name) ? path.resolve(path.dirname(absolute), name) : null;
+      if (target === null || !files.has(relative(target)) || extension.test(target)) {
+        throw new Error("a TypeScript import could not be resolved");
+      }
+      add(target);
     }
   }
   for (const reference of source.referencedFiles) {
@@ -211,6 +217,30 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
   }
   function named(node, name) {
     return ts.isIdentifier(node) && node.text === name;
+  }
+  function outer(node) {
+    let parent = node.parent;
+    while (parent && parent.expression === node && (ts.isParenthesizedExpression(parent) ||
+           ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isTypeAssertionExpression(parent) ||
+           (ts.isSatisfiesExpression && ts.isSatisfiesExpression(parent)))) {
+      node = parent;
+      parent = node.parent;
+    }
+    return [node, parent];
+  }
+  // `require` that is called, read for a member (require.resolve, require.cache), tested with
+  // typeof or declared loads nothing the graph misses. Passed around, it can load anything.
+  function boundRequire(node) {
+    const [self, parent] = outer(node);
+    return (ts.isCallExpression(parent) && parent.expression === self) ||
+      (ts.isPropertyAccessExpression(parent) && parent.expression === self) ||
+      ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent) ||
+      (parent.name === node && !ts.isShorthandPropertyAssignment(parent));
+  }
+  function moduleUrl(node) {
+    const base = node && bare(node);
+    return base && ts.isPropertyAccessExpression(base) && base.name.text === "url" &&
+      ts.isMetaProperty(bare(base.expression));
   }
   function visit(node) {
     if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
@@ -236,7 +266,15 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
         resolve(undefined);
       } else if (object && (named(object, "jest") || named(object, "vi")) && frameworkLoaders.has(member.name.text)) {
         resolve(node.arguments[0]);
+      } else if (named(callee, "createRequire") || (member && member.name.text === "createRequire")) {
+        // A require of its own, which the graph cannot follow.
+        resolve(undefined);
       }
+    } else if (ts.isNewExpression(node) && named(bare(node.expression), "URL") && moduleUrl(node.arguments?.[1])) {
+      // new URL("./worker.ts", import.meta.url) hands a module to a worker or loader.
+      resolve(undefined);
+    } else if (named(node, "require") && !boundRequire(node)) {
+      resolve(undefined);
     } else if (ts.isPropertyAccessExpression(node) && (named(node.expression, "exports") ||
                (named(node.expression, "module") && node.name.text === "exports"))) {
       commonjs = true;

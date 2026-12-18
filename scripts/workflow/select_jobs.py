@@ -110,20 +110,22 @@ class Selection:
         return None
 
     def claims(self, source: str, *, tree: bool = True) -> set[str]:
-        """The configured selectors a file belongs to without reading a graph.
+        """The selectors a file belongs to without reading a graph.
 
-        Its language decides, by suffix, whether or not that selector is configured: Go tests
-        do not run a TypeScript file. A file in neither language, such as an SQL seed or a
-        shell script, belongs to each configured selector whose module or roots hold it. Every
-        rule that asks which selector a file is left to uses this one answer.
+        A file is its language's (by suffix) where that selector is configured and its module or
+        roots hold the file. Otherwise each language that names it and each configured selector
+        whose module or roots hold it claims it: a JavaScript asset in the Go module with no
+        TypeScript root around it is Go's as well, and a Go file outside the module is still
+        Go's. Every rule that asks which selector a file is left to uses this one answer.
         """
         suffix = Path(source).suffix.lower()
-        by_language = {kind for kind, suffixes in _LANGUAGES.items() if suffix in suffixes}
-        if by_language or not tree:
-            return by_language
-        return {kind for kind in _LANGUAGES if getattr(self.config, kind) and (
+        language = {kind for kind, suffixes in _LANGUAGES.items() if suffix in suffixes}
+        if not tree:
+            return language
+        trees = {kind for kind in _LANGUAGES if getattr(self.config, kind) and (
             under(source, self.config.go["module"]) if kind == "go"
             else select_ts.roots(source, self.config.ts))}
+        return (language & trees) or (language | trees)
 
     def impact(self, kind: str, path: str, sources: set[str], *,
                unclaimed: bool = True) -> tuple[set[str] | None, str | None]:
@@ -210,9 +212,10 @@ class Selection:
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
         impacts = {}
         for kind in sorted(kinds):
-            # The same claim as in a suite: a data path with readers counts by its language only.
-            reached = any(kind in self.claims(source, tree=source != path or len(sources) == 1)
-                          or self.whole_for(kind, source) for source in sources)
+            # A data path inside this selector's tree counts here too: with no reader in its
+            # graph, the selector runs whole, as its suite does.
+            reached = any(kind in self.claims(source) or self.whole_for(kind, source)
+                          for source in sources)
             if kind == "go":
                 graph = self.go_graph
             else:
@@ -346,8 +349,9 @@ def _files(path: Path) -> set[str]:
 def _github(config: workflow_config.Config, answer: dict, output: str, merge: str | None) -> None:
     for note in ci_proof.notes({}, config, commit=merge):
         print(note)
-    for skipped in answer["skipped"]:
-        print(ci_proof.notice(SKIP_NOTE, json.dumps(skipped)))
+    if answer["skipped"]:
+        # One notice lists every skipped row: GitHub keeps only a few annotations per step.
+        print(ci_proof.notice(SKIP_NOTE, json.dumps(answer["skipped"], separators=(",", ":"))))
     # GitHub step outputs are one JSON line. Every row and notice is encoded as data.
     with open(output, "a", encoding="utf-8") as target:
         print("matrix=" + json.dumps(answer["matrix"], separators=(",", ":")), file=target)

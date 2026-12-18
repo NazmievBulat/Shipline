@@ -237,12 +237,16 @@ def matrix_unproven(
         if note.get("title") != SKIP_NOTE:
             continue
         try:
-            claim = json.loads(note["message"])
-            name, reason = claim["name"], claim["reason"]
+            claims = json.loads(note["message"])
         except (KeyError, TypeError, ValueError, RecursionError):
             continue
-        if isinstance(name, str) and isinstance(reason, str) and reason.strip():
-            skipped[name] = skipped.get(name, 0) + 1
+        # The planner lists every skipped row in one notice; a single row is read as well.
+        for claim in claims if isinstance(claims, list) else [claims]:
+            if not isinstance(claim, dict):
+                continue
+            name, reason = claim.get("name"), claim.get("reason")
+            if isinstance(name, str) and isinstance(reason, str) and reason.strip():
+                skipped[name] = skipped.get(name, 0) + 1
     return unproven + [name for name in missing if skipped.get(name) != 1]
 
 

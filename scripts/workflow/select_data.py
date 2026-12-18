@@ -30,14 +30,15 @@ def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[
     names = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
         re.escape(name.encode()) for name in sorted(by_name)) + rb")(?![\w.-])")
     for source in candidates:
+        path = root / source
         try:
-            path = inside(root, source)
-            if path.is_dir():
-                # A submodule: its files are not this checkout's.
+            if path.is_symlink() or path.is_dir():
+                # A link's tracked target is scanned on its own, and a submodule's files are
+                # not this checkout's.
                 continue
-            text = path.read_bytes()
+            text = inside(root, source).read_bytes()
         except OSError as error:
-            if isinstance(error, FileNotFoundError) and not (root / source).exists():
+            if isinstance(error, FileNotFoundError) and not path.exists():
                 continue
             raise Unavailable("a potential data reader could not be read") from None
         for match in names.finditer(text):

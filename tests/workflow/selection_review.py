@@ -12,6 +12,9 @@ from workflow.selection_break_134 import (
 )
 
 needs_ts = pytest.mark.skipif(not __import__("shutil").which("tsc"), reason="TypeScript is not installed")
+needs_both = pytest.mark.skipif(
+    not (__import__("shutil").which("go") and __import__("shutil").which("tsc")),
+    reason="Go and TypeScript are not both installed")
 sys.path.insert(0, str(SCRIPTS))
 import select_go  # noqa: E402
 
@@ -125,21 +128,28 @@ def test_a_data_reader_in_another_language_leaves_the_go_selection_narrow(tmp_pa
     assert "./leaf" in answer["tests"], answer
 
 
-@needs_go
-def test_a_reader_in_another_language_inside_a_root_module_leaves_go_narrow(tmp_path: Path) -> None:
-    """With the module at the checkout root every file is under it, yet a TypeScript reader is
-    still not a Go input."""
+@needs_both
+@pytest.mark.parametrize("with_ts", [True, False], ids=["ts-roots-hold-it", "no-ts-selector"])
+def test_a_reader_in_another_language_inside_a_root_module_leaves_go_narrow(tmp_path: Path, with_ts: bool) -> None:
+    """With the module at the checkout root every file is under it, yet a TypeScript reader
+    that TypeScript's roots hold is still not a Go input. With no TypeScript selector to place
+    it, the module that holds it counts it (round four)."""
     files = {"go.mod": "module example-app\n\ngo 1.21\n", "data/a.json": "{}\n",
              "pkg/r.go": 'package pkg\nconst F = "a.json"\n',
              "pkg/r_test.go": 'package pkg\nimport "testing"\nfunc TestF(t *testing.T) { _ = F }\n',
-             "web/r.ts": 'export const f = "a.json";\n'}
-    made = Repo(tmp_path, files, {"repository": "example-org/example-app", "go": {"module": "."},
-                                  "data": {"paths": ["data/**"]}})
+             "web/r.ts": 'export const f = "a.json";\n', "web/tsconfig.json": "{}\n"}
+    config = {"repository": "example-org/example-app", "go": {"module": "."}, "data": {"paths": ["data/**"]}}
+    if with_ts:
+        config["ts"] = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
+    made = Repo(tmp_path, files, config)
     base = made.git("rev-parse", "HEAD")
     made.commit({"data/a.json": '{"a":1}\n'})
     answer = made.answer("go", base)
-    assert not answer["whole"], answer
-    assert answer["tests"] == ["./pkg"], answer
+    if with_ts:
+        assert not answer["whole"], answer
+        assert answer["tests"] == ["./pkg"], answer
+    else:
+        assert answer["whole"] and answer["reasons"] == ["unmapped go input: web/r.ts reads data/a.json"], answer
 
 
 @needs_go
@@ -193,11 +203,6 @@ def _claims_repo(tmp_path: Path, module: str, roots: list[str], extra: dict[str,
                                       {"ts": ["web/specs/page.spec.ts"]}]},
         },
     })
-
-
-needs_both = pytest.mark.skipif(
-    not (__import__("shutil").which("go") and __import__("shutil").which("tsc")),
-    reason="Go and TypeScript are not both installed")
 
 
 READERS = {"web/src/reader.ts": 'export {value} from "@/value";\nexport const file = "conf.json";\n'}
@@ -413,3 +418,102 @@ def test_a_data_file_named_by_another_data_file_reaches_that_file_s_readers(tmp_
     assert not answer["whole"], answer
     assert {"./leaf", "./shared", "./user"} <= set(answer["tests"]), answer
     assert made.answer("data", base)["tests"] == ["server/leaf/leaf.go", "server/shared/shared.go"]
+
+
+# Round four, review two.
+
+
+@needs_go
+@pytest.mark.parametrize("with_ts", [False, True], ids=["go-only", "ts-configured"])
+def test_a_script_file_inside_the_go_module_outside_the_ts_roots_is_go_s(tmp_path: Path, with_ts: bool) -> None:
+    """A JavaScript asset that a Go test reads at run time sits in the Go module. No TypeScript
+    root holds it, so the TypeScript selector cannot place it: the Go jobs must not be skipped."""
+    files = {**GO_FILES, "server/web/static/app.js": "console.log(1);\n",
+             "server/web/web.go": "package web\n",
+             "server/web/web_test.go": 'package web\nimport (\n"os"\n"testing"\n)\n'
+                                       'func TestA(t *testing.T) { _, _ = os.ReadFile("static/app.js") }\n'}
+    config = _go_config(**{"CI: go": {"go": ["./**"]}, "CI: image": {"paths": ["server/**"]}})
+    if with_ts:
+        files.update(TS_FILES)
+        config["ts"] = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
+        config["jobs"]["CI: browser"] = {"ts": ["web/specs/**"]}
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/web/static/app.js": "console.log(2);\n"})
+    assert made.answer("go", base)["whole"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "CI: go" in _names(plan), plan
+
+
+@needs_both
+def test_a_data_file_in_the_go_module_with_no_go_reader_runs_the_go_jobs(tmp_path: Path) -> None:
+    """A Go test reads a testdata folder without naming its files. The data file's only named
+    reader is a TypeScript spec. The Go suite runs whole, and so must the Go jobs."""
+    files = {**GO_FILES, **TS_FILES, "server/testdata/scenarios/basic.json": "{}\n",
+             "server/leaf/leaf_test.go": 'package leaf\nimport (\n"os"\n"testing"\n)\n'
+                                         'func TestS(t *testing.T) { _, _ = os.ReadDir("../testdata/scenarios") }\n',
+             "web/specs/page.spec.ts": 'export const url = "/";\nexport const f = "basic.json";\n'}
+    config = _go_config(**{"CI: go": {"go": ["./**"]}, "CI: browser": {"ts": ["web/specs/**"]}})
+    config.update(ts={"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+                  data={"paths": ["server/testdata/**"]})
+    made = Repo(tmp_path, files, config)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"server/testdata/scenarios/basic.json": '{"a":1}\n'})
+    assert made.answer("go", base)["whole"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or {"CI: go", "CI: browser"} <= _names(plan), plan
+
+
+@needs_ts
+def test_a_javascript_spec_is_a_test_by_default(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/old.spec.js": 'const {value} = require("../src/value");\nexports.v = value;\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] or "web/specs/old.spec.js" in answer["tests"], answer
+
+
+@needs_ts
+@pytest.mark.parametrize("loader", [
+    'import {createRequire} from "node:module";\nconst load = createRequire(__filename);\nexport const v = load("../src/value");\n',
+    'declare const require: any;\nconst r = require;\nexport const v = r("../src/value");\n',
+    'export const w = new URL("../src/value.ts", import.meta.url);\n',
+], ids=["create-require", "require-alias", "url-of-module"])
+def test_more_computed_loaders_run_the_typescript_suite_whole(tmp_path: Path, loader: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": loader})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import is computed at runtime"], answer
+
+
+@needs_ts
+def test_a_tracked_symbolic_link_elsewhere_does_not_make_data_whole(tmp_path: Path) -> None:
+    made = Repo(tmp_path, {**TS_FILES, "web/data/conf.json": '{"a":1}\n',
+                           "web/specs/page.spec.ts": 'export const url = "/";\nexport const f = "conf.json";\n'},
+                {"repository": "example-org/example-app",
+                 "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"}, "data": {"paths": ["web/data/**"]}})
+    (made.repo / "Dockerfile").symlink_to("image/Dockerfile")
+    made.git("add", "Dockerfile")
+    made.git("commit", "--quiet", "-m", "Link")
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/data/conf.json": '{"a":2}\n'})
+    answer = made.answer("ts", base)
+    assert answer == {"whole": False, "tests": ["web/specs/page.spec.ts"], "total": 2,
+                      "reasons": ["selected by ts dependencies and data readers"]}, answer
+
+
+@needs_ts
+def test_a_stylesheet_import_is_an_edge_to_the_stylesheet(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {
+        "web/src/types.d.ts": 'declare module "*.css";\n',
+        "web/src/style.css": "body {}\n",
+        "web/src/reader.ts": 'import "./style.css";\nexport {value} from "@/value";\n',
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/specs/page.spec.ts": 'export const url = "/x";\n'})
+    assert made.answer("ts", base)["tests"] == ["web/specs/page.spec.ts"]
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/style.css": "body { color: red }\n"})
+    answer = made.answer("ts", base)
+    assert answer["tests"] == ["web/specs/reader.spec.ts"] and not answer["whole"], answer

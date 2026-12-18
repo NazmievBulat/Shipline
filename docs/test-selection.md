@@ -39,7 +39,8 @@ rule for jobs that need different build constraints, or use path inputs for thos
 
 Set `ts.roots` to the source and test directories and `ts.tsconfig` to the project config.
 Use `ts.tests` to supply checkout-relative spec and test globs. Its default discovers
-`*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts` or `.cts` extensions. Put test runner
+`*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or
+`.cjs` extensions. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs.
 
@@ -49,8 +50,10 @@ named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve impor
 uses TypeScript's resolver with the project's path aliases and follows static imports,
 re-exports, literal dynamic imports, `require` and `require.resolve`, and the module named by
 a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`.
-Computed or unresolved imports use the whole suite, and so do loaders of computed module
-sets such as `import.meta.glob` and `require.context`. A JavaScript file that uses
+A relative import of a tracked file the compiler does not resolve, such as a stylesheet or
+an image, is an edge to that file. Computed or unresolved imports use the whole suite, and
+so do loaders the graph cannot follow: `import.meta.glob`, `require.context`,
+`createRequire`, `new URL(…, import.meta.url)`, and `require` passed around as a value. A JavaScript file that uses
 `require`, `exports` or `module.exports` is a CommonJS module, not a global source.
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
 the import graph as setup or data. Run setup using trusted tooling and keep the compiler
@@ -61,8 +64,8 @@ installation separate from untrusted checkout contents.
 Set `data.paths` to data globs and `data.schemas` to schemas whose changes require whole
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
 paths constructed at runtime. Shipline also scans every tracked file for the changed file's
-path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`) and
-`shipline.json`. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
+path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`), `shipline.json`
+and symbolic links, whose tracked targets are scanned on their own. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
 files and CI configuration can all be readers. A data file that names another, such as an
 index of scenarios, is not a reader itself: its own readers become readers of the file it
 names.
@@ -70,10 +73,12 @@ A reader named in the source or by an explicit glob feeds into the Go or TypeScr
 Each reader counts as if it had changed itself, unless another selector claims it.
 
 One rule decides which selector claims a file, in the suites and in the job matrix alike. A
-`.go` file is Go's, and a TypeScript or JavaScript file is TypeScript's, whether or not that
-selector is configured. A file in neither language, such as an SQL seed or a shell script,
-is claimed by each configured selector whose module or `ts.roots` hold it. A module at the
-checkout root or a root of `.` therefore claims only such files, never the other language.
+`.go` file is Go's, and a TypeScript or JavaScript file is TypeScript's, where that selector
+is configured and its module or `ts.roots` hold the file. Otherwise the file's language and
+each configured selector whose module or `ts.roots` hold it all claim it. So an SQL seed or
+a shell script belongs to the module or roots around it, a JavaScript asset in the Go module
+outside every TypeScript root is Go's as well, and a module at the checkout root does not
+claim TypeScript files that `ts.roots` hold.
 
 - A reader that a selector's graph holds selects the tests that import it. If no test
   imports it, that selector runs whole.
@@ -86,7 +91,8 @@ checkout root or a root of `.` therefore claims only such files, never the other
 - A reader that another selector claims is left to that selector.
 
 In the job matrix, every reader must reach a job, as it would if it changed alone, or the
-whole matrix runs.
+whole matrix runs. A data file inside a selector's module or roots with no reader in its
+graph runs that selector's jobs, as it runs its suite whole.
 
 The suites and the matrix differ in one way. A suite runs whole for any changed file its
 graph does not hold, whatever its language, so a Go-only change runs the TypeScript suite
@@ -132,7 +138,9 @@ shipline select jobs HEAD^1 --github
 The first command returns JSON with `matrix`, `total` (job and shard rows), `whole`,
 `reasons` and `skipped`. Give `matrix` directly to GitHub Actions via `fromJSON`. The
 second command writes a `matrix` step output and records the tested commit, tree and
-skip reasons as planner notices. Use this form in the CI planner named by `checks.ci_plan`.
+skip reasons as planner notices. One notice lists every skipped row, as a JSON list of
+`name` and `reason` entries, so a large matrix stays inside GitHub's per-step annotation
+limits. Use this form in the CI planner named by `checks.ci_plan`.
 For example, a planner step with ID `select` can export `steps.select.outputs.matrix` as
 a job output. The matrix job can then use this configuration.
 
