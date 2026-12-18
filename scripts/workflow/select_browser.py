@@ -52,7 +52,7 @@ _PLAIN = (".ts", ".mts", ".cts")
 _PAGES = (".html", ".htm")
 _STYLES = (".css", ".scss", ".sass", ".less")
 # `@import "x.css"`, `@import url(x.css)`, `@use "x"` and `url(x.png)` in a stylesheet.
-_STYLE_LINKS = re.compile(r"""@(?:import|use|forward)\s+(?:url\(\s*)?["']([^"']+)["']|url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)""")
+_STYLE_LINKS = re.compile(r"""@(?:import|use|forward)\s+(?:url\(\s*)?["']([^"']+)["']|url\(\s*(?:"([^"]+)"|'([^']+)'|([^()"'\s]+))\s*\)""")
 # Components the selector does not read: an import of one keeps its closure open.
 _OPAQUE = (".vue", ".svelte", ".astro", ".mdx")
 _EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
@@ -87,7 +87,7 @@ GIT_SECONDS = 60
 MOST_SHAPES = 64
 DEEPEST = 24
 MOST_CALLS = 4000
-MOST_STARS = 2
+MOST_STARS = 3
 HOLE = None
 
 
@@ -1094,11 +1094,18 @@ _LINK_CALLS = ("navigate", "push", "replace", "redirect")
 
 
 # A link written as markup inside a string: `el.innerHTML = '<a href="/settings">'`, lit's html``.
-_MARKUP_LINK = re.compile(r"""<[a-zA-Z][^<>]*?\s(?:href|to|action)\s*=\s*["'](/[^"'\s]*)["']""")
+# A template's parts stand as `\0`: `<a class="${x}" href="/users/${id}">`.
+_MARKUP_LINK = re.compile(r"""<[a-zA-Z][^<>]*?\s(?:href|to|action)\s*=\s*(?:"(/[^"\s]*)"|'(/[^'\s]*)'|(/[^"'\s<>`=]*))""")
 
 
 def _markup_links(text: str) -> set[Shape]:
-    return {(link,) for link in _MARKUP_LINK.findall(text)} if "<" in text else set()
+    if "<" not in text:
+        return set()
+    found = set()
+    for groups in _MARKUP_LINK.findall(text):
+        link = next(group for group in groups if group)
+        found.add(tuple(HOLE if part == "\0" else part for part in re.split("(\0)", link) if part))
+    return found
 
 
 def _relative_link(text: str) -> bool:
@@ -1165,7 +1172,9 @@ class Pattern:
 
     @property
     def catch_all(self) -> bool:
-        return all(kind == "splat" for kind, _ in self.parts) and bool(self.parts)
+        # `/*`, and `/:lang?/*`: optional segments before a splat.
+        return any(kind == "splat" for kind, _ in self.parts) and all(
+            kind in ("splat", "optional") for kind, _ in self.parts)
 
 
 def pattern(text: str) -> Pattern:
@@ -1262,6 +1271,20 @@ class _Page(html.parser.HTMLParser):
 
 # Code a test runner or a story book loads, not the application.
 _TESTS = re.compile(r"(?:^|/)(?:__tests__|__mocks__|__fixtures__)/|\.(?:test|spec|cy|stories|story)\.[^/]+$|\.d\.[cm]?ts$")
+
+
+def _uncommented(text: str) -> str:
+    """A stylesheet without its `/* */` comments, in one pass."""
+    kept = []
+    at = 0
+    while (start := text.find("/*", at)) >= 0:
+        kept.append(text[at:start])
+        end = text.find("*/", start + 2)
+        if end < 0:
+            return "".join(kept)
+        at = end + 2
+    kept.append(text[at:])
+    return "".join(kept)
 
 
 def _under(path: str, folder: str) -> bool:
@@ -1474,10 +1497,21 @@ class Project:
         found = []
         for base in bases:
             base = posixpath.normpath(base)
-            # Several `**` in one pattern match in time that grows with their power.
-            if base.startswith("..") or "{" in base or base.count("**") > MOST_STARS:
+            # Each `*`, `**` or `+` repeats: a path that fails takes time that grows with
+            # their power.
+            if base.startswith("..") or "{" in base or len(re.findall(r"\*\*?|\+", base)) > MOST_STARS:
                 return None
             found.append(_glob(base))
+        return found
+
+    def pattern_loads(self, path: str) -> set[str]:
+        """The files `path`'s pattern imports name."""
+        module = self.module(path) if path.endswith(CODE) else None
+        found: set[str] = set()
+        if isinstance(module, Module):
+            for item in module.imports:
+                if item.pattern:
+                    found |= self._pattern_files(path, item.specifier) or set()
         return found
 
     def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
@@ -1536,20 +1570,39 @@ class Project:
             if text is None:
                 unknown.append(f"{path}: the stylesheet cannot be read")
             else:
-                for source in _STYLE_LINKS.findall(re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)):
-                    source = next(part for part in source if part).strip()
-                    if re.match(r"[a-z][a-z0-9+.-]*:|//|#", source, re.IGNORECASE):
+                for parts in _STYLE_LINKS.findall(_uncommented(text)):
+                    source = next(part for part in parts if part).strip()
+                    if re.match(r"[a-z][a-z0-9+.-]*:|//|#|~", source, re.IGNORECASE):
                         continue
-                    # A stylesheet's address is relative to it; one no tracked file answers is
-                    # served from elsewhere, and its own change places itself.
-                    target = self.resolve(path, source if source.startswith(("/", ".")) else "./" + source)
+                    target = self._style_target(path, source)
                     if target:
                         found.add(target)
+                    elif parts[0] and source.startswith("."):
+                        # A rule's relative link that names no tracked file. A bare one may name a
+                        # package or a load path; a root-absolute one is served from elsewhere, and an
+                        # asset's change places itself.
+                        unknown.append(f"{path}: a stylesheet link names no tracked file ({source})")
         elif path.endswith(_OPAQUE):
             unknown.append(f"{path}: the selector does not read {PurePosixPath(path).suffix} components")
         answer = (frozenset(found - {path}), tuple(unknown))
         self.depends[path] = answer
         return answer
+
+    def _style_target(self, path: str, source: str) -> str | None:
+        """The tracked file a stylesheet's link names: relative to it, with or without its
+        extension, or a Sass partial (`_name`) or a folder's `index` or `_index`."""
+        base = self._base(path, source if source.startswith(("/", ".")) else "./" + source)
+        if base is None:
+            return None
+        base = posixpath.normpath(base)
+        if base.startswith("../") or base == ".." or base.startswith("/"):
+            return None
+        folder, name = posixpath.split(base)
+        stems = [base, posixpath.join(folder, "_" + name), base + "/index", base + "/_index"]
+        for candidate in [base] + [stem + extension for stem in stems for extension in _STYLES]:
+            if candidate in self.files:
+                return candidate
+        return None
 
     def _imports_of(self, path: str, module: Module, found: set[str], unknown: list[str], offset: int = 0) -> None:
         for item in module.imports:
@@ -1571,10 +1624,19 @@ class Project:
     def closure(self, starts: set[str] | frozenset[str], stop: frozenset[str] = frozenset(),
                 router: str | None = None) -> Closure:
         """The files `starts` load. An import into `stop` is not followed from the router, nor from
-        a module that imports two or more of them (one that gathers routes); any other module
-        that imports one renders it, as the shell's bar may render part of a screen."""
+        a module the router loads without passing one (one that gathers routes); any other
+        module that imports one renders it, as the shell's bar may render part of a screen.
+        Without a router, only a pattern import into `stop` (`import.meta.glob`) gathers."""
         held: set[str] = set()
         unknown: list[str] = []
+        routing: set[str] = set()
+        if router is not None:
+            waiting = deque([router])
+            while waiting:
+                path = waiting.popleft()
+                if path not in routing and path not in stop:
+                    routing.add(path)
+                    waiting.extend(sorted(self.dependencies(path)[0] - routing))
         pending = deque(sorted(starts))
         while pending:
             path = pending.popleft()
@@ -1583,9 +1645,10 @@ class Project:
             held.add(path)
             found, reasons = self.dependencies(path)
             unknown.extend(reasons)
-            entering = found & stop
-            if path == router or len(entering) > 1:
-                found = found - entering
+            if path in routing:
+                found = found - stop
+            elif router is None and found & stop:
+                found = found - (self.pattern_loads(path) & stop)
             pending.extend(sorted(item for item in found if item not in held))
         return Closure(frozenset(held), tuple(dict.fromkeys(unknown)))
 
@@ -2110,9 +2173,9 @@ class Project:
             elif token.kind == "tpl<":
                 found |= self.value(module, index, module.pair[index] + 1,
                                     self.scope_at(module, index, None)) or frozenset()
-                for at in range(index + 1, module.pair[index]):
-                    if tokens[at].kind == "tpl-str":
-                        found |= _markup_links(tokens[at].value)
+                found |= _markup_links("".join(
+                    item.value if item.kind == "tpl-str" else "\0" for item in tokens[index + 1:module.pair[index]]
+                    if item.kind in ("tpl-str", "tpl{")))
                 index = module.pair[index] + 1
                 continue
             elif (token.kind == "name" and index not in module.declared
@@ -2160,6 +2223,10 @@ class Project:
         found: set[str] = set()
         tokens = module.tokens
 
+        # `import {t} from "i18next"`: a package's own `t`, on its default namespace.
+        packaged = {local for local, (source, name) in module.bindings.items()
+                    if name == "t" and self.resolve(path, source) is False}
+
         def keyed(at: int) -> bool:
             """Whether the value at `at` is a key that names its namespace (`"results:title"`)."""
             if at < len(tokens) and _is(tokens[at], "{") and at + 1 < len(tokens):
@@ -2171,7 +2238,9 @@ class Project:
             following_token = tokens[index + 1] if index + 1 < len(tokens) else None
             if token.kind == "name" and following_token is not None and (
                 (token.value == "i18nKey" and _is(following_token, "=", ":"))
-                or (token.value == "t" and _is(following_token, "(") and index > 0 and _is(tokens[index - 1], ".", "?."))
+                or (_is(following_token, "(") and (
+                    (token.value == "t" and index > 0 and _is(tokens[index - 1], ".", "?."))
+                    or (not (index > 0 and _is(tokens[index - 1], ".", "?.")) and token.value in packaged)))
             ):
                 # `<Trans i18nKey="ok">` and `i18n.t("ok")`: the default namespace, unless the key
                 # names its own; a `ns` beside it is counted where it stands.
@@ -2204,8 +2273,9 @@ class Project:
                 found.add(texts["default"])
                 continue
             start, end = spans[0]
-            if end - start == 1 and _named(tokens[start], "null", "undefined") and len(spans) > 1:
-                # `i18n.getFixedT(null, "results")`: the language first, then the namespace.
+            if len(spans) > 1 and (token.value == "getFixedT" or (
+                    end - start == 1 and _named(tokens[start], "null", "undefined"))):
+                # `i18n.getFixedT("en", "results")`: the language first, then the namespace.
                 start, end = spans[1]
             if end - start == 1 and tokens[start].kind == "string":
                 found.add(tokens[start].value)
@@ -2240,6 +2310,8 @@ class Selector:
         self._route_targets: dict[str, set[Pattern]] = {}
         self._setup: tuple[set[Shape], list[str]] | None = None
         self._page_targets: dict[str, set[Pattern]] = {}
+        self._anchored: frozenset[str] | None = None
+        self.changed: set[str] = set()
 
     # -- routes, pages, shell --------------------------------------------------------------
 
@@ -2662,16 +2734,18 @@ class Selector:
             return full("no spec matches the tests globs under specs")
         if not changed:
             return {"whole": False, "tests": [], "total": total, "reasons": ["no changed files"]}
+        self.changed = set(changed)
         config = self.config
         server = config.get("server") or {}
         selected: set[str] = set()
         reasons: list[str] = []
         servers: list[str] = []
         counted = False
+        for path in sorted(changed):
+            if path == workflow_config.FILE or _under(path, ".github/workflows"):
+                return full(f"{path}: the selection or CI configuration changed")
         try:
             for path in sorted(changed):
-                if path == workflow_config.FILE or _under(path, ".github/workflows"):
-                    return full(f"{path}: the selection or CI configuration changed")
                 if _globbed(path, config.get("whole") or []):
                     return full(f"{path}: global setup of the browser suite")
                 if _globbed(path, config.get("ignore") or []):
@@ -2734,26 +2808,72 @@ class Selector:
         if picks:
             return picks, f"may be loaded where an import is unknown ({unknown_reason})"
         if path not in self.files and inside and path.endswith(CODE):
-            # A module is loaded by an import or by a setting: whichever loaded it changed too,
-            # but for a pattern import (`import.meta.glob`), which loads what its folder holds.
+            # A module is loaded by an import, a pattern import (`import.meta.glob`, which loads
+            # what its folder holds) or a setting. An import's file changed too, and its own
+            # change places it; a setting may be a runner's or a tool's.
             loaders = project.pattern_importers(path)
             picks = {spec for spec in self.specs if self.reach(spec).held & loaders}
             if loaders:
                 return picks, "deleted, and loaded by a pattern import in " + ", ".join(sorted(loaders))
-            return set(), "deleted"
+            if not self.base:
+                return None, f"{path}: deleted, and without a change base what loaded it cannot be told"
+            loaders = self._loaded_before(path)
+            if not loaders:
+                return None, (f"{path}: deleted, and no changed file loaded it: a runner or a tool may have "
+                              "loaded it by its configuration")
+            return set(), "deleted, and loaded by " + ", ".join(loaders) + ", which changed too"
         if not inside:
             return None, f"{path}: outside the application, the specs and the server, and loaded by no spec"
         if not project.app(path):
             return None, (f"{path}: no spec imports it, and the runner may load it by configuration; "
                           "name it under whole or ignore")
-        if path.endswith(CODE) and not _TESTS.search(path) and not project.importers(path):
-            return None, (f"{path}: no module imports it, and a tool may load it by configuration; "
-                          "name it under whole or ignore")
+        if path.endswith(CODE) and not _TESTS.search(path) and path not in self.anchored:
+            return None, (f"{path}: no screen, spec, test or story loads it, and a tool may load it by "
+                          "configuration; name it under whole or ignore")
         if path.endswith(CODE):
             if any(self.reach(spec).everything for spec in self.specs):
                 return set(), "no route, page or spec loads it, beyond the specs that run for every change"
             return set(), "no route, page or spec loads it"
         return None, f"{path}: no module imports it, and a page may fetch it by its address"
+
+    @property
+    def anchored(self) -> frozenset[str]:
+        """The files a screen, a spec, a test or a story loads: what the shell, the routes, the
+        pages and the specs hold, and what the test-like files load."""
+        if self._anchored is None:
+            starts = {self.config["shell"]} if self.config.get("shell") else set()
+            for route in self.routes:
+                starts |= set(route.entries)
+            for _, files in self.pages.values():
+                starts |= files
+            starts |= set(self.specs)
+            starts |= {path for path in self.files if _TESTS.search(path) and path.endswith(CODE)
+                       and (self.project.app(path) or self.project.spec_side(path))}
+            self._anchored = self.project.closure(starts & self.files).files
+        return self._anchored
+
+    def _loaded_before(self, path: str) -> list[str]:
+        """The changed files that named the deleted `path` at the change base: a module's own
+        name, or its folder's for an `index` module."""
+        stem = PurePosixPath(path).stem.split(".")[0]
+        if stem == "index":
+            stem = PurePosixPath(path).parent.name
+        candidates = sorted(item for item in self.changed if item in self.files)
+        found: list[str] = []
+        for at in range(0, len(candidates), 200):
+            try:
+                done = subprocess.run(
+                    ["git", "--literal-pathspecs", "grep", "-l", "-F", "-I", "-e", stem, self.base, "--",
+                     *candidates[at:at + 200]],
+                    cwd=self.project.root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=GIT_SECONDS, check=False)
+            except (OSError, subprocess.TimeoutExpired, UnicodeError):
+                raise Unavailable("git is unavailable or did not finish") from None
+            if done.returncode not in (0, 1):
+                raise Unavailable(f"git grep exited {done.returncode}")
+            prefix = self.base + ":"
+            found += [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
+        return sorted(set(found) - {path})
 
     def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
         project = self.project

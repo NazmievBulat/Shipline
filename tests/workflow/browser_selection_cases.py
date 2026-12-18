@@ -483,11 +483,12 @@ def test_a_spec_side_file_no_spec_imports_gives_whole(tmp_path: Path) -> None:
     assert answer["whole"]
     assert answer["reasons"] == ["web/e2e/global-setup.ts: no spec imports it, and the runner may load it "
                                  "by configuration; name it under whole or ignore"]
-    # A module the change deletes is loaded by nothing at the head: the imports or settings
-    # that loaded it changed too. Another file may have been read by its path.
-    answer = _select(root, "web/e2e/old-helpers.ts", "web/src/pages/Old.tsx")
-    assert not answer["whole"] and answer["tests"] == [], answer
-    assert answer["reasons"] == ["web/e2e/old-helpers.ts: deleted; 0 specs", "web/src/pages/Old.tsx: deleted; 0 specs"]
+    # A module the change deletes is loaded by nothing at the head. Without the base, what
+    # loaded it cannot be told; another file may have been read by its path.
+    answer = _select(root, "web/src/pages/Old.tsx")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/pages/Old.tsx: deleted, and without a change base what loaded it "
+                                 "cannot be told"]
     assert _select(root, "docs/removed.md")["whole"]
 
 
@@ -814,8 +815,8 @@ def test_code_no_module_imports_gives_whole_unless_it_is_a_test(tmp_path: Path) 
 
     answer = _select(root, "web/src/setupProxy.js")
     assert answer["whole"]
-    assert answer["reasons"] == ["web/src/setupProxy.js: no module imports it, and a tool may load it by "
-                                 "configuration; name it under whole or ignore"]
+    assert answer["reasons"] == ["web/src/setupProxy.js: no screen, spec, test or story loads it, and a tool "
+                                 "may load it by configuration; name it under whole or ignore"]
     assert _picked(root, "web/src/components/Button.stories.tsx") == []
     assert _picked(root, "web/src/components/Unused.test.ts") == []
 
@@ -957,3 +958,139 @@ def test_a_large_module_of_top_level_functions_is_read_in_linear_time(tmp_path: 
 
     assert _picked(root, "web/src/vendor.js") == APPLICATION
     assert time.monotonic() - started < 8
+
+
+def _git(root: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "tester@example.com",
+           "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "tester@example.com",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    return subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _committed(root: Path) -> str:
+    _git(root, "init", "--quiet", "--initial-branch=main")
+    _git(root, "add", ".")
+    _git(root, "commit", "--quiet", "-m", "base")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def test_a_deleted_module_selects_nothing_when_a_changed_file_loaded_it(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/pages/Old.tsx": "export function Old() { return null; }\n",
+        "web/src/pages/About.tsx": 'import {Old} from "./Old";\nexport function About() { return <Old />; }\n',
+        "web/e2e/old-helpers.ts": "export const old = 1;\n",
+        "web/e2e/home.spec.ts": 'import {test} from "@playwright/test";\nimport {old} from "./old-helpers";\n'
+                                'test("h", async ({page}) => { await page.goto("/"); });\n',
+        "web/e2e/auth.setup.ts": 'import {test} from "@playwright/test";\n'
+                                 'test("s", async ({page}) => { await page.goto("/"); });\n',
+        "web/src/setupProxy.js": "module.exports = function proxy(app) {};\n",
+    })
+    base = _committed(root)
+    for name in ("web/src/pages/Old.tsx", "web/e2e/old-helpers.ts", "web/e2e/auth.setup.ts", "web/src/setupProxy.js"):
+        (root / name).unlink()
+    (root / "web/src/pages/About.tsx").write_text("export function About() { return null; }\n")
+    (root / "web/e2e/home.spec.ts").write_text('import {test} from "@playwright/test";\n'
+                                              'test("h", async ({page}) => { await page.goto("/"); });\n')
+
+    answer = _select(root, "web/src/pages/Old.tsx", "web/src/pages/About.tsx", "web/e2e/old-helpers.ts",
+                     "web/e2e/home.spec.ts", base=base)
+    assert not answer["whole"], answer
+    assert "web/src/pages/Old.tsx: deleted, and loaded by web/src/pages/About.tsx, which changed too; 0 specs" \
+        in answer["reasons"]
+    # A file a runner or a tool loaded by its configuration: nothing that changed imported it.
+    for name in ("web/e2e/auth.setup.ts", "web/src/setupProxy.js"):
+        answer = _select(root, name, base=base)
+        assert answer["whole"]
+        assert answer["reasons"] == [f"{name}: deleted, and no changed file loaded it: a runner or a tool may "
+                                     "have loaded it by its configuration"]
+
+
+def test_a_shell_module_that_renders_two_route_entries_holds_them(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/NavBar.tsx": 'import {Profile} from "./pages/Profile";\n'
+                           'import {About} from "./pages/About";\n'
+                           "export function NavBar() { return <nav><Profile /><About /></nav>; }\n"})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+def test_a_glob_of_many_stars_is_answered_quickly(tmp_path: Path) -> None:
+    name = "web/src/pages/" + "a" * 60 + ".ts"
+    root = _app(tmp_path, {name: "export const a = 1;\n",
+                           "web/src/pages/About.tsx": f'const all = import.meta.glob("./{"*a" * 14}*b.ts");\n'
+                           "export function About() { return null; }\n"})
+    started = time.monotonic()
+
+    _select(root, name)
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("sheet", ["a{background:url(" * 20000, "/*a" * 20000], ids=["url", "comment"])
+def test_a_stylesheet_that_never_closes_is_read_quickly(tmp_path: Path, sheet: str) -> None:
+    root = _app(tmp_path, {"web/src/pages/profile.css": sheet,
+                           "web/src/pages/Profile.tsx": 'import "./profile.css";\nexport function Profile() { return null; }\n'})
+    started = time.monotonic()
+
+    _select(root, "web/src/pages/profile.css")
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize("use", ['@use "../styles/variables";', '@import "../styles/variables";',
+                                 '@use "../styles/mixins";'])
+def test_a_sass_import_without_an_extension_or_of_a_partial_is_followed(tmp_path: Path, use: str) -> None:
+    root = _app(tmp_path, {"web/src/styles/variables.scss": "$a: 1;\n", "web/src/styles/_mixins.scss": "$b: 1;\n",
+                           "web/src/pages/profile.scss": use + "\n",
+                           "web/src/pages/Profile.tsx": 'import "./profile.scss";\nexport function Profile() { return null; }\n'})
+    changed = "web/src/styles/_mixins.scss" if "mixins" in use else "web/src/styles/variables.scss"
+
+    assert "web/e2e/settings.spec.ts" in _select(root, changed)["tests"] or _select(root, changed)["whole"]
+    assert not _select(root, changed)["whole"]
+
+
+def test_an_unresolved_relative_stylesheet_link_keeps_its_closure_open(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/pages/profile.css": '@import "./missing-theme";\n',
+                           "web/src/pages/Profile.tsx": 'import "./profile.css";\nexport function Profile() { return null; }\n'})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/components/Chart.tsx")
+
+
+@pytest.mark.parametrize("markup", ['"<a href=/profile>Profile</a>"', '`<a class="${style}" href="/profile">x</a>`',
+                                    '`<a href="/profile/${id}">x</a>`'], ids=["unquoted", "after-a-part", "with-a-part"])
+def test_markup_links_unquoted_or_around_template_parts_are_references(tmp_path: Path, markup: str) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace('{path: "/profile", element: <Profile />}',
+                                                             '{path: "/profile/:id?", element: <Profile />}')
+    root = _app(tmp_path, {"web/src/router.tsx": router, "web/src/pages/About.tsx": (
+        'const style = "s";\nconst id = "1";\n'
+        f"export function About() {{ document.body.innerHTML = {markup}; return null; }}\n")})
+
+    assert _picked(root, "web/src/pages/Profile.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize("use", ['i18n.getFixedT("en", "results")("title")',
+                                 't("title")'])
+def test_a_namespace_after_a_language_and_a_bare_imported_t_are_read(tmp_path: Path, use: str) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "calls": ["useTranslation", "getFixedT"],
+                                  "default": "results"}}
+    root = _app(tmp_path, {"web/src/pages/Profile.tsx": 'import i18n, {t} from "i18next";\n'
+                           f"export function Profile() {{ return <p>{{{use}}}</p>; }}\n"})
+
+    assert "web/e2e/settings.spec.ts" in _picked(root, "web/src/locales/en/results.json", config=config)
+
+
+def test_code_only_tool_loaded_code_imports_gives_whole(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/src/setupProxy.js": 'module.exports = require("./proxy/rules");\n',
+                           "web/src/proxy/rules.js": "module.exports = [];\n"})
+
+    answer = _select(root, "web/src/proxy/rules.js")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/proxy/rules.js: no screen, spec, test or story loads it, and a tool "
+                                 "may load it by configuration; name it under whole or ignore"]
+
+
+def test_an_optional_segment_before_a_splat_is_a_catch_all(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace(
+        '{path: "/about", element: <About />}', '{path: "/about", element: <About />},\n  {path: "/:lang?/*", element: <About />}')
+    root = _app(tmp_path, {**_ADMIN, "web/src/router.tsx": router})
+
+    # /app/admin/users matches only `/:lang?/*`, which matches every address.
+    assert "web/e2e/admin.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
