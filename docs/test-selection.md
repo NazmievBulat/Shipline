@@ -47,7 +47,11 @@ Provide Node.js and the project's TypeScript compiler version in the trusted run
 Shipline finds the compiler from `tsc` on `PATH` or from the absolute `typescript.js` entry point
 named by `SHIPLINE_TYPESCRIPT`. Install the dependencies needed to resolve imports. Shipline
 uses TypeScript's resolver with the project's path aliases and follows static imports,
-re-exports, and literal dynamic imports. Computed or unresolved imports use the whole suite.
+re-exports, literal dynamic imports, `require` and `require.resolve`, and the module named by
+a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`.
+Computed or unresolved imports use the whole suite, and so do loaders of computed module
+sets such as `import.meta.glob` and `require.context`. A JavaScript file that uses
+`require`, `exports` or `module.exports` is a CommonJS module, not a global source.
 Put framework-specific aliases in the TypeScript config and declare inputs loaded outside
 the import graph as setup or data. Run setup using trusted tooling and keep the compiler
 installation separate from untrusted checkout contents.
@@ -56,7 +60,12 @@ installation separate from untrusted checkout contents.
 
 Set `data.paths` to data globs and `data.schemas` to schemas whose changes require whole
 runs. `data.readers` maps a data glob to checkout-relative code and spec globs, useful for
-paths constructed at runtime. Shipline also scans tracked code for the changed file's name.
+paths constructed at runtime. Shipline also scans every tracked file for the changed file's
+path or name, except documentation (`.md`, `.markdown`, `.rst`, `.adoc`) and
+`shipline.json`. Code, scripts, build files such as a `Makefile` or `Dockerfile`, compose
+files and CI configuration can all be readers. A data file that names another, such as an
+index of scenarios, is not a reader itself: its own readers become readers of the file it
+names.
 A reader named in the source or by an explicit glob feeds into the Go or TypeScript graph.
 Each reader counts as if it had changed itself, unless another selector claims it.
 
@@ -78,6 +87,12 @@ checkout root or a root of `.` therefore claims only such files, never the other
 
 In the job matrix, every reader must reach a job, as it would if it changed alone, or the
 whole matrix runs.
+
+The suites and the matrix differ in one way. A suite runs whole for any changed file its
+graph does not hold, whatever its language, so a Go-only change runs the TypeScript suite
+whole. The matrix leaves a file another selector claims to that selector's jobs. If browser
+specs run against the server, give the browser job the server's `paths`, or name the
+server's image job in its `jobs`.
 Several files can share a basename, which can select additional readers. The standalone
 `data` command returns reader paths and counts distinct readers across configured data files.
 
@@ -101,7 +116,9 @@ result checks stay outside the matrix. A job or shard can name any of these inpu
 | `ts` | Globs over affected, checkout-relative spec paths. |
 | `jobs` | Other configured job names. If any shard of a named job is selected, this input is reached. |
 
-Matches are additive. List shard inputs in `shards`, in shard number order. Job-level inputs
+Matches are additive. Every Go package or spec a change selects must match a job's `go` or
+`ts` input, or the whole matrix runs. A selector whose graph cannot be read runs all of its
+jobs for any change. List shard inputs in `shards`, in shard number order. Job-level inputs
 apply to every shard. A job can also provide an `image` or `service` label in its matrix row.
 Declare all build inputs for each image, including its build context, Dockerfile, lockfiles
 and shared layers. The image row is included when a declared input is reached. Use

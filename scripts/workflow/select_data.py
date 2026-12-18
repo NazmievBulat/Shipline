@@ -4,9 +4,11 @@ import re
 from pathlib import Path
 
 from selection import Unavailable, inside, matches, matching
+from workflow_config import FILE
 
-_SOURCES = {".go", ".js", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".py",
-            ".rb", ".rs", ".java", ".kt", ".cs", ".sh", ".sql"}
+# Documentation names files without reading them. Every other tracked file can read data: code,
+# scripts, build files, compose files and CI configuration alike.
+_DOCUMENTS = {".md", ".markdown", ".rst", ".adoc"}
 
 
 def schema(path: str, config: dict) -> bool:
@@ -17,32 +19,63 @@ def data_paths(files: set[str], config: dict) -> set[str]:
     return matching(files, config.get("paths", []))
 
 
-def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
-    found = {
-        path: set().union(*(
-            matching(files, globs) for glob, globs in config.get("readers", {}).items()
-            if matches(path, [glob])
-        ))
-        for path in paths
-    }
-    if not paths:
-        return found
-
+def _named(root: Path, candidates: list[str], paths: set[str]) -> dict[str, set[str]]:
+    """The candidates that name each path, by its path or its basename."""
     by_name: dict[str, set[str]] = {}
     for path in paths:
         by_name.setdefault(Path(path).name, set()).add(path)
+    found: dict[str, set[str]] = {path: set() for path in paths}
     # Include the basename so a path relative to a spec, package or fixture directory also
     # counts. A basename shared by several data files may select additional readers.
-    names = re.compile(r"(?<![\w.-])(?:" + "|".join(map(re.escape, sorted(by_name))) + r")(?![\w.-])")
-    sources = {path for path in files if Path(path).suffix.lower() in _SOURCES}
-    for source in sorted(sources):
+    names = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
+        re.escape(name.encode()) for name in sorted(by_name)) + rb")(?![\w.-])")
+    for source in candidates:
         try:
-            text = inside(root, source).read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as error:
-            if not (root / source).exists() and isinstance(error, FileNotFoundError):
+            path = inside(root, source)
+            if path.is_dir():
+                # A submodule: its files are not this checkout's.
+                continue
+            text = path.read_bytes()
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not (root / source).exists():
                 continue
             raise Unavailable("a potential data reader could not be read") from None
         for match in names.finditer(text):
-            for path in by_name[match[0]]:
-                found[path].add(source)
+            for named in by_name[match[0].decode()]:
+                found[named].add(source)
+    return found
+
+
+def readers(root: Path, files: set[str], paths: set[str], config: dict) -> dict[str, set[str]]:
+    """Each data path's readers, through any data files that name it in turn."""
+    if not paths:
+        return {}
+    data = config.get("paths", [])
+    candidates = sorted(path for path in files
+                        if path != FILE and Path(path).suffix.lower() not in _DOCUMENTS)
+    edges: dict[str, set[str]] = {}
+    frontier = set(paths)
+    while frontier:
+        level = _named(root, candidates, frontier)
+        for path in frontier:
+            level[path] |= set().union(*(
+                matching(files, globs) for glob, globs in config.get("readers", {}).items()
+                if matches(path, [glob])
+            ))
+        edges.update(level)
+        # A data file that names another, such as an index of scenarios, passes the change on
+        # to its own readers.
+        frontier = {source for sources in level.values() for source in sources
+                    if matches(source, data)} - edges.keys()
+    found = {}
+    for path in paths:
+        reached, seen, pending = set(), {path}, [path]
+        while pending:
+            for source in edges.get(pending.pop(), ()):
+                if not matches(source, data):
+                    reached.add(source)
+                elif source not in seen:
+                    seen.add(source)
+                    pending.append(source)
+        found[path] = reached
     return found

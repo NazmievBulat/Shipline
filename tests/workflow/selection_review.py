@@ -256,3 +256,160 @@ def test_a_reader_in_neither_language_is_claimed_by_each_tree_that_holds_it(
     assert go["whole"] == go_whole, go
     if not go_whole:
         assert go["tests"] == ["./leaf"], go
+
+
+# Round four, review one: the same kinds, found in the matrix, the TypeScript graph and the
+# reader scan.
+
+BROWSER3 = {"CI: browser": {"shards": [{"ts": ["web/specs/reader.spec.ts"]},
+                                      {"ts": ["web/specs/page.spec.ts"]},
+                                      {"ts": ["web/specs/glob.spec.ts"]}]}}
+
+
+def _browser_repo(tmp_path: Path, extra: dict[str, str], jobs: dict | None = None) -> Repo:
+    return Repo(tmp_path, {**TS_FILES, **extra}, {
+        "repository": "example-org/example-app",
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+        "jobs": jobs or BROWSER3,
+    })
+
+
+@needs_ts
+def test_an_unreadable_typescript_graph_runs_every_browser_job(tmp_path: Path) -> None:
+    """A computed require makes the graph unreadable. A JSON file outside the roots that the
+    graph would have shown is imported must not leave the browser jobs to a path job."""
+    made = _browser_repo(tmp_path, {
+        "web/tsconfig.json": '{"compilerOptions":{"baseUrl":".","resolveJsonModule":true,'
+                             '"esModuleInterop":true,"module":"commonjs","paths":{"@/*":["./src/*"]}}}',
+        "web/src/value.ts": 'import conf from "../../shared/conf.json";\nexport const value = conf.a;\n',
+        "web/src/dyn.ts": 'const name = "x";\nexport const m = require(name);\n',
+        "shared/conf.json": '{"a":1}\n',
+    }, {"CI: browser": BROWSER3["CI: browser"], "CI: lint": {"paths": ["shared/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"shared/conf.json": '{"a":2}\n'})
+    assert made.answer("ts", base)["whole"]
+    plan = made.answer("jobs", base)
+    browser = {f"CI: browser ({n} of 3)" for n in (1, 2, 3)}
+    assert plan["whole"] or browser <= _names(plan), plan
+
+
+@needs_go
+def test_an_unreadable_go_graph_runs_every_go_job(tmp_path: Path) -> None:
+    """A Go package that does not build makes `go list` fail. A file the module embeds through
+    a local replacement must not leave the Go job to a path job."""
+    files = {
+        "server/go.mod": "module example-app\n\ngo 1.21\n\nrequire example-lib v0.0.0\n\nreplace example-lib => ../lib\n",
+        "server/app/app.go": 'package app\nimport "example-lib"\nvar X = lib.Data\n',
+        "server/app/app_test.go": 'package app\nimport "testing"\nfunc TestX(t *testing.T) { _ = X }\n',
+        "server/broken/broken.go": 'package broken\nimport "example-app/missing"\nvar _ = missing.X\n',
+        "lib/go.mod": "module example-lib\n\ngo 1.21\n",
+        "lib/lib.go": 'package lib\nimport _ "embed"\n//go:embed assets/x.json\nvar Data string\n',
+        "lib/assets/x.json": "{}\n",
+    }
+    made = Repo(tmp_path, files, {"repository": "example-org/example-app", "go": {"module": "server"},
+                                  "jobs": {"CI: go": {"go": ["**"]}, "CI: lib lint": {"paths": ["lib/**"]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"lib/assets/x.json": '{"a":1}\n'})
+    assert made.answer("go", base)["whole"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or "CI: go" in _names(plan), plan
+
+
+@needs_ts
+@pytest.mark.parametrize("loader", [
+    'const pages = (import.meta as any).glob("../src/*.ts", {eager: true});\nexport const n = Object.keys(pages).length;\n',
+    'declare const require: any;\nconst ctx = require.context("../src", false, /\\.ts$/);\nexport const keys = ctx.keys();\n',
+], ids=["import-meta-glob", "require-context"])
+def test_a_computed_loader_runs_the_typescript_suite_whole(tmp_path: Path, loader: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts": loader})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert answer["whole"] and answer["reasons"] == ["a TypeScript import is computed at runtime"], answer
+    assert made.answer("jobs", base)["whole"]
+
+
+@needs_ts
+@pytest.mark.parametrize("call", ["vi.importActual", "jest.requireActual", "vi.mock"])
+def test_a_test_framework_loader_is_an_import(tmp_path: Path, call: str) -> None:
+    made = _browser_repo(tmp_path, {"web/specs/glob.spec.ts":
+                                    f'declare const vi: any, jest: any;\nexport const m = {call}("../src/value");\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/value.ts": "export const value = 5;\n"})
+    answer = made.answer("ts", base)
+    assert not answer["whole"], answer
+    assert "web/specs/glob.spec.ts" in answer["tests"], answer
+
+
+@needs_ts
+def test_a_commonjs_module_is_not_global_setup(tmp_path: Path) -> None:
+    made = _browser_repo(tmp_path, {"web/src/util.js": "module.exports = { a: 1 };\n",
+                                    "web/specs/glob.spec.ts": 'const util = require("../src/util.js");\nexport const a = util.a;\n'})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/util.js": "module.exports = { a: 2 };\n"})
+    answer = made.answer("ts", base)
+    assert answer == {"whole": False, "tests": ["web/specs/glob.spec.ts"], "total": 3,
+                      "reasons": ["selected by ts dependencies and data readers"]}, answer
+
+
+@needs_go
+def test_a_selected_package_no_job_covers_runs_the_matrix_whole(tmp_path: Path) -> None:
+    """`./user` imports `shared` in its test. No shard covers `./user`, so a change to `shared`
+    cannot drop it because `./shared` has a shard."""
+    from workflow.selection_break_134_round3 import ROOT_GO
+    made = Repo(tmp_path, {**ROOT_GO, "user/user.go": "package user\n",
+                           "user/user_test.go": 'package user\nimport (\n"testing"\n"example-app/shared"\n)\n'
+                                                'func TestS(t *testing.T) { _ = shared.S }\n'},
+                {"repository": "example-org/example-app", "go": {"module": "."},
+                 "jobs": {"CI: go": {"shards": [{"go": ["./leaf"]}, {"go": ["./shared"]}]}}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"shared/shared.go": "package shared\nconst S = 3\n"})
+    assert made.answer("go", base)["tests"] == ["./shared", "./user"]
+    plan = made.answer("jobs", base)
+    assert plan["whole"] and plan["reasons"] == ["no go job covers ./user, which shared/shared.go reaches"], plan
+
+
+@needs_go
+@pytest.mark.parametrize("reader", [
+    ("compose.test.yml", "services:\n  db:\n    volumes: ['./data/seed.sql:/seed.sql']\n"),
+    ("Makefile", "seed:\n\tpsql < data/seed.sql\n"),
+    ("tools/db.bash", "psql < data/seed.sql\n"),
+], ids=["yaml", "makefile", "bash"])
+def test_a_reader_of_any_text_kind_counts(tmp_path: Path, reader: tuple[str, str]) -> None:
+    files = {**GO_FILES, "data/seed.sql": "select 1;\n",
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "seed.sql"\n',
+             reader[0]: reader[1]}
+    made = Repo(tmp_path, files, {**_go_config(), "data": {"paths": ["data/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/seed.sql": "select 2;\n"})
+    answer = made.answer("go", base)
+    assert answer["whole"] and answer["reasons"] == [f"unmapped go input: {reader[0]} reads data/seed.sql"], answer
+    assert reader[0] in made.answer("data", base)["tests"]
+
+
+@needs_go
+def test_documentation_naming_a_data_file_is_not_a_reader(tmp_path: Path) -> None:
+    files = {**GO_FILES, "data/seed.sql": "select 1;\n",
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "seed.sql"\n',
+             "docs/data.md": "The seed is data/seed.sql.\n"}
+    made = Repo(tmp_path, files, {**_go_config(), "data": {"paths": ["data/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/seed.sql": "select 2;\n"})
+    answer = made.answer("go", base)
+    assert not answer["whole"] and answer["tests"] == [".", "./ext", "./leaf"], answer
+
+
+@needs_go
+def test_a_data_file_named_by_another_data_file_reaches_that_file_s_readers(tmp_path: Path) -> None:
+    """`index.json` lists `basic.json`, and `shared` loads the index. A change to `basic.json`
+    reaches `shared` through the index, besides `leaf`, which names it directly."""
+    files = {**GO_FILES, "data/basic.json": "{}\n", "data/index.json": '["basic.json"]\n',
+             "server/leaf/leaf.go": 'package leaf\nconst V = 1\nconst F = "basic.json"\n',
+             "server/shared/shared.go": 'package shared\nconst S = 2\nconst F = "index.json"\n'}
+    made = Repo(tmp_path, files, {**_go_config(), "data": {"paths": ["data/**"]}})
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"data/basic.json": '{"a":1}\n'})
+    answer = made.answer("go", base)
+    assert not answer["whole"], answer
+    assert {"./leaf", "./shared", "./user"} <= set(answer["tests"]), answer
+    assert made.answer("data", base)["tests"] == ["server/leaf/leaf.go", "server/shared/shared.go"]

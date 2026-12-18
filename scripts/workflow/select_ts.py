@@ -89,6 +89,10 @@ const imports = new Map();
 const setup = new Set();
 const extension = /\.[cm]?[jt]sx?$/;
 const declaration = /\.d\.[cm]?ts$/;
+const javascript = /\.[cm]?jsx?$/;
+// Test framework calls that load or replace a module named by their first argument.
+const frameworkLoaders = new Set(["requireActual", "importActual", "requireMock", "importMock", "mock",
+  "doMock", "unmock", "dontMock", "createMockFromModule", "genMockFromModule", "unstable_mockModule"]);
 const runtimeExtensions = {".ts": [".js"], ".tsx": [".js", ".jsx"], ".mts": [".mjs"], ".cts": [".cjs"]};
 
 function relative(name) {
@@ -132,9 +136,8 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
   const absolute = path.join(root, file);
   const source = ts.createSourceFile(absolute, checkedRead(absolute), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error("a TypeScript source did not parse");
-  if (!tests.has(file) && (!ts.isExternalModule(source) || declaration.test(file))) {
-    setup.add(file);
-  }
+  // A CommonJS module is a module too: its declarations are not global.
+  let commonjs = false;
   function add(name) {
     const imported = relative(name);
     if (imported === null || !files.has(imported)) {
@@ -199,6 +202,16 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
   for (const reference of source.referencedFiles) {
     add(path.resolve(path.dirname(absolute), reference.fileName));
   }
+  function bare(node) {
+    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) ||
+           ts.isTypeAssertionExpression(node) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(node))) {
+      node = node.expression;
+    }
+    return node;
+  }
+  function named(node, name) {
+    return ts.isIdentifier(node) && node.text === name;
+  }
   function visit(node) {
     if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
       resolve(node.moduleSpecifier, node.isTypeOnly || node.importClause?.isTypeOnly);
@@ -206,15 +219,36 @@ function inspect(file, options, resolutionCache, runtime, runtimeCache, pending)
       resolve(node.expression);
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       resolve(node.argument.literal, true);
-    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-               (ts.isIdentifier(node.expression) && node.expression.text === "require") ||
-               (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression) &&
-                node.expression.expression.text === "require" && node.expression.name.text === "resolve"))) {
-      resolve(node.arguments[0]);
+    } else if (ts.isCallExpression(node)) {
+      const callee = bare(node.expression);
+      const member = ts.isPropertyAccessExpression(callee) ? callee : null;
+      const object = member && bare(member.expression);
+      if (callee.kind === ts.SyntaxKind.ImportKeyword || named(callee, "require")) {
+        commonjs ||= named(callee, "require");
+        resolve(node.arguments[0]);
+      } else if (object && named(object, "require")) {
+        // require.resolve names one module. Other members, such as require.context, load a
+        // computed set of modules.
+        if (member.name.text !== "resolve") resolve(undefined);
+        resolve(node.arguments[0]);
+      } else if (object && ts.isMetaProperty(object) && object.keywordToken === ts.SyntaxKind.ImportKeyword) {
+        // import.meta.glob and import.meta.resolve load modules the import graph cannot list.
+        resolve(undefined);
+      } else if (object && (named(object, "jest") || named(object, "vi")) && frameworkLoaders.has(member.name.text)) {
+        resolve(node.arguments[0]);
+      }
+    } else if (ts.isPropertyAccessExpression(node) && (named(node.expression, "exports") ||
+               (named(node.expression, "module") && node.name.text === "exports"))) {
+      commonjs = true;
     }
     ts.forEachChild(node, visit);
   }
   visit(source);
+  // A TypeScript script's declarations are global to the type checker even if it calls require.
+  if (!tests.has(file) && ((!ts.isExternalModule(source) && !(commonjs && javascript.test(file))) ||
+                           declaration.test(file))) {
+    setup.add(file);
+  }
 }
 
 try {

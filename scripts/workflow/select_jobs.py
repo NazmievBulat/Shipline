@@ -219,13 +219,21 @@ class Selection:
                 loaded = self.ts_graph
                 graph = loaded[0] if isinstance(loaded, tuple) else loaded
                 reached |= isinstance(loaded, tuple) and bool(sources & loaded[1])
-            if reached or (isinstance(graph, Graph) and bool(sources & graph.owners.keys())):
+            # An unreadable graph cannot show that a file is outside it: as in its suite, any
+            # change reaches every job of that selector.
+            if reached or isinstance(graph, str) or bool(sources & graph.owners.keys()):
                 impacts[kind] = self.impact(kind, path, sources, unclaimed=False)
         return impacts
 
     def _direct(self, parts: list[JobPart], kinds: set[str], path: str, sources: set[str]) -> set[str]:
         """The jobs a changed path reaches, through its own path and any readers of it."""
         impacts = self._job_impacts(path, sources, kinds)
+        for kind, (picks, _) in sorted(impacts.items()):
+            # A selected test that no job runs would be dropped beside one that a job runs.
+            for pick in sorted(picks or ()):
+                if not any(select_go.package_matches(pick, part.inputs.get(kind, [])) if kind == "go"
+                           else matches(pick, part.inputs.get(kind, [])) for part in parts):
+                    raise Unavailable(f"no {kind} job covers {pick}, which {path} reaches")
         direct = set()
         for part in parts:
             if any(matches(source, part.inputs.get("paths", [])) for source in sources):
