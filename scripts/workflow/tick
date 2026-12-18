@@ -58,9 +58,11 @@
 #   9. After the starts of step 6, the next draft without the label gets it when one may start
 #      (`ticket_starts.py`: by priority, then the older ticket, within the per-file and hot-path
 #      limits, which blockers bypass). The `start-plan` and the `After #N` lines of its description
-#      still apply. A start on the machine needs 10 minutes of room and 5 minutes since the last
-#      start, at most one a tick. A cloud start needs room in the cloud and in the usage window,
-#      up to `cloud_starts_per_tick` (6).
+#      still apply. A Codex start on the machine follows the Codex count, free memory and the
+#      review reserve, up to `machine_starts_per_tick` (4) a tick, with no load ceiling or
+#      spacing. A local Claude start needs 10 minutes of room and 5 minutes since the last start,
+#      at most one a tick. A cloud start needs room in the cloud and in the usage window, up to
+#      `cloud_starts_per_tick` (6).
 #      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
@@ -495,6 +497,12 @@ shadow_start() {
   for other in ticket audit review codex cloud; do
     ! shadow_alive "$other-$number" || return 1
   done
+  if ((claude_starts_held)) && [[ $program != cloud && $program != codex ]]; then
+    echo load >"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
+    shadow_note "the processors are overloaded: an earlier local Claude start of this tick waits on load;" \
+      "the next tick tries this start again"
+    return 75
+  fi
   if [[ $program != cloud ]] && ! room=$(bash "$here/session" "${room_args[@]}" 2>&1 9>&-); then
     [[ $program != codex ]] || resource=codex
     [[ $room != "memory is short" ]] || resource=memory
@@ -2265,9 +2273,11 @@ read_switch() {
 ((starts_go == 0)) || [[ $program != auto ]] || read_switch
 
 # A start that waits for memory (75) holds later local starts. Cloud starts use no
-# local worker memory, so they can still go ahead; nothing else is asked about.
+# local worker memory, so they can still go ahead; nothing else is asked about. A local Claude
+# start that waits on load holds the later local Claude starts; Codex does not go by load.
 started=0
 local_starts_held=0
+claude_starts_held=0
 worker_launches=$WORKFLOW_TRAIN_TICK/worker-launches
 # Match the resource waits a Codex preflight can report. Other preflight waits keep their
 # existing path, including Claude's load gate and the usage window.
@@ -2307,15 +2317,28 @@ note_machine_start() {
   printf '%s\t%s\t%s\n' "$1" "$outcome" "$reason" >>"$worker_launches" || tick_failed
 }
 # A deferred start keeps status 75 for callers such as hand-back reviews. Only
-# memory holds every later program; load and Codex places hold their own starts.
+# memory holds every later program. Load holds the later local Claude starts: a review's or
+# hand-back's program is known only in `session start`, which reads WORKFLOW_CLAUDE_LOAD_HELD
+# before it makes the worktree. Codex places hold their own starts.
 hold_later_starts() {
   ((started == 75)) || return 0
   local resource=memory
   [[ ! -r $WORKFLOW_SESSION_SNAPSHOT.start-wait ]] ||
     read -r resource <"$WORKFLOW_SESSION_SNAPSHOT.start-wait"
-  [[ $resource != memory ]] || local_starts_held=1
+  case $resource in
+    memory) local_starts_held=1 ;;
+    load)
+      claude_starts_held=1
+      export WORKFLOW_CLAUDE_LOAD_HELD=1
+      ;;
+  esac
   rm -f -- "$WORKFLOW_SESSION_SNAPSHOT.start-wait"
   started=0
+}
+# A local Claude worker after a load wait of this tick waits for the next tick.
+claude_held() {
+  ((claude_starts_held)) || return 1
+  echo "$1 waits: an earlier local Claude start of this tick waits on load"
 }
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
 # new build does. Within the draft starts, serve the pick's reserved workers before other
@@ -2456,6 +2479,7 @@ while read -r number draft base; do
         ;;
       claude)
         ! memory_held "$number" || continue
+        ! claude_held "$number" || continue
         paced_if_picked "$number" auto || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number"
@@ -2485,6 +2509,7 @@ while read -r number draft base; do
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] || continue
       release_codex_place "$number" || { tick_failed; continue; }
       ! memory_held "$number" || continue
+      ! claude_held "$number" || continue
       paced_if_picked "$number" || continue
       session start worker "$number"
     fi
@@ -2543,6 +2568,7 @@ while read -r number draft base; do
   fi
 done <<<"$start_order"
 hold_later_starts
+unset WORKFLOW_CLAUDE_LOAD_HELD
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
 # another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the
@@ -2578,8 +2604,9 @@ if ((shadow == 0)); then
 fi
 exec 8>&-
 
-# Step 11, after the starts the tickets wait for, and not while one waits for memory.
-if ((local_starts_held == 0)); then
+# Step 11, after the starts the tickets wait for, and not while one waits for memory, nor while a
+# local Claude start waits on load.
+if ((local_starts_held == 0 && claude_starts_held == 0)); then
   start_daily_analyst || tick_failed
 fi
 

@@ -187,6 +187,10 @@ review. When another start launches a selected worker, the wake names it as star
 in place of any wait it named for that ticket before. The wake reports a provisional
 start elsewhere while its start lock is held and a later notice has yet to replace it.
 Screen work goes to the cloud, then to local Claude within the memory and load limits.
+A local Claude start that waits on load holds the tick's later local Claude starts; Codex
+starts go on. Every machine session runs in a scope with its memory limits and the CPU quota
+`session_cpu_percent`, which needs the `cpu` controller delegated to the user's systemd
+manager; without it the scope has no `cpu.max` and every start on the machine is refused.
 An independent review starts in the cloud while it has room, before any new build,
 and otherwise locally. The cloud's room is measured: its ceiling starts at
 `cloud_sessions`, drops to the number

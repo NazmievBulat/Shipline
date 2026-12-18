@@ -54,8 +54,9 @@
 #   session room                succeeds when a start would not wait for memory or the
 #                               processors now; otherwise says why and fails (the tick's
 #                               automatic ticket start counts the minutes of room)
-#   session room codex [--launch|--review]  check Codex count and memory; --launch also
-#                               checks the worker budget, --review uses reserved places
+#   session room codex [--launch [N]|--review|--worker N]  check Codex count and memory;
+#                               --launch also checks the tick's launch budget, --review uses
+#                               reserved places; N names the ticket whose start is checked
 #   session resend <name>       type the instruction of a worker or an audit into it again;
 #                               only for one that is stopped on the usage limit
 #   session capacity-stop <name>  print a fingerprint of a Codex capacity stop, if present
@@ -205,7 +206,7 @@ usage: session start <worker|audit|review> <N> [low|medium|high|xhigh|max] [opus
        session list
        session load
        session room
-       session room codex [--launch|--review]
+       session room codex [--launch [N]|--review|--worker N]
        session squeeze|protect|unprotect|stop <ticket-N|audit-N|review-N|hunt-name|analyst-name>
        session resend <ticket-N|audit-N|review-N>
        session capacity-stop|capacity-retry|would-capacity-retry <ticket-N|review-N|hunt-name>
@@ -917,6 +918,13 @@ cmd_start() {
     start_cloud_worker "$number" "$effort"
     record_worker_launch "$number"
     return
+  fi
+  # A local Claude start of the tick waited on load: this local Claude start waits too, before
+  # its worktree is made. A review's program is known only here. Codex does not go by load.
+  if [[ $model != codex && ${WORKFLOW_DEFER_START:-0} == 1 &&
+        ${WORKFLOW_CLAUDE_LOAD_HELD:-0} == 1 ]]; then
+    defer_resource_wait load \
+      "the processors are overloaded: an earlier local Claude start of this tick waits on load"
   fi
   worktree=$(worktree_of "$name")
   # A spent tick budget can be checked before cloning or running the project's setup.

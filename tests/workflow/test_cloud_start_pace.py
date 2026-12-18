@@ -2682,3 +2682,98 @@ def test_wake_holds_the_delivery_lock_before_rewriting_a_mixed_event(workflow: W
         done = wake.result(timeout=20)
     assert done.returncode == 0, done.stderr
     assert any(retained in message and provisional not in message for message in workflow.sent())
+
+
+# A local Claude start that waits on load holds the later local Claude starts of its tick, as
+# before: they would make worktrees only to wait too. Codex starts keep going.
+
+
+def _setups(workflow: Workflow) -> int:
+    return len(workflow.calls("worktree-setup"))
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_a_claude_load_wait_holds_the_later_local_claude_starts(
+    workflow: Workflow, draft: bool
+) -> None:
+    _loaded(workflow)
+    for number in (7, 8):
+        workflow.add_pull_request(number, draft=draft)
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    for name in ("ticket-7", "review-7", "ticket-8", "review-8"):
+        assert not workflow.is_running(name)
+    # The first load wait holds the later local Claude start before its worktree is made.
+    assert not (workflow.repo / ".claude/worktrees/ticket-8").exists()
+    assert _setups(workflow) == 1
+
+
+def test_an_auto_claude_load_wait_holds_the_next_auto_claude_start(workflow: Workflow) -> None:
+    """The cloud full, screen work routes to local Claude, and the first one waits on load."""
+    _model(workflow)
+    _settings(workflow, cloud_sessions=1)
+    _in_flight(workflow, 5, _start_now())
+    for number in (7, 8):
+        _ticket(workflow, number, "web", labels=("workflow",))
+    _loaded(workflow)
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "auto"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "the processors are overloaded" in done.stdout + done.stderr
+    assert not workflow.is_running("ticket-7") and not workflow.is_running("ticket-8")
+    assert not (workflow.repo / ".claude/worktrees/ticket-8").exists()
+    assert _setups(workflow) == 1
+
+
+def test_a_claude_load_wait_holds_a_later_local_claude_review(workflow: Workflow) -> None:
+    _loaded(workflow)
+    workflow.add_pull_request(7)
+    workflow.add_pull_request(8, draft=False)
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("ticket-7") and not workflow.is_running("review-8")
+    assert "an earlier local Claude start of this tick waits on load" in done.stdout + done.stderr
+    assert not (workflow.repo / ".claude/worktrees/ticket-8").exists()
+    assert _setups(workflow) == 1
+
+
+@pytest.mark.parametrize("program", ["codex", "claude"])
+def test_a_claude_load_wait_holds_a_claude_hand_back_but_not_a_codex_one(
+    workflow: Workflow, program: str,
+) -> None:
+    from workflow.test_conflict_review import _program
+
+    _conflict_review_handback(workflow)
+    _program(workflow, program)
+    _settings(workflow, codex_workers=2, codex_review_reserve=1)
+    workflow.add_pull_request(6)
+    (_notes(workflow) / "worker-program-6").write_text("claude\n")
+    _loaded(workflow)
+    before = _setups(workflow)
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("ticket-6")
+    if program == "codex":
+        assert workflow.is_running("codex-7")
+        assert _setups(workflow) == before + 2
+    else:
+        assert not workflow.is_running("review-7")
+        # Only ticket 6 made its worktree: the hand-back's Claude reviewer was held before.
+        assert _setups(workflow) == before + 1
+        assert (_notes(workflow) / "merge-review-7").exists()
+        # The hand-back keeps the wait in the words it already knows.
+        request = json.loads((_notes(workflow) / "merge-review-7").read_text())
+        assert request["wait"] == "the processors are overloaded"
+
+
+def test_shadow_claude_load_wait_holds_the_later_local_claude_start(workflow: Workflow) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _loaded(workflow)
+    workflow.add_pull_request(7)
+    workflow.add_pull_request(8, draft=False)
+    shadow = workflow.run_script("tick", "--shadow", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    decisions = _decisions(_shadow_log(workflow))
+    assert "review-8 started" not in decisions
+    held = "the processors are overloaded: an earlier local Claude start of this tick waits on load"
+    assert any(line.startswith(held) for line in decisions), decisions

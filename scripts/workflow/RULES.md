@@ -494,7 +494,10 @@ reviews (2 of 8 by default), counting running Codex reviews too. They use free m
 session count, without a load ceiling or time spacing. Every machine session, Claude and
 Codex alike, runs in its own scope with its existing memory limits and the CPU quota
 `session_cpu_percent` of `shipline.json` (400 by default, four processors); the command runs
-only after the scope confirms both limits. Cloud sessions' pacing is unchanged.
+only after the scope confirms both limits. The quota needs the `cpu` controller delegated to the
+user's systemd manager: without it the scope has no `cpu.max` and every start on the machine is
+refused. A local Claude start that waits on load holds the later local Claude starts of its
+tick before their worktrees are made; Codex starts go on. Cloud sessions' pacing is unchanged.
 
 An independent review starts in the cloud while it has room, else as local Claude. Ready pull
 requests come before drafts in a tick, so a review takes a free cloud place before a new build.
