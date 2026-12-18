@@ -349,6 +349,7 @@ from merge_train import (
 )
 
 from ci_proof import shard_detail
+
 # A matrix holds at most this many jobs: a sampled check naming more shards is not believed.
 from sampled_shards import MOST_SHARDS
 
@@ -376,9 +377,10 @@ def squash_proof(
     for source in proof["sources"]:
         # A repository's own `passed_jobs` may not know a sampled check from a whole one.
         source["jobs"] = [job for job in source["jobs"] if _sampled_shard(job) is None]
-    # The gate's whole-suite run of the tree is its own source; its jobs also join the pull
-    # request's on the prefix-only path, but name only the shards that ran in it. The same job,
-    # not the same name: a sampled gate run can pick a shard the pull request also ran.
+    # The gate's whole-suite run of the tree is its own source: each source names only the
+    # shards that ran in its own run. A pull request's job is left out only where it is the
+    # very same job as one of the gate's, never for a shared name: a sampled gate run can pick
+    # a shard the pull request also ran.
     suite_jobs = {_job_key(job) for job in evidence.get("ci_suite", (None, []))[1]}
     for key, (run, parts) in evidence.items():
         found: dict[tuple[str, int], set[int]] = {}
