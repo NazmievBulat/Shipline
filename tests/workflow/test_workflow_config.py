@@ -122,6 +122,7 @@ _DEFAULTS = {
     "hot_paths": [],
     "conflict_review": None,
     "dependency_watch": None,
+    "browser": None,
     "ticket_repository": None,
     "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
@@ -491,6 +492,7 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
         if (
             not isinstance(value, dict)
             or prefix in (".hunts.areas", ".hunts.settings", ".hunts.area_settings", ".cloud_pre_push.suites")
+            or prefix in (".browser.routes", ".browser.pages", ".browser.aliases")
             or prefix.startswith(".commands.")
         ):
             return {prefix}
@@ -499,7 +501,11 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     # The conflict reviewer is one object, named whole or left out.
     named = {**_DEFAULTS,
              "conflict_review": {"effort": "", "model": "", "max_changed_lines": 0, "program": ""},
-             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"}}
+             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"},
+             "browser": {"specs": [], "tests": [], "sources": [], "shell": "", "router": "", "routes": {},
+                         "pages": {}, "aliases": {}, "whole": [], "ignore": [],
+                         "texts": {"files": "", "calls": [], "default": ""},
+                         "server": {"paths": [], "command": ""}}}
     assert keys(example) == keys(named)
     assert example["hot_paths"]
     assert example["repository"].endswith("/example-app")

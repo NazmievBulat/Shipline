@@ -7,6 +7,51 @@
     "web_suite": "Web unit suite"
   },
   "answer_for_owner_after_minutes": 15,
+  "browser": {
+    "specs": [
+      "web/e2e"
+    ],
+    "tests": [
+      "web/e2e/**/*.spec.ts"
+    ],
+    "sources": [
+      "web/src",
+      "web/design",
+      "web/index.html"
+    ],
+    "shell": "web/index.html",
+    "router": "web/src/router.tsx",
+    "routes": {
+      "/reports/*": "web/src/reports/index.tsx"
+    },
+    "pages": {
+      "/design/*.html": "web/design/*.html"
+    },
+    "aliases": {
+      "@/": "web/src/"
+    },
+    "whole": [
+      "web/playwright.config.ts",
+      "web/e2e/global-setup.ts"
+    ],
+    "ignore": [
+      "docs/**",
+      "**/*.md"
+    ],
+    "texts": {
+      "files": "web/src/locales/*/{namespace}.json",
+      "calls": [
+        "useTranslation"
+      ],
+      "default": "common"
+    },
+    "server": {
+      "paths": [
+        "server/**"
+      ],
+      "command": "tools/shipline/server-specs"
+    }
+  },
   "checks": {
     "advisory_annotation": "Advisory",
     "ci_plan": "Build: what to run",

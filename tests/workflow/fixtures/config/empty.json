@@ -104,6 +104,7 @@
       "suites": {}
     },
     "dependency_watch": null,
+    "browser": null,
     "ticket_repository": null,
     "session_prefix": null
   },

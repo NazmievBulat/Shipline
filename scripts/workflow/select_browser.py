@@ -1,0 +1,2465 @@
+"""The browser specs a change can reach, by the routes each spec visits.
+
+    shipline select browser [base] [--files-from <file>]
+
+Browser specs do not import the application: they open addresses. This selector reads the
+repository's sources, without running any of them, to learn three things:
+
+- Where a spec starts: every `goto` or `visit` that the spec, and the helpers it imports, call.
+  Each address is resolved through the spec's own imports: a string, a template (each `${...}`
+  part is one path segment), a call of one of the repository's path builders, or a helper whose
+  `goto` takes one of those from its caller. A destination that still cannot be resolved makes
+  that spec run for every change, and a reason names its file and line.
+- Where it can go from there: from each route it starts on, the routes whose address or path
+  builder that route's modules, or the application shell's, reference; and on from those. A
+  standalone page is reached only by a spec that names its address.
+- What it loads: its own import closure, the closure of each route it can reach together with
+  the shell's, and the closure of each standalone page it opens.
+
+A changed file selects the specs that load it; a file only the shell loads selects every spec
+of the application, never one that only opens a standalone page. A namespaced text file selects
+the specs of the modules that use its namespace. A server file selects the specs a configured
+command names for it, or else the whole suite. `shipline.json`, CI workflows, global setup
+(`whole`) and a file the selector cannot place give the whole suite.
+
+It prints one JSON line: `{"whole": bool, "tests": [spec paths], "total": int, "reasons": [str]}`.
+`docs/browser-selection.md` explains the settings and the reasons.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html.parser
+import json
+import posixpath
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections import deque
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import workflow_config
+
+CODE = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+# TypeScript proper has `<T>` type assertions where JSX would stand; every other source may hold JSX.
+_PLAIN = (".ts", ".mts", ".cts")
+_PAGES = (".html", ".htm")
+# Components the selector does not read: an import of one keeps its closure open.
+_OPAQUE = (".vue", ".svelte", ".astro", ".mdx")
+_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
+_RUNTIME = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+DEFAULT_TESTS = ["**/*.spec.ts", "**/*.test.ts", "**/*.spec.tsx", "**/*.test.tsx",
+                 "**/*.spec.js", "**/*.test.js", "**/*.spec.mjs", "**/*.cy.ts", "**/*.cy.js"]
+NAVIGATION = ("goto", "visit")
+# Calls that keep an address as it is, or one part of it.
+_PASSING = ("encodeURIComponent", "encodeURI", "String", "generatePath")
+_ROUTE_KEYS = ("path", "index", "children", "element", "Component", "component", "lazy", "errorElement")
+LARGEST = 4 * 1024 * 1024
+COMMAND_SECONDS = 300
+GIT_SECONDS = 60
+MOST_SHAPES = 64
+DEEPEST = 24
+MOST_CALLS = 4000
+HOLE = None
+
+
+class Unreadable(Exception):
+    """A source the reader cannot follow, at a line."""
+
+    def __init__(self, line: int, what: str):
+        super().__init__(what)
+        self.line = line
+        self.what = what
+
+
+class Unavailable(Exception):
+    """The inputs cannot prove a narrower run."""
+
+
+# ---------------------------------------------------------------------------------------------
+# Reading JavaScript and TypeScript: tokens, with JSX elements and templates kept as brackets.
+
+
+@dataclass(frozen=True, slots=True)
+class Token:
+    # name, string, number, regex, punct; tpl< tpl-str tpl{ tpl} tpl>; jsx< jsx>
+    kind: str
+    value: str
+    line: int
+
+
+_PUNCTUATORS = sorted(
+    ">>>= ... === !== **= <<= >>= >>> &&= ||= ??= => == != <= >= && || ?? ?. ++ -- += -= *= /= %= "
+    "&= |= ^= ** << >> { } ( ) [ ] ; , < > + - * / % & | ^ ! ~ ? : = . @ #".split(),
+    key=len, reverse=True,
+)
+_BEFORE_EXPRESSION = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw",
+                      "case", "do", "else", "yield", "await", "extends"}
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+_SPACE = " \t\r\f\v\ufeff\u00a0\u2028\u2029"
+
+
+def _expression_start(previous: Token | None) -> bool:
+    if previous is None:
+        return True
+    if previous.kind == "punct":
+        return previous.value not in (")", "]", "}")
+    if previous.kind == "tpl{":
+        return True
+    return previous.kind == "name" and previous.value in _BEFORE_EXPRESSION
+
+
+class _Lexer:
+    def __init__(self, text: str, jsx: bool):
+        self.text = text
+        self.jsx = jsx
+        self.at = 0
+        self.line = 1
+        self.out: list[Token] = []
+        if text.startswith("#!"):
+            self.at = text.find("\n") if "\n" in text else len(text)
+
+    def fail(self, what: str) -> None:
+        raise Unreadable(self.line, what)
+
+    def emit(self, kind: str, value: str = "", line: int | None = None) -> None:
+        self.out.append(Token(kind, value, self.line if line is None else line))
+
+    def skip(self) -> None:
+        text = self.text
+        while self.at < len(text):
+            char = text[self.at]
+            if char == "\n":
+                self.line += 1
+                self.at += 1
+            elif char in _SPACE:
+                self.at += 1
+            elif text.startswith("//", self.at):
+                end = text.find("\n", self.at)
+                self.at = len(text) if end < 0 else end
+            elif text.startswith("/*", self.at):
+                end = text.find("*/", self.at + 2)
+                if end < 0:
+                    self.fail("an unclosed comment")
+                self.line += text.count("\n", self.at, end)
+                self.at = end + 2
+            else:
+                return
+
+    def run(self, closing: bool = False) -> None:
+        text = self.text
+        depth = 0
+        while True:
+            self.skip()
+            if self.at >= len(text):
+                if closing:
+                    self.fail("an unclosed brace")
+                return
+            char = text[self.at]
+            if char == "}" and closing and depth == 0:
+                self.at += 1
+                return
+            previous = self.out[-1] if self.out else None
+            following = text[self.at + 1:self.at + 2]
+            if char in "\"'":
+                self.string(char)
+            elif char == "`":
+                self.template()
+            elif char.isdigit() or (char == "." and following.isdigit()):
+                self.number()
+            elif char.isalpha() or char in "_$" or ord(char) > 127:
+                start = self.at
+                while self.at < len(text) and (text[self.at].isalnum() or text[self.at] in "_$"
+                                               or ord(text[self.at]) > 127):
+                    self.at += 1
+                self.emit("name", text[start:self.at])
+            elif char == "/" and _expression_start(previous):
+                self.regex()
+            elif (char == "<" and self.jsx and _expression_start(previous)
+                  and (following.isalpha() or following == ">")):
+                at, line, size = self.at, self.line, len(self.out)
+                try:
+                    self.element()
+                except Unreadable:
+                    # A generic arrow function, `<T,>(x) => x`, is not an element.
+                    self.at, self.line = at, line
+                    del self.out[size:]
+                    self.emit("punct", "<")
+                    self.at += 1
+            else:
+                for punct in _PUNCTUATORS:
+                    if text.startswith(punct, self.at):
+                        break
+                else:
+                    self.fail("an unexpected character")
+                if punct == "?." and text[self.at + 2:self.at + 3].isdigit():
+                    punct = "?"
+                self.emit("punct", punct)
+                self.at += len(punct)
+                if punct == "{":
+                    depth += 1
+                elif punct == "}":
+                    depth -= 1
+
+    def number(self) -> None:
+        text = self.text
+        start = self.at
+        self.at += 1
+        while self.at < len(text) and (
+            text[self.at].isalnum() or text[self.at] in "._"
+            or (text[self.at] in "+-" and text[self.at - 1] in "eE" and not text[start:start + 2].lower() == "0x")
+        ):
+            self.at += 1
+        self.emit("number", text[start:self.at])
+
+    def string(self, quote: str) -> None:
+        text = self.text
+        line = self.line
+        self.at += 1
+        parts = []
+        while True:
+            if self.at >= len(text) or text[self.at] == "\n":
+                self.fail("an unclosed string")
+            char = text[self.at]
+            if char == quote:
+                self.at += 1
+                break
+            if char == "\\":
+                following = text[self.at + 1:self.at + 2]
+                if following == "\n":
+                    self.line += 1
+                elif following != "\r":
+                    parts.append(_ESCAPES.get(following, following))
+                self.at += 2
+                continue
+            parts.append(char)
+            self.at += 1
+        self.emit("string", "".join(parts), line)
+
+    def template(self) -> None:
+        text = self.text
+        self.emit("tpl<")
+        self.at += 1
+        part: list[str] = []
+        while True:
+            if self.at >= len(text):
+                self.fail("an unclosed template")
+            char = text[self.at]
+            if char == "\\":
+                following = text[self.at + 1:self.at + 2]
+                if following == "\n":
+                    self.line += 1
+                else:
+                    part.append(_ESCAPES.get(following, following))
+                self.at += 2
+            elif char == "`":
+                self.emit("tpl-str", "".join(part))
+                self.emit("tpl>")
+                self.at += 1
+                return
+            elif text.startswith("${", self.at):
+                self.emit("tpl-str", "".join(part))
+                part = []
+                self.emit("tpl{")
+                self.at += 2
+                self.run(closing=True)
+                self.emit("tpl}")
+            else:
+                if char == "\n":
+                    self.line += 1
+                part.append(char)
+                self.at += 1
+
+    def regex(self) -> None:
+        text = self.text
+        start = self.at
+        self.at += 1
+        within = False
+        while True:
+            if self.at >= len(text) or text[self.at] == "\n":
+                self.fail("an unclosed regular expression")
+            char = text[self.at]
+            if char == "\\":
+                self.at += 2
+                continue
+            if char == "[":
+                within = True
+            elif char == "]":
+                within = False
+            elif char == "/" and not within:
+                break
+            self.at += 1
+        self.at += 1
+        while self.at < len(text) and (text[self.at].isalnum() or text[self.at] in "_$"):
+            self.at += 1
+        self.emit("regex", text[start:self.at])
+
+    def element_name(self) -> str:
+        text = self.text
+        start = self.at
+        while self.at < len(text) and (text[self.at].isalnum() or text[self.at] in "_$-.:"):
+            self.at += 1
+        return text[start:self.at]
+
+    def container(self) -> None:
+        self.emit("punct", "{")
+        self.at += 1
+        self.run(closing=True)
+        self.emit("punct", "}")
+
+    def element(self) -> None:
+        text = self.text
+        self.at += 1
+        self.skip()
+        name = self.element_name()
+        self.emit("jsx<", name)
+        while True:
+            self.skip()
+            if self.at >= len(text):
+                self.fail("an unclosed element")
+            if text.startswith("/>", self.at):
+                self.at += 2
+                self.emit("jsx>", name)
+                return
+            char = text[self.at]
+            if char == ">":
+                self.at += 1
+                break
+            if char == "{":
+                self.container()
+                continue
+            attribute = self.element_name()
+            if not attribute:
+                self.fail("an unreadable element")
+            self.emit("name", attribute)
+            self.skip()
+            if text.startswith("=", self.at):
+                self.emit("punct", "=")
+                self.at += 1
+                self.skip()
+                char = text[self.at:self.at + 1]
+                if char in ("\"", "'"):
+                    end = text.find(char, self.at + 1)
+                    if end < 0:
+                        self.fail("an unclosed attribute")
+                    self.emit("string", text[self.at + 1:end])
+                    self.line += text.count("\n", self.at, end)
+                    self.at = end + 1
+                elif char == "{":
+                    self.container()
+                elif char == "<":
+                    self.element()
+                else:
+                    self.fail("an unreadable attribute")
+        while True:
+            if self.at >= len(text):
+                self.fail("an unclosed element")
+            char = text[self.at]
+            if char == "{":
+                self.container()
+            elif text.startswith("</", self.at):
+                self.at += 2
+                self.skip()
+                closing = self.element_name()
+                self.skip()
+                if closing != name or not text.startswith(">", self.at):
+                    self.fail("a mismatched closing tag")
+                self.at += 1
+                self.emit("jsx>", name)
+                return
+            elif char == "<":
+                self.element()
+            else:
+                if char == "\n":
+                    self.line += 1
+                self.at += 1
+
+
+def tokenize(text: str, *, jsx: bool) -> list[Token]:
+    """The tokens of one source; Unreadable names the line of what cannot be read."""
+    lexer = _Lexer(text, jsx)
+    lexer.run()
+    return lexer.out
+
+
+# ---------------------------------------------------------------------------------------------
+# One module: its brackets, functions, declarations, imports and exports.
+
+_OPENERS = {"(": ")", "[": "]", "{": "}", "tpl<": "tpl>", "tpl{": "tpl}", "jsx<": "jsx>"}
+_CLOSERS = set(_OPENERS.values())
+_NOT_METHODS = {"if", "for", "while", "switch", "catch", "function", "return", "with", "super", "import",
+                "typeof", "await", "new", "void", "delete", "yield", "do", "else", "case", "throw"}
+_MODIFIERS = {"async", "static", "get", "set", "public", "private", "protected", "readonly", "override",
+              "abstract", "declare", "accessor"}
+_CONTINUE_AFTER = {"=", "+", "-", "*", "/", "%", "**", "&&", "||", "??", "?", "?.", ":", ".", ",", "=>",
+                   "<", ">", "<=", ">=", "==", "!=", "===", "!==", "&", "|", "^", "<<", ">>", ">>>", "(",
+                   "[", "{", "...", "~", "+=", "-=", "*=", "/=", "%=", "&&=", "||=", "??="}
+_CONTINUE_BEFORE = {".", "?.", "?", ":", "=>", "+", "-", "*", "/", "%", "**", "&&", "||", "??", "==", "!=",
+                    "===", "!==", "<", ">", "<=", ">=", "&", "|", "^", "(", "[", "=", "<<", ">>"}
+_DECLARING = {"const", "let", "var"}
+_OWNER = object()
+
+
+def _opens(token: Token) -> bool:
+    return (token.value if token.kind == "punct" else token.kind) in _OPENERS
+
+
+def _is(token: Token, *values: str) -> bool:
+    return token.kind == "punct" and token.value in values
+
+
+def _named(token: Token, *values: str) -> bool:
+    return token.kind == "name" and token.value in values
+
+
+@dataclass
+class Param:
+    name: str
+    default: tuple[int, int] | None
+    position: int | None
+    rest: bool = False
+
+
+@dataclass
+class Function:
+    index: int
+    start: int
+    end: int
+    body: tuple[int, int]
+    params: list[Param]
+    block: bool
+    parent: int | None = None
+    returns: list[int] = field(default_factory=list)
+
+
+@dataclass
+class Declaration:
+    name: str
+    kind: str  # value, function, class, enum, each, unknown
+    span: tuple[int, int] | None
+    scope: int | None
+    whole: tuple[int, int]
+    function: int | None = None
+
+
+@dataclass(frozen=True)
+class Import:
+    specifier: str
+    line: int
+    pattern: bool = False
+
+
+class Module:
+    def __init__(self, path: str, tokens: list[Token]):
+        self.path = path
+        self.tokens = tokens
+        self.broken: tuple[int, str] | None = None
+        count = len(tokens)
+        self.pair: dict[int, int] = {}
+        self.enclosing = [-1] * count
+        stack: list[int] = []
+        for index, token in enumerate(tokens):
+            key = token.value if token.kind == "punct" else token.kind
+            self.enclosing[index] = stack[-1] if stack else -1
+            if key in _OPENERS:
+                stack.append(index)
+            elif key in _CLOSERS:
+                if not stack:
+                    raise Unreadable(token.line, "an unbalanced bracket")
+                opened = stack.pop()
+                opener = tokens[opened]
+                if _OPENERS[opener.value if opener.kind == "punct" else opener.kind] != key:
+                    raise Unreadable(token.line, "an unbalanced bracket")
+                self.pair[opened] = index
+                self.pair[index] = opened
+        if stack:
+            raise Unreadable(tokens[stack[-1]].line, "an unclosed bracket")
+        self.functions: list[Function] = []
+        self.starting: dict[int, Function] = {}
+        self.declarations: dict[tuple[int | None, str], Declaration] = {}
+        self.declared: set[int] = set()
+        self.imports: list[Import] = []
+        self.unknown: list[tuple[int, str]] = []
+        self.bindings: dict[str, tuple[str, str]] = {}
+        self.exports: dict[str, tuple[str, ...]] = {}
+        self.star_exports: list[str] = []
+        self.statements: list[tuple[int, int]] = []
+        self.deferred: dict[int, int] = {}
+        self._functions()
+        self._declarations()
+        self._imports()
+        self._deferred()
+
+    # -- structure ---------------------------------------------------------------------------
+
+    def end_of(self, start: int) -> int:
+        """Where the expression that starts at `start` ends, by the brackets and the rules of
+        automatic semicolons."""
+        tokens = self.tokens
+        index = start
+        while index < len(tokens):
+            token = tokens[index]
+            if _opens(token):
+                index = self.pair[index] + 1
+                continue
+            if _is(token, ",", ";") or (token.value if token.kind == "punct" else token.kind) in _CLOSERS:
+                return index
+            if index > start and token.line > tokens[index - 1].line:
+                before = tokens[index - 1]
+                continues = (
+                    (before.kind == "punct" and before.value in _CONTINUE_AFTER)
+                    or (before.kind == "name" and before.value in _BEFORE_EXPRESSION)
+                    or (token.kind == "punct" and token.value in _CONTINUE_BEFORE)
+                    or _named(token, "as", "satisfies", "instanceof")
+                    or token.kind == "tpl<"
+                )
+                if not continues:
+                    return index
+            index += 1
+        return index
+
+    def arguments(self, opened: int) -> list[tuple[int, int]]:
+        """The spans of the comma-separated parts between a bracket and its pair."""
+        spans = []
+        closed = self.pair[opened]
+        start = index = opened + 1
+        while index < closed:
+            token = self.tokens[index]
+            if _opens(token):
+                index = self.pair[index] + 1
+                continue
+            if _is(token, ","):
+                spans.append((start, index))
+                start = index + 1
+            index += 1
+        if start < closed:
+            spans.append((start, closed))
+        return spans
+
+    def _skip_type(self, index: int, stops: tuple[str, ...]) -> int:
+        tokens = self.tokens
+        angle = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token.kind == "punct":
+                if angle <= 0 and token.value in stops:
+                    return index
+                if token.value in _OPENERS:
+                    index = self.pair[index] + 1
+                    continue
+                if token.value in (")", "]", "}", ";"):
+                    return index
+                if token.value == "<":
+                    angle += 1
+                elif token.value == ">":
+                    angle -= 1
+                elif token.value == ">>":
+                    angle -= 2
+            elif token.kind in _OPENERS:
+                index = self.pair[index] + 1
+                continue
+            elif token.kind == "name" and angle <= 0 and token.value in stops:
+                return index
+            index += 1
+        return index
+
+    def _body(self, index: int) -> tuple[tuple[int, int], bool, int] | None:
+        """The body that starts at `index` after a function's parameters and return type."""
+        tokens = self.tokens
+        if index < len(tokens) and _is(tokens[index], ":"):
+            index = self._skip_type(index + 1, ("{", "=>"))
+            # A type literal right after the colon is the return type, not the body.
+            while index < len(tokens) and _is(tokens[index], "{") and _is(tokens[index - 1], ":", "|", "&", "<", ","):
+                index = self._skip_type(self.pair[index] + 1, ("{", "=>"))
+        if index < len(tokens) and _is(tokens[index], "{"):
+            return (index + 1, self.pair[index]), True, self.pair[index] + 1
+        return None
+
+    def _params(self, opened: int) -> list[Param]:
+        params = []
+        position = 0
+        for start, end in self.arguments(opened):
+            index = start
+            while index + 1 < end and _named(self.tokens[index], *_MODIFIERS) and self.tokens[index + 1].kind == "name":
+                index += 1
+            rest = _is(self.tokens[index], "...")
+            if rest:
+                index += 1
+            token = self.tokens[index]
+            if token.kind == "name":
+                if token.value == "this":
+                    continue
+                default = None
+                cursor = self._skip_type(index + 1, ("=", ","))
+                if cursor < end and _is(self.tokens[cursor], "="):
+                    default = (cursor + 1, end)
+                params.append(Param(token.value, default, position, rest))
+            elif _is(token, "{", "["):
+                params.extend(Param(name, None, None) for name in self._pattern(index))
+            position += 1
+        return params
+
+    def _pattern(self, opened: int) -> list[str]:
+        names = []
+        for index in range(opened + 1, self.pair[opened]):
+            token = self.tokens[index]
+            following = self.tokens[index + 1]
+            if token.kind == "name" and not _is(following, ":", ".", "(") and not _is(self.tokens[index - 1], "."):
+                names.append(token.value)
+        return names
+
+    def _add_function(self, start: int, end: int, body: tuple[int, int], params: list[Param], block: bool) -> None:
+        function = Function(len(self.functions), start, end, body, params, block)
+        self.functions.append(function)
+        self.starting.setdefault(start, function)
+
+    def _functions(self) -> None:
+        tokens = self.tokens
+        for index, token in enumerate(tokens):
+            after_dot = index > 0 and _is(tokens[index - 1], ".", "?.")
+            if _named(token, "function") and not after_dot:
+                cursor = index + 1
+                if cursor < len(tokens) and _is(tokens[cursor], "*"):
+                    cursor += 1
+                if cursor < len(tokens) and tokens[cursor].kind == "name":
+                    cursor += 1
+                if cursor < len(tokens) and _is(tokens[cursor], "<"):
+                    cursor = self._skip_type(cursor + 1, ("(",))
+                if cursor < len(tokens) and _is(tokens[cursor], "("):
+                    found = self._body(self.pair[cursor] + 1)
+                    if found:
+                        body, block, end = found
+                        self._add_function(index, end, body, self._params(cursor), block)
+            elif _is(token, "=>"):
+                before = index - 1
+                if before < 0:
+                    continue
+                if _is(tokens[before], ")"):
+                    opened = self.pair[before]
+                    params = self._params(opened)
+                elif tokens[before].kind == "name":
+                    opened = before
+                    params = [Param(tokens[before].value, None, 0)]
+                else:
+                    opened = self._typed_arrow(index)
+                    if opened is None:
+                        continue
+                    params = self._params(opened)
+                start = opened - 1 if opened > 0 and _named(tokens[opened - 1], "async") else opened
+                following = index + 1
+                if following < len(tokens) and _is(tokens[following], "{"):
+                    self._add_function(start, self.pair[following] + 1, (following + 1, self.pair[following]),
+                                       params, True)
+                elif following < len(tokens):
+                    end = self.end_of(following)
+                    self._add_function(start, end, (following, end), params, False)
+            elif (token.kind == "name" and not after_dot and token.value not in _NOT_METHODS
+                  and index + 1 < len(tokens) and _is(tokens[index + 1], "(")
+                  and self.enclosing[index] >= 0 and _is(tokens[self.enclosing[index]], "{")):
+                before = index - 1
+                while before >= 0 and (_named(tokens[before], *_MODIFIERS) or _is(tokens[before], "*")):
+                    before -= 1
+                if before >= 0 and not _is(tokens[before], "{", ",", ";", "}"):
+                    continue
+                found = self._body(self.pair[index + 1] + 1)
+                if found:
+                    body, block, end = found
+                    self._add_function(index, end, body, self._params(index + 1), block)
+        self.owner: list[int | None] = [None] * len(tokens)
+        for function in sorted(self.functions, key=lambda item: (item.start, -item.end)):
+            function.parent = self.owner[function.start]
+            for index in range(function.start, function.end):
+                self.owner[index] = function.index
+        for index, token in enumerate(tokens):
+            if _named(token, "return") and self.owner[index] is not None:
+                self.functions[self.owner[index]].returns.append(index)
+
+    def _typed_arrow(self, arrow: int) -> int | None:
+        """The parameters' bracket of `(a): Type => ...`."""
+        tokens = self.tokens
+        index = arrow - 1
+        for _ in range(64):
+            if index <= 0:
+                return None
+            token = tokens[index]
+            if (token.value if token.kind == "punct" else token.kind) in _CLOSERS:
+                index = self.pair[index] - 1
+                continue
+            if _is(token, ":") and _is(tokens[index - 1], ")"):
+                return self.pair[index - 1]
+            if _is(token, ";", "=", ",") or _named(token, "return"):
+                return None
+            index -= 1
+        return None
+
+    def _declare(self, name: str, kind: str, span: tuple[int, int] | None, at: int, whole: tuple[int, int],
+                 function: int | None = None, scope: Any = _OWNER) -> Declaration:
+        scope = self.owner[at] if scope is _OWNER else scope
+        declaration = Declaration(name, kind, span, scope, whole, function)
+        self.declarations.setdefault((scope, name), declaration)
+        self.declared.add(at)
+        return declaration
+
+    def _declarations(self) -> None:
+        tokens = self.tokens
+        count = len(tokens)
+        exported_at = {index + 1 for index, token in enumerate(tokens) if _named(token, "export")}
+        for index, token in enumerate(tokens):
+            if token.kind != "name" or (index > 0 and _is(tokens[index - 1], ".", "?.")):
+                continue
+            statement = index - 1 if index > 0 and _named(tokens[index - 1], "async", "abstract", "declare", "const") else index
+            exported = statement in exported_at and self.enclosing[statement] == -1
+            if token.value in _DECLARING and index + 1 < count:
+                cursor = index + 1
+                while cursor < count:
+                    current = tokens[cursor]
+                    names: list[tuple[str, int]] = []
+                    if current.kind == "name":
+                        names = [(current.value, cursor)]
+                        after = self._skip_type(cursor + 1, ("=", ",", ";", "of", "in")) if (
+                            cursor + 1 < count and _is(tokens[cursor + 1], ":")) else cursor + 1
+                    elif _is(current, "{", "["):
+                        names = [(name, cursor) for name in self._pattern(cursor)]
+                        after = self.pair[cursor] + 1
+                    else:
+                        break
+                    if after < count and _is(tokens[after], "="):
+                        end = self.end_of(after + 1)
+                        kind = "value" if current.kind == "name" else "unknown"
+                        for name, at in names:
+                            self._declare(name, kind, (after + 1, end), at, (index, end))
+                        cursor = end
+                    elif after < count and _named(tokens[after], "of", "in"):
+                        opened = self.enclosing[after]
+                        closed = self.pair.get(opened, after + 1) if opened >= 0 else self.end_of(after + 1)
+                        kind = "each" if _named(tokens[after], "of") and current.kind == "name" else "unknown"
+                        for name, at in names:
+                            self._declare(name, kind, (after + 1, closed), at, (index, closed))
+                        break
+                    else:
+                        for name, at in names:
+                            self._declare(name, "unknown", None, at, (index, after))
+                        cursor = after
+                    if cursor < count and _is(tokens[cursor], ","):
+                        cursor += 1
+                        continue
+                    break
+                if exported:
+                    for name, at in [(tokens[at].value, at) for at in range(index + 1, cursor)
+                                     if at in self.declared and self.owner[at] is None]:
+                        self.exports[name] = ("local", name)
+            elif token.value == "function" and index + 1 < count:
+                cursor = index + 2 if _is(tokens[index + 1], "*") else index + 1
+                function = self.starting.get(index)
+                if function and cursor < count and tokens[cursor].kind == "name":
+                    self._declare(tokens[cursor].value, "function", (function.start, function.end), cursor,
+                                  (statement, function.end), function.index, scope=function.parent)
+                    if exported:
+                        self.exports[tokens[cursor].value] = ("local", tokens[cursor].value)
+            elif token.value in ("class", "enum") and index + 1 < count and tokens[index + 1].kind == "name":
+                cursor = self._skip_type(index + 2, ("{",))
+                if cursor < count and _is(tokens[cursor], "{"):
+                    name = tokens[index + 1].value
+                    self._declare(name, token.value, (cursor, self.pair[cursor] + 1), index + 1,
+                                  (statement, self.pair[cursor] + 1))
+                    if exported:
+                        self.exports[name] = ("local", name)
+            elif token.value == "export" and index + 1 < count and self.owner[index] is None:
+                self._export(index)
+
+    def _export(self, index: int) -> None:
+        tokens = self.tokens
+        following = tokens[index + 1]
+        if _named(following, "default"):
+            cursor = index + 2
+            if cursor < len(tokens) and _named(tokens[cursor], "async"):
+                cursor += 1
+            if cursor < len(tokens) and _named(tokens[cursor], "function", "class"):
+                name = tokens[cursor + 1].value if cursor + 1 < len(tokens) and tokens[cursor + 1].kind == "name" else None
+                function = self.starting.get(cursor) if tokens[cursor].value == "function" else None
+                if name:
+                    self.exports["default"] = ("local", name)
+                elif function:
+                    self._declare("*default*", "function", (function.start, function.end), index + 1,
+                                  (index, function.end), function.index, scope=None)
+                    self.exports["default"] = ("local", "*default*")
+            elif cursor < len(tokens):
+                end = self.end_of(cursor)
+                self._declare("*default*", "value", (cursor, end), index + 1, (index, end), scope=None)
+                self.exports["default"] = ("local", "*default*")
+        elif _is(following, "{"):
+            closed = self.pair[index + 1]
+            source = None
+            if closed + 2 < len(tokens) and _named(tokens[closed + 1], "from") and tokens[closed + 2].kind == "string":
+                source = tokens[closed + 2].value
+                self.statements.append((index, closed + 3))
+            else:
+                self.statements.append((index, closed + 1))
+            for start, end in self.arguments(index + 1):
+                words = [token.value for token in self.tokens[start:end] if token.kind in ("name", "string")]
+                if words and words[0] == "type" and len(words) > 1:
+                    words = words[1:]
+                if not words:
+                    continue
+                inner, outer = words[0], words[-1]
+                self.exports[outer] = ("from", source, inner) if source else ("local", inner)
+        elif _is(following, "*"):
+            cursor = index + 2
+            alias = None
+            if _named(tokens[cursor], "as"):
+                alias = tokens[cursor + 1].value
+                cursor += 2
+            if _named(tokens[cursor], "from") and tokens[cursor + 1].kind == "string":
+                source = tokens[cursor + 1].value
+                self.statements.append((index, cursor + 2))
+                if alias:
+                    self.exports[alias] = ("from", source, "*")
+                else:
+                    self.star_exports.append(source)
+
+    def _imports(self) -> None:
+        tokens = self.tokens
+        count = len(tokens)
+        for index, token in enumerate(tokens):
+            if token.kind != "name" or (index > 0 and _is(tokens[index - 1], ".", "?.")):
+                continue
+            following = tokens[index + 1] if index + 1 < count else None
+            if token.value == "import" and following is not None:
+                if _is(following, "("):
+                    self._dynamic(index + 1, token.line)
+                elif _is(following, ".") and index + 4 < count and _named(tokens[index + 2], "meta") and \
+                        _is(tokens[index + 3], ".") and _named(tokens[index + 4], "glob"):
+                    if index + 5 < count and _is(tokens[index + 5], "("):
+                        self._glob(index + 5, token.line)
+                else:
+                    self._static(index)
+            elif token.value == "require" and following is not None:
+                if _is(following, "("):
+                    self._dynamic(index + 1, token.line)
+                elif _is(following, "."):
+                    self.unknown.append((token.line, "a computed require"))
+            elif token.value == "from" and index > 0 and following is not None and following.kind == "string":
+                # Re-exports are read by `_export`; their sources are imports too.
+                start = index - 1
+                while start > 0 and not _named(tokens[start], "export", "import"):
+                    start -= 1
+                if _named(tokens[start], "export"):
+                    self.imports.append(Import(following.value, following.line))
+
+    def _static(self, index: int) -> None:
+        tokens = self.tokens
+        count = len(tokens)
+        cursor = index + 1
+        if tokens[cursor].kind == "string":
+            self.imports.append(Import(tokens[cursor].value, tokens[cursor].line))
+            self.statements.append((index, cursor + 1))
+            return
+        if _named(tokens[cursor], "type") and cursor + 1 < count and not _is(tokens[cursor + 1], ",") and \
+                not _named(tokens[cursor + 1], "from"):
+            cursor += 1
+        names: list[tuple[str, str]] = []
+        while cursor < count:
+            current = tokens[cursor]
+            if current.kind == "name" and current.value != "from":
+                if cursor + 1 < count and _is(tokens[cursor + 1], "="):
+                    # import name = require("x")
+                    if cursor + 4 < count and _named(tokens[cursor + 2], "require") and \
+                            tokens[cursor + 4].kind == "string":
+                        source = tokens[cursor + 4].value
+                        self.imports.append(Import(source, current.line))
+                        self.bindings[current.value] = (source, "*")
+                        self.statements.append((index, cursor + 6))
+                    return
+                names.append((current.value, "default"))
+                cursor += 1
+            elif _is(current, ","):
+                cursor += 1
+            elif _is(current, "*") and cursor + 2 < count and _named(tokens[cursor + 1], "as"):
+                names.append((tokens[cursor + 2].value, "*"))
+                cursor += 3
+            elif _is(current, "{"):
+                for start, end in self.arguments(cursor):
+                    words = [token.value for token in tokens[start:end] if token.kind in ("name", "string")]
+                    if words and words[0] == "type" and len(words) > 1:
+                        words = words[1:]
+                    if words:
+                        names.append((words[-1], words[0]))
+                cursor = self.pair[cursor] + 1
+            else:
+                break
+        if cursor + 1 < count and _named(tokens[cursor], "from") and tokens[cursor + 1].kind == "string":
+            source = tokens[cursor + 1].value
+            self.imports.append(Import(source, tokens[cursor + 1].line))
+            for local, imported in names:
+                self.bindings[local] = (source, imported)
+            self.statements.append((index, cursor + 2))
+
+    def _dynamic(self, opened: int, line: int) -> None:
+        spans = self.arguments(opened)
+        if spans:
+            start, end = spans[0]
+            first = self.tokens[start]
+            if end - start == 1 and first.kind == "string":
+                self.imports.append(Import(first.value, line))
+                return
+            if first.kind == "tpl<" and self.pair[start] == end - 1:
+                parts = [token.value if token.kind == "tpl-str" else "*" for token in self.tokens[start + 1:end - 1]
+                         if token.kind in ("tpl-str", "tpl{")]
+                self.imports.append(Import("".join(parts), line, pattern=True))
+                return
+        self.unknown.append((line, "a computed import"))
+
+    def _glob(self, opened: int, line: int) -> None:
+        spans = self.arguments(opened)
+        if spans:
+            start, end = spans[0]
+            if end - start == 1 and self.tokens[start].kind == "string":
+                self.imports.append(Import(self.tokens[start].value, line, pattern=True))
+                return
+            if _is(self.tokens[start], "[") and self.pair[start] == end - 1:
+                items = self.arguments(start)
+                if items and all(b - a == 1 and self.tokens[a].kind == "string" for a, b in items):
+                    for a, _ in items:
+                        if not self.tokens[a].value.startswith("!"):
+                            self.imports.append(Import(self.tokens[a].value, line, pattern=True))
+                    return
+        self.unknown.append((line, "a computed import"))
+
+    def _deferred(self) -> None:
+        """Spans that run only when something names them: named functions, classes, and the
+        values of top-level declarations that hold functions."""
+        for declaration in {id(item): item for item in self.declarations.values()}.values():
+            if declaration.kind in ("function", "class") and declaration.span:
+                start, end = declaration.span
+            elif declaration.kind == "value" and declaration.span:
+                start, end = declaration.span
+                function = self.function_at(start)
+                if not (function and function.end == end) and not (
+                    declaration.scope is None and any(start <= item.start < end for item in self.functions)
+                ):
+                    continue
+            else:
+                continue
+            self.deferred.setdefault(start, end)
+
+    def function_at(self, start: int) -> Function | None:
+        function = self.starting.get(start)
+        if function is None and start < len(self.tokens) and _named(self.tokens[start], "async"):
+            function = self.starting.get(start + 1)
+        return function
+
+    def in_statement(self, index: int) -> bool:
+        if not hasattr(self, "_statement_tokens"):
+            self._statement_tokens = {at for start, end in self.statements for at in range(start, end)}
+        return index in self._statement_tokens
+
+
+class Broken:
+    """A source the reader could not read: its imports are unknown."""
+
+    def __init__(self, path: str, line: int, what: str):
+        self.path = path
+        self.broken = (line, what)
+
+
+# ---------------------------------------------------------------------------------------------
+# Values: the addresses an expression can hold, as tuples of text and holes.
+
+Shape = tuple
+Shapes = frozenset
+
+
+@dataclass
+class Scope:
+    module: Module
+    function: int | None
+    # Argument position to (module, span, scope); None when the caller is not known.
+    arguments: dict[int, tuple[Module, tuple[int, int], Scope]] | None
+    parent: Scope | None
+
+
+def _join(left: Shape, right: Shape) -> Shape:
+    if not left:
+        return right
+    if not right:
+        return left
+    if isinstance(left[-1], str) and isinstance(right[0], str):
+        return left[:-1] + (left[-1] + right[0],) + right[1:]
+    if left[-1] is HOLE and right[0] is HOLE:
+        return left + right[1:]
+    return left + right
+
+
+def _product(left: Shapes | None, right: Shapes | None) -> Shapes | None:
+    if left is None or right is None or len(left) * len(right) > MOST_SHAPES:
+        return None
+    return frozenset(_join(one, other) for one in left for other in right)
+
+
+_ANY = frozenset({(HOLE,)})
+
+
+def _text(shape: Shape) -> str:
+    return "".join("\0" if part is HOLE else part for part in shape)
+
+
+def address_like(shape: Shape, *, origin: bool = False) -> bool:
+    text = _text(shape)
+    if origin and re.match(r"https?://", text):
+        return True
+    return (text.startswith("/") and not text.startswith("//")) or text.startswith("\0/")
+
+
+def _segments(text: str) -> list[str]:
+    return [segment for segment in text.split("/") if segment]
+
+
+def addresses(shape: Shape) -> list[list[str]]:
+    """The paths an address can stand for, as segments, a hole being `\\0`."""
+    text = _text(shape)
+    origin = re.match(r"(?:https?:)?//[^/]*", text)
+    if origin:
+        text = text[origin.end():] or "/"
+    for mark in "?#":
+        if mark in text:
+            text = text[:text.index(mark)]
+    if text.startswith("\0") and not origin:
+        # A leading part may be an origin or one segment.
+        rest = text[1:]
+        return [_segments(rest), _segments(text)] if rest.startswith("/") or not rest else [_segments(text)]
+    return [_segments(text)]
+
+
+@dataclass(frozen=True)
+class Pattern:
+    text: str
+    parts: tuple[tuple[str, str], ...]
+
+    @property
+    def catch_all(self) -> bool:
+        return all(kind == "splat" for kind, _ in self.parts) and bool(self.parts)
+
+
+def pattern(text: str) -> Pattern:
+    parts = []
+    for segment in _segments(text):
+        if segment in ("*", "**") or segment.startswith("[...") or (
+            segment.startswith(":") and segment.endswith(("*", "+"))
+        ):
+            parts.append(("splat", segment))
+        elif segment.startswith(":") and segment.endswith("?"):
+            parts.append(("optional", segment))
+        elif segment.startswith(":") or (segment.startswith("[") and segment.endswith("]")):
+            parts.append(("param", segment))
+        else:
+            parts.append(("text", segment.lower()))
+    return Pattern(text, tuple(parts))
+
+
+@cache
+def _segment_pattern(segment: str) -> re.Pattern[str]:
+    return re.compile("[^/]*".join(re.escape(part.lower()) for part in segment.split("\0")))
+
+
+def _fits(segment: str, kind: str, text: str) -> bool:
+    if kind in ("param", "optional"):
+        return True
+    if segment.startswith(":") or segment.startswith("["):
+        return True
+    if "\0" not in segment:
+        return segment.lower() == text
+    return bool(_segment_pattern(segment).fullmatch(text))
+
+
+def _matches(path: list[str], parts: tuple[tuple[str, str], ...], at: int = 0, part: int = 0) -> bool:
+    if part == len(parts):
+        return at == len(path)
+    kind, text = parts[part]
+    if kind == "splat":
+        return True
+    if kind == "optional" and _matches(path, parts, at, part + 1):
+        return True
+    return at < len(path) and _fits(path[at], kind, text) and _matches(path, parts, at + 1, part + 1)
+
+
+def matching(shape: Shape, patterns: list[Pattern]) -> list[Pattern]:
+    found = [item for item in patterns for path in addresses(shape) if _matches(path, item.parts)]
+    found = list(dict.fromkeys(found))
+    # A catch-all route stands for an address only when no other route does.
+    specific = [item for item in found if not item.catch_all]
+    return specific or found
+
+
+# ---------------------------------------------------------------------------------------------
+# Standalone and shell pages.
+
+
+class _Page(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.sources: list[tuple[str, int]] = []
+        self.links: list[str] = []
+        self.scripts: list[tuple[int, str]] = []
+        self._script: tuple[int, list[str]] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name: value or "" for name, value in attrs}
+        line = self.getpos()[0]
+        if tag == "script":
+            if values.get("src"):
+                self.sources.append((values["src"], line))
+            else:
+                self._script = (line, [])
+        elif tag == "link" and values.get("href"):
+            self.sources.append((values["href"], line))
+        elif tag in ("img", "source", "iframe") and values.get("src"):
+            self.sources.append((values["src"], line))
+        elif tag in ("a", "area") and values.get("href"):
+            self.links.append(values["href"])
+
+    def handle_data(self, data: str) -> None:
+        if self._script is not None:
+            self._script[1].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._script is not None:
+            self.scripts.append((self._script[0], "".join(self._script[1])))
+            self._script = None
+
+
+# ---------------------------------------------------------------------------------------------
+# The selection.
+
+
+def _under(path: str, folder: str) -> bool:
+    return folder == "." or path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+@cache
+def _glob(text: str) -> re.Pattern[str]:
+    return workflow_config.path_pattern(text)
+
+
+def _globbed(path: str, globs: list[str]) -> bool:
+    return any(_glob(item).fullmatch(path) for item in globs)
+
+
+@dataclass
+class Closure:
+    files: frozenset[str]
+    unknown: tuple[str, ...]
+
+
+@dataclass
+class Route:
+    pattern: Pattern
+    entries: frozenset[str]
+    references: frozenset = frozenset()
+
+
+@dataclass
+class Reach:
+    own: frozenset[str]
+    held: set[str]
+    unknown: list[str]
+    everything: list[str]
+    routes: set[str]
+    pages: set[str]
+    app: bool
+
+
+class Project:
+    """The repository's sources at one tree, read once."""
+
+    def __init__(self, root: Path, config: dict, files: set[str]):
+        self.root = root.resolve()
+        self.config = config
+        self.files = files
+        self.modules: dict[str, Module | Broken | None] = {}
+        self.depends: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {}
+        self.references: dict[str, frozenset] = {}
+        self.addressed: dict[tuple, frozenset] = {}
+        self.aliases = sorted((config.get("aliases") or {}).items(), key=lambda item: -len(item[0]))
+
+    # -- files -----------------------------------------------------------------------------
+
+    def read(self, path: str) -> str | None:
+        full = self.root / path
+        try:
+            if path not in self.files or full.is_symlink() or full.resolve() != full or not full.is_file():
+                return None
+            if full.stat().st_size > LARGEST:
+                return None
+            return full.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+
+    def module(self, path: str) -> Module | Broken | None:
+        if path in self.modules:
+            return self.modules[path]
+        found: Module | Broken | None = None
+        if path.endswith(CODE) and path in self.files:
+            text = self.read(path)
+            if text is None:
+                found = Broken(path, 1, "the source cannot be read")
+            else:
+                try:
+                    found = Module(path, tokenize(text, jsx=not path.endswith(_PLAIN)))
+                except Unreadable as error:
+                    found = Broken(path, error.line, error.what)
+                except (IndexError, KeyError, RecursionError):
+                    found = Broken(path, 1, "the source cannot be read")
+        self.modules[path] = found
+        return found
+
+    def app(self, path: str) -> bool:
+        return any(_under(path, folder) for folder in self.config["sources"]) and not self.spec_side(path)
+
+    def spec_side(self, path: str) -> bool:
+        return any(_under(path, folder) for folder in self.config["specs"])
+
+    # -- imports ---------------------------------------------------------------------------
+
+    def _candidates(self, base: str) -> list[str]:
+        base = posixpath.normpath(base)
+        if base.startswith("../") or base == ".." or base.startswith("/"):
+            return []
+        found = [base] + [base + extension for extension in _EXTENSIONS]
+        found += [base + "/index" + extension for extension in _EXTENSIONS]
+        suffix = PurePosixPath(base).suffix
+        for replacement in _RUNTIME.get(suffix, ()):
+            found.append(base[: -len(suffix)] + replacement)
+        return found
+
+    def _base(self, importer: str, specifier: str) -> str | None:
+        specifier = specifier.split("?")[0].split("#")[0]
+        if specifier.startswith(("./", "../")) or specifier in (".", ".."):
+            return posixpath.join(posixpath.dirname(importer), specifier)
+        for prefix, target in self.aliases:
+            if prefix.endswith("/") and specifier.startswith(prefix):
+                return posixpath.join(target, specifier[len(prefix):])
+            if specifier == prefix or specifier.startswith(prefix + "/"):
+                return target + specifier[len(prefix):]
+        if specifier.startswith("/") and not specifier.startswith("//"):
+            # A root-absolute address: from the folder of the page upwards.
+            folder = posixpath.dirname(importer)
+            while True:
+                candidate = posixpath.join(folder, specifier.lstrip("/"))
+                if any(name in self.files for name in self._candidates(candidate)):
+                    return candidate
+                if not folder:
+                    return posixpath.join(posixpath.dirname(importer), specifier.lstrip("/"))
+                folder = posixpath.dirname(folder)
+        return None
+
+    def resolve(self, importer: str, specifier: str) -> str | None | bool:
+        """The tracked file an import names; False for a package; None for a local file that
+        is not tracked."""
+        base = self._base(importer, specifier)
+        if base is None:
+            return False
+        for candidate in self._candidates(base):
+            if candidate in self.files:
+                return candidate
+        return None
+
+    def _pattern_files(self, importer: str, specifier: str) -> set[str] | None:
+        base = self._base(importer, specifier)
+        if base is None:
+            return set()
+        base = posixpath.normpath(base)
+        if base.startswith("..") or "{" in base:
+            return None
+        expression = _glob(base)
+        return {path for path in self.files if expression.fullmatch(path)}
+
+    def dependencies(self, path: str) -> tuple[frozenset[str], tuple[str, ...]]:
+        """The tracked files `path` loads, and why its closure may hold more."""
+        if path in self.depends:
+            return self.depends[path]
+        found: set[str] = set()
+        unknown: list[str] = []
+        if path.endswith(_PAGES):
+            text = self.read(path)
+            if text is None:
+                unknown.append(f"{path}: the page cannot be read")
+            else:
+                page = _Page()
+                try:
+                    page.feed(text)
+                    page.close()
+                except (AssertionError, ValueError):
+                    unknown.append(f"{path}: the page cannot be read")
+                for source, line in page.sources:
+                    if re.match(r"[a-z][a-z0-9+.-]*:|//", source, re.IGNORECASE):
+                        continue
+                    target = self.resolve(path, source if source.startswith(("/", ".")) else "./" + source)
+                    if target:
+                        found.add(target)
+                    elif source.split("?")[0].endswith(CODE + _OPAQUE):
+                        unknown.append(f"{path}:{line}: a script names no tracked file")
+                for line, script in page.scripts:
+                    try:
+                        inline = Module(path, tokenize(script, jsx=False))
+                    except (Unreadable, IndexError, KeyError, RecursionError):
+                        unknown.append(f"{path}:{line}: an inline script cannot be read")
+                        continue
+                    self._imports_of(path, inline, found, unknown, line - 1)
+        elif path.endswith(CODE):
+            module = self.module(path)
+            if isinstance(module, Broken):
+                unknown.append(f"{path}:{module.broken[0]}: {module.broken[1]}")
+            elif module is not None:
+                self._imports_of(path, module, found, unknown)
+        elif path.endswith(_OPAQUE):
+            unknown.append(f"{path}: the selector does not read {PurePosixPath(path).suffix} components")
+        answer = (frozenset(found - {path}), tuple(unknown))
+        self.depends[path] = answer
+        return answer
+
+    def _imports_of(self, path: str, module: Module, found: set[str], unknown: list[str], offset: int = 0) -> None:
+        for item in module.imports:
+            if item.pattern:
+                matched = self._pattern_files(path, item.specifier)
+                if matched is None:
+                    unknown.append(f"{path}:{item.line + offset}: an import pattern cannot be read")
+                else:
+                    found |= matched
+                continue
+            target = self.resolve(path, item.specifier)
+            if target:
+                found.add(target)
+            elif target is None:
+                unknown.append(f"{path}:{item.line + offset}: an import names no tracked file")
+        for line, what in module.unknown:
+            unknown.append(f"{path}:{line + offset}: {what}")
+
+    def closure(self, starts: set[str] | frozenset[str], stop: frozenset[str] = frozenset()) -> Closure:
+        held: set[str] = set()
+        unknown: list[str] = []
+        pending = deque(sorted(starts))
+        while pending:
+            path = pending.popleft()
+            if path in held:
+                continue
+            held.add(path)
+            found, reasons = self.dependencies(path)
+            unknown.extend(reasons)
+            pending.extend(sorted(item for item in found if item not in held and item not in stop))
+        return Closure(frozenset(held), tuple(dict.fromkeys(unknown)))
+
+    # -- names -----------------------------------------------------------------------------
+
+    def root_scope(self, module: Module) -> Scope:
+        return Scope(module, None, {}, None)
+
+    def scope_at(self, module: Module, index: int, scope: Scope | None) -> Scope:
+        """The scope of the token at `index` while `scope` runs: functions between them are
+        callbacks whose callers are not known."""
+        base = scope if scope is not None and scope.module is module else self.root_scope(module)
+        chain = []
+        function = module.owner[index] if index < len(module.owner) else None
+        while function is not None and function != base.function:
+            chain.append(function)
+            function = module.functions[function].parent
+        if function != base.function:
+            base = self.root_scope(module)
+        for function in reversed(chain):
+            base = Scope(module, function, None, base)
+        return base
+
+    def lexical(self, module: Module, function: Function, near: Scope | None) -> Scope:
+        """The scope a function defined in `module` closes over, the running one if it is there."""
+        parent = function.parent
+        scope = near
+        while scope is not None:
+            if scope.module is module and scope.function == parent:
+                return scope
+            scope = scope.parent
+        if parent is None:
+            return self.root_scope(module)
+        return self.scope_at(module, module.functions[parent].body[0], None)
+
+    def export(self, path: str, name: str, depth: int = 0) -> tuple | None:
+        module = self.module(path)
+        if not isinstance(module, Module) or depth > 12:
+            return None
+        if name == "*":
+            return ("namespace", module)
+        target = module.exports.get(name)
+        if target:
+            if target[0] == "local":
+                return self.find(module, target[1], self.root_scope(module), depth + 1)
+            resolved = self.resolve(path, target[1])
+            return self.export(resolved, target[2], depth + 1) if resolved else None
+        for source in module.star_exports:
+            resolved = self.resolve(path, source)
+            if resolved and name != "default":
+                found = self.export(resolved, name, depth + 1)
+                if found:
+                    return found
+        return None
+
+    def find(self, module: Module, name: str, scope: Scope, depth: int = 0) -> tuple | None:
+        current: Scope | None = scope
+        while current is not None and current.function is not None:
+            function = module.functions[current.function]
+            for param in function.params:
+                if param.name == name:
+                    if current.arguments is None or param.position is None or param.rest:
+                        return ("unknown",)
+                    argument = current.arguments.get(param.position)
+                    if argument is None:
+                        if param.default:
+                            return ("expr", module, param.default, current)
+                        return ("unknown",)
+                    return ("expr", *argument)
+            declaration = module.declarations.get((current.function, name))
+            if declaration:
+                return ("decl", module, declaration, current)
+            current = current.parent
+        declaration = module.declarations.get((None, name))
+        if declaration:
+            return ("decl", module, declaration, self.root_scope(module))
+        if name in module.bindings:
+            source, imported = module.bindings[name]
+            resolved = self.resolve(module.path, source)
+            if resolved and depth <= 12:
+                return self.export(resolved, imported, depth + 1)
+        return None
+
+    def thing(self, module: Module, name: str, scope: Scope, depth: int) -> tuple | None:
+        found = self.find(module, name, scope)
+        if found is None:
+            return ("builtin", name) if name in _PASSING else None
+        if found[0] == "expr":
+            return self.normal(found[1], found[2][0], found[2][1], found[3], depth + 1)
+        if found[0] == "decl":
+            return self.declared(found[1], found[2], found[3], depth + 1)
+        if found[0] == "namespace":
+            return found
+        return None
+
+    def declared(self, module: Module, declaration: Declaration, scope: Scope, depth: int) -> tuple | None:
+        if declaration.kind == "value" and declaration.span:
+            return self.normal(module, *declaration.span, scope, depth + 1)
+        if declaration.kind == "function" and declaration.function is not None:
+            return ("function", module, module.functions[declaration.function], scope)
+        if declaration.kind == "enum" and declaration.span:
+            return ("enum", module, declaration.span, scope)
+        if declaration.kind == "each" and declaration.span:
+            return ("each", module, declaration.span, scope)
+        if declaration.kind == "class" and declaration.span:
+            return ("class", module, declaration.span, scope)
+        return None
+
+    def _strip(self, module: Module, start: int, end: int) -> tuple[int, int]:
+        tokens = module.tokens
+        while start < end:
+            if _named(tokens[start], "await", "void", "typeof") and end - start > 1:
+                start += 1
+            elif _is(tokens[start], "(") and module.pair.get(start) == end - 1:
+                start, end = start + 1, end - 1
+            elif _is(tokens[end - 1], "!"):
+                end -= 1
+            else:
+                cut = self._top(module, start, end, lambda token: _named(token, "as", "satisfies"))
+                if not cut:
+                    break
+                end = cut[0]
+        return start, end
+
+    def _top(self, module: Module, start: int, end: int, wanted) -> list[int]:
+        found = []
+        index = start
+        while index < end:
+            token = module.tokens[index]
+            if wanted(token):
+                found.append(index)
+            if _opens(token):
+                index = module.pair[index] + 1
+                continue
+            index += 1
+        return found
+
+    def normal(self, module: Module, start: int, end: int, scope: Scope, depth: int) -> tuple | None:
+        if depth > DEEPEST:
+            return None
+        start, end = self._strip(module, start, end)
+        if start >= end:
+            return None
+        tokens = module.tokens
+        if _is(tokens[start], "{") and module.pair[start] == end - 1:
+            return ("object", module, (start, end), scope)
+        if _is(tokens[start], "[") and module.pair[start] == end - 1:
+            return ("array", module, (start, end), scope)
+        function = module.function_at(start)
+        if function and function.end == end:
+            return ("function", module, function, scope)
+        if tokens[start].kind == "name":
+            found = self.chain(module, start, end, scope, depth + 1)
+            if found is not None:
+                return found
+        return ("expr", module, (start, end), scope)
+
+    def chain(self, module: Module, start: int, end: int, scope: Scope, depth: int) -> tuple | None:
+        """What a name, its members and calls stand for; None when the span is not such a chain."""
+        tokens = module.tokens
+        if tokens[start].kind != "name" or depth > DEEPEST:
+            return None
+        steps: list[tuple[str, Any]] = []
+        index = start + 1
+        while index < end:
+            token = tokens[index]
+            if _is(token, ".", "?.") and index + 1 < end and tokens[index + 1].kind == "name":
+                steps.append(("member", tokens[index + 1].value))
+                index += 2
+            elif _is(token, "[") and module.pair[index] == index + 2 and tokens[index + 1].kind in ("string", "number"):
+                steps.append(("member", tokens[index + 1].value))
+                index += 3
+            elif _is(token, "(") and module.pair[index] < end:
+                steps.append(("call", index))
+                index = module.pair[index] + 1
+            elif _is(token, "!"):
+                index += 1
+            else:
+                return None
+        found = self.thing(module, tokens[start].value, scope, depth + 1)
+        for kind, step in steps:
+            if found is None:
+                break
+            if kind == "member":
+                found = self.member(found, step, depth + 1)
+            else:
+                found = self.call(found, module, step, scope, depth + 1)
+        return ("none",) if found is None and steps else found
+
+    def _entries(self, module: Module, span: tuple[int, int]) -> list[tuple[str, str, int, int]]:
+        """The members of an object literal or enum: (kind, name, start, end) of each, the kind
+        being value, method, short (`{name}`), bare (an enum member without a value) or spread."""
+        entries = []
+        tokens = module.tokens
+        for start, end in module.arguments(span[0]):
+            index = start
+            while index + 1 < end and _named(tokens[index], "async", "get", "set", "static") and \
+                    tokens[index + 1].kind == "name":
+                index += 1
+            token = tokens[index]
+            if _is(token, "..."):
+                entries.append(("spread", "", index + 1, end))
+            elif token.kind in ("name", "string", "number"):
+                following = tokens[index + 1] if index + 1 < end else None
+                if following is not None and _is(following, ":", "="):
+                    entries.append(("value", token.value, index + 2, end))
+                elif following is not None and _is(following, "("):
+                    entries.append(("method", token.value, index, end))
+                elif following is None and token.kind == "name":
+                    entries.append(("short", token.value, index, end))
+                else:
+                    entries.append(("bare", token.value, index, end))
+        return entries
+
+    def member(self, found: tuple | None, name: str, depth: int) -> tuple | None:
+        if found is None or depth > DEEPEST:
+            return None
+        kind = found[0]
+        if kind in ("object", "enum"):
+            module, span, scope = found[1], found[2], found[3]
+            # The last member of a name wins, as it does in an object literal.
+            for entry, key, start, end in reversed(self._entries(module, span)):
+                if entry == "spread":
+                    return None
+                if key != name:
+                    continue
+                if entry == "value":
+                    return self.normal(module, start, end, scope, depth + 1)
+                if entry == "method":
+                    function = module.function_at(start)
+                    return ("function", module, function, scope) if function else None
+                if entry == "short":
+                    return self.thing(module, key, scope, depth + 1)
+                return None
+            return None
+        if kind == "namespace":
+            found = self.export(found[1].path, name)
+            if found and found[0] == "decl":
+                return self.declared(found[1], found[2], found[3], depth + 1)
+            return found if found and found[0] == "namespace" else None
+        return None
+
+    def call(self, found: tuple | None, module: Module, opened: int, scope: Scope, depth: int) -> tuple | None:
+        if found is None:
+            return None
+        spans = module.arguments(opened)
+        if found[0] == "builtin":
+            if not spans:
+                return None
+            value = self.value(module, *spans[0], scope, depth + 1)
+            if value is None and found[1] != "generatePath":
+                value = _ANY
+            return ("values", value) if value is not None else None
+        if found[0] != "function":
+            return None
+        arguments = None if any(_is(module.tokens[start], "...") for start, _ in spans) else {
+            position: (module, span, scope) for position, span in enumerate(spans)}
+        value = self.returns(found[1], found[2], arguments, found[3], depth + 1)
+        return ("values", value) if value is not None else None
+
+    def returns(self, module: Module, function: Function, arguments: dict | None, near: Scope | None,
+                depth: int) -> Shapes | None:
+        if depth > DEEPEST:
+            return None
+        scope = Scope(module, function.index, arguments, self.lexical(module, function, near))
+        if not function.block:
+            return self.value(module, *function.body, scope, depth + 1)
+        if not function.returns:
+            return None
+        result: set[Shape] = set()
+        for index in function.returns:
+            value = self.value(module, index + 1, module.end_of(index + 1), scope, depth + 1)
+            if value is None:
+                return None
+            result |= value
+        return frozenset(result) if len(result) <= MOST_SHAPES else None
+
+    def realize(self, found: tuple | None, depth: int) -> Shapes | None:
+        if found is None or depth > DEEPEST:
+            return None
+        if found[0] == "values":
+            return found[1]
+        if found[0] == "expr":
+            return self.value(found[1], *found[2], found[3], depth + 1)
+        if found[0] == "each":
+            items = self.normal(found[1], *found[2], found[3], depth + 1)
+            if items and items[0] == "array":
+                return self._union([self.value(items[1], start, end, items[3], depth + 1)
+                                    for start, end in items[1].arguments(items[2][0])])
+        return None
+
+    def _union(self, values: list[Shapes | None]) -> Shapes | None:
+        if not values or any(value is None for value in values):
+            return None
+        result = frozenset().union(*values)
+        return result if len(result) <= MOST_SHAPES else None
+
+    def value(self, module: Module, start: int, end: int, scope: Scope, depth: int = 0) -> Shapes | None:
+        """The addresses an expression can hold, or None when it cannot be told."""
+        if depth > DEEPEST:
+            return None
+        start, end = self._strip(module, start, end)
+        if start >= end:
+            return None
+        tokens = module.tokens
+        questions = self._top(module, start, end, lambda token: _is(token, "?"))
+        if questions:
+            colon = self._colon(module, questions[0] + 1, end)
+            if colon is None:
+                return None
+            return self._union([self.value(module, questions[0] + 1, colon, scope, depth + 1),
+                                self.value(module, colon + 1, end, scope, depth + 1)])
+        for operators in (("||", "??"), ("&&",)):
+            splits = self._top(module, start, end, lambda token, operators=operators: _is(token, *operators))
+            if splits:
+                bounds = [start, *splits, end]
+                spans = [(bounds[at] + (at > 0), bounds[at + 1]) for at in range(len(bounds) - 1)]
+                if operators == ("&&",):
+                    return self.value(module, *spans[-1], scope, depth + 1)
+                return self._union([self.value(module, a, b, scope, depth + 1) for a, b in spans])
+        pluses = [index for index in self._top(module, start, end, lambda token: _is(token, "+"))
+                  if index > start and not (tokens[index - 1].kind == "punct" and tokens[index - 1].value not in (")", "]", "}"))]
+        if pluses:
+            bounds = [start, *pluses, end]
+            values = [self.value(module, bounds[at] + (at > 0), bounds[at + 1], scope, depth + 1)
+                      for at in range(len(bounds) - 1)]
+            if all(value is None for value in values):
+                return None
+            result: Shapes | None = frozenset({()})
+            for value in values:
+                result = _product(result, _ANY if value is None else value)
+            return result
+        token = tokens[start]
+        if end - start == 1 and token.kind in ("string", "number"):
+            return frozenset({(token.value,)})
+        if token.kind == "tpl<" and module.pair[start] == end - 1:
+            result = frozenset({()})
+            index = start + 1
+            while index < end - 1:
+                part = tokens[index]
+                if part.kind == "tpl-str":
+                    result = _product(result, frozenset({(part.value,)}))
+                    index += 1
+                elif part.kind == "tpl{":
+                    inner = self.value(module, index + 1, module.pair[index], scope, depth + 1)
+                    result = _product(result, _ANY if inner is None else inner)
+                    index = module.pair[index] + 1
+                else:
+                    index += 1
+            return result
+        if token.kind == "name":
+            return self.realize(self.chain(module, start, end, scope, depth + 1), depth + 1)
+        return None
+
+    def _colon(self, module: Module, start: int, end: int) -> int | None:
+        nested = 0
+        for index in self._top(module, start, end, lambda token: _is(token, "?", ":")):
+            if _is(module.tokens[index], "?"):
+                nested += 1
+            elif nested:
+                nested -= 1
+            else:
+                return index
+        return None
+
+    # -- what modules reference ------------------------------------------------------------
+
+    def addressed_by(self, found: tuple | None, depth: int = 0) -> frozenset:
+        """The addresses a binding stands for: a value, a path builder's returns with unknown
+        arguments, or every member of an object of them."""
+        if found is None or depth > 6:
+            return frozenset()
+        kind = found[0]
+        key = None
+        if kind in ("function",):
+            key = (kind, found[1].path, found[2].start)
+        elif kind in ("object", "expr", "enum", "array"):
+            key = (kind, found[1].path, found[2])
+        if key is not None and key in self.addressed:
+            return self.addressed[key]
+        if key is not None:
+            self.addressed[key] = frozenset()
+        result: set[Shape] = set()
+        if kind == "function":
+            result |= self.returns(found[1], found[2], None, found[3], 0) or frozenset()
+        elif kind in ("object", "enum"):
+            for entry, name, _, _ in self._entries(found[1], found[2]):
+                if entry != "spread":
+                    result |= self.addressed_by(self.member(found, name, 0), depth + 1)
+        elif kind == "array":
+            for start, end in found[1].arguments(found[2][0]):
+                result |= self.addressed_by(self.normal(found[1], start, end, found[3], 0), depth + 1)
+        else:
+            result |= self.realize(found, 0) or frozenset()
+        answer = frozenset(shape for shape in result if address_like(shape))
+        if key is not None:
+            self.addressed[key] = answer
+        return answer
+
+    def builders(self, module: Module) -> list[tuple[int, int]]:
+        """The spans of top-level path builders: their own text is not navigation."""
+        spans = []
+        root = self.root_scope(module)
+        for (scope, _), declaration in module.declarations.items():
+            if scope is None and self.addressed_by(self.declared(module, declaration, root, 0)):
+                spans.append(declaration.whole)
+        return spans
+
+    def referenced(self, path: str) -> frozenset:
+        """The addresses a module or page names outside its path builders' own definitions."""
+        if path in self.references:
+            return self.references[path]
+        self.references[path] = frozenset()
+        found: set[Shape] = set()
+        if path.endswith(_PAGES):
+            text = self.read(path)
+            if text is not None:
+                page = _Page()
+                try:
+                    page.feed(text)
+                    page.close()
+                except (AssertionError, ValueError):
+                    pass
+                found |= {(link,) for link in page.links}
+        else:
+            module = self.module(path)
+            if isinstance(module, Module):
+                found |= self._referenced_in(module, 0, len(module.tokens), self.builders(module))
+        answer = frozenset(shape for shape in found if address_like(shape))
+        self.references[path] = answer
+        return answer
+
+    def _referenced_in(self, module: Module, start: int, end: int, skip: list[tuple[int, int]],
+                       ignored: set[int] = frozenset()) -> set[Shape]:
+        found: set[Shape] = set()
+        tokens = module.tokens
+        index = start
+        while index < end:
+            jump = next((b for a, b in skip if a <= index < b), None)
+            if jump is not None:
+                index = jump
+                continue
+            token = tokens[index]
+            if index in ignored or module.in_statement(index):
+                index += 1
+                continue
+            if token.kind == "string":
+                found.add((token.value,))
+            elif token.kind == "tpl<":
+                found |= self.value(module, index, module.pair[index] + 1,
+                                    self.scope_at(module, index, None)) or frozenset()
+                index = module.pair[index] + 1
+                continue
+            elif (token.kind == "name" and index not in module.declared
+                  and not (index > 0 and _is(tokens[index - 1], ".", "?."))
+                  and not (index + 1 < len(tokens) and _is(tokens[index + 1], ":")
+                           and index > 0 and _is(tokens[index - 1], "{", ","))):
+                scope = self.scope_at(module, index, None)
+                thing = self.thing(module, token.value, scope, 0)
+                if thing is not None and thing[0] in ("object", "enum", "namespace") and \
+                        index + 2 < len(tokens) and _is(tokens[index + 1], ".", "?.") and tokens[index + 2].kind == "name":
+                    thing = self.member(thing, tokens[index + 2].value, 0)
+                found |= self.addressed_by(thing)
+            index += 1
+        return found
+
+    # -- texts -----------------------------------------------------------------------------
+
+    def namespaces(self, path: str) -> set[str] | None:
+        """The namespaces a module's text calls name; None for every namespace."""
+        texts = self.config.get("texts") or {}
+        module = self.module(path)
+        if not isinstance(module, Module):
+            return None if isinstance(module, Broken) else set()
+        found: set[str] = set()
+        tokens = module.tokens
+        for index, token in enumerate(tokens):
+            if not (token.kind == "name" and token.value in texts.get("calls", ()) and index + 1 < len(tokens)
+                    and _is(tokens[index + 1], "(") and not (index > 0 and _is(tokens[index - 1], "."))):
+                continue
+            spans = module.arguments(index + 1)
+            if not spans:
+                if "default" not in texts:
+                    return None
+                found.add(texts["default"])
+                continue
+            start, end = spans[0]
+            if end - start == 1 and tokens[start].kind == "string":
+                found.add(tokens[start].value)
+            elif _is(tokens[start], "[") and module.pair[start] == end - 1 and all(
+                b - a == 1 and tokens[a].kind == "string" for a, b in module.arguments(start)
+            ):
+                found |= {tokens[a].value for a, _ in module.arguments(start)}
+            else:
+                return None
+        return found
+
+
+class Selector:
+    def __init__(self, root: Path, config: dict, files: set[str], base: str | None = None):
+        self.project = Project(root, config, files)
+        self.config = config
+        self.files = files
+        self.base = base
+        tests = config.get("tests") or DEFAULT_TESTS
+        self.specs = sorted(path for path in files if self.project.spec_side(path) and _globbed(path, tests))
+        self._routes: list[Route] | None = None
+        self._pages: dict[str, tuple[Pattern, frozenset[str]]] | None = None
+        self._shell: Closure | None = None
+        self._route_closures: dict[str, Closure] = {}
+        self._route_links: dict[str, frozenset] = {}
+        self._reach: dict[str, Reach] = {}
+        self._page_closures: dict[str, Closure] = {}
+        self._shell_links: frozenset | None = None
+
+    # -- routes, pages, shell --------------------------------------------------------------
+
+    @property
+    def routes(self) -> list[Route]:
+        if self._routes is None:
+            # The router's routes, and the table's beside them.
+            routes = {route.pattern.text: route for route in (
+                self._router(self.config["router"]) if self.config.get("router") else [])}
+            for address, entry in (self.config.get("routes") or {}).items():
+                if entry not in self.files:
+                    raise Unavailable(f"the route table names a missing entry for {address}")
+                known = routes.get(address)
+                routes[address] = Route(pattern(address), frozenset({entry}) | (known.entries if known else set()),
+                                        known.references if known else frozenset())
+            self._routes = list(routes.values())
+        return self._routes
+
+    def _router(self, path: str) -> list[Route]:
+        project = self.project
+        module = project.module(path)
+        if isinstance(module, Broken):
+            raise Unavailable(f"{path}:{module.broken[0]}: the router cannot be read: {module.broken[1]}")
+        if module is None:
+            raise Unavailable(f"{path}: the router is not a tracked source")
+        tokens = module.tokens
+        root = project.root_scope(module)
+        # Each route node: its bracket span and where its path's value is.
+        nodes: dict[int, dict[str, Any]] = {}
+        for index, token in enumerate(tokens):
+            if (token.kind == "name" and token.value in _ROUTE_KEYS and index + 1 < len(tokens)
+                    and _is(tokens[index + 1], ":") and _is(tokens[index - 1], "{", ",")
+                    and module.enclosing[index] >= 0 and _is(tokens[module.enclosing[index]], "{")):
+                opened = module.enclosing[index]
+                node = nodes.setdefault(opened, {"span": (opened, module.pair[opened] + 1), "path": None,
+                                                 "index": False, "line": tokens[opened].line})
+                if token.value == "path":
+                    node["path"] = (index + 2, module.end_of(index + 2))
+                elif token.value == "index":
+                    node["index"] = True
+            elif token.kind == "jsx<" and token.value.split(".")[-1].endswith("Route"):
+                node = nodes.setdefault(index, {"span": (index, module.pair[index] + 1), "path": None,
+                                                "index": False, "line": token.line})
+                for at in range(index + 1, module.pair[index]):
+                    if module.enclosing[at] != index:
+                        continue
+                    if _named(tokens[at], "path") and _is(tokens[at + 1], "="):
+                        value = at + 2
+                        if _is(tokens[value], "{"):
+                            node["path"] = (value + 1, module.pair[value])
+                        else:
+                            node["path"] = (value, value + 1)
+                    elif _named(tokens[at], "index"):
+                        node["index"] = True
+        if not nodes:
+            raise Unavailable(f"{path}: no routes found in the router")
+        ordered = sorted(nodes.values(), key=lambda node: node["span"][0])
+        stack: list[dict[str, Any]] = []
+        routes: dict[str, Route] = {}
+        for node in ordered:
+            while stack and not (stack[-1]["span"][0] <= node["span"][0] < stack[-1]["span"][1]):
+                stack.pop()
+            parent = stack[-1] if stack else None
+            node["parent"] = parent
+            inherited = parent["address"] if parent else "/"
+            if node["path"]:
+                value = project.value(module, *node["path"], root)
+                if not value or len(value) != 1 or any(part is HOLE for part in next(iter(value))):
+                    raise Unavailable(f"{path}:{tokens[node['path'][0]].line}: a route path cannot be read")
+                own = _text(next(iter(value)))
+                node["address"] = own if own.startswith("/") else inherited.rstrip("/") + "/" + own
+            else:
+                node["address"] = inherited
+            stack.append(node)
+        for node in ordered:
+            children = [other["span"] for other in ordered if other.get("parent") is node]
+            skip = children + ([node["path"]] if node["path"] else [])
+            node["entries"] = self._route_entries(module, node["span"], skip)
+            node["links"] = frozenset(shape for shape in project._referenced_in(module, *node["span"], skip)
+                                      if address_like(shape))
+        for node in ordered:
+            if not (node["path"] or node["index"]):
+                continue
+            entries: set[str] = set()
+            links: set = set()
+            current = node
+            while current is not None:
+                entries |= current["entries"]
+                current = current["parent"]
+            links |= node["links"]
+            address = node["address"]
+            if address in routes:
+                existing = routes[address]
+                routes[address] = Route(existing.pattern, existing.entries | entries, existing.references | links)
+            else:
+                routes[address] = Route(pattern(address), frozenset(entries), frozenset(links))
+        if not routes:
+            raise Unavailable(f"{path}: no routes found in the router")
+        return list(routes.values())
+
+    def _route_entries(self, module: Module, span: tuple[int, int], skip: list[tuple[int, int]]) -> set[str]:
+        project = self.project
+        tokens = module.tokens
+        entries: set[str] = set()
+        index = span[0]
+        while index < span[1]:
+            jump = next((b for a, b in skip if a <= index < b), None)
+            if jump is not None:
+                index = jump
+                continue
+            token = tokens[index]
+            name = None
+            if token.kind == "jsx<":
+                name = token.value.split(".")[0]
+            elif token.kind == "name" and not (index > 0 and _is(tokens[index - 1], ".", "?.")):
+                name = token.value
+                if name == "import" and index + 2 < len(tokens) and _is(tokens[index + 1], "(") and \
+                        tokens[index + 2].kind == "string":
+                    target = project.resolve(module.path, tokens[index + 2].value)
+                    if target:
+                        entries.add(target)
+                    index += 1
+                    continue
+            if name:
+                entries |= self._named_entries(module, name)
+            index += 1
+        return entries
+
+    def _named_entries(self, module: Module, name: str) -> set[str]:
+        """The modules a name in the router stands for: an import, or a local value (such as
+        `lazy(() => import("./x"))`) that imports them."""
+        project = self.project
+        if name in module.bindings:
+            target = project.resolve(module.path, module.bindings[name][0])
+            return {target} if target else set()
+        declaration = module.declarations.get((None, name))
+        if declaration is None or declaration.span is None or declaration.kind not in ("value", "function"):
+            return set()
+        start, end = declaration.span
+        found: set[str] = set()
+        for index in range(start, end):
+            token = module.tokens[index]
+            if token.kind == "name" and token.value == "import" and index + 2 < end and \
+                    _is(module.tokens[index + 1], "(") and module.tokens[index + 2].kind == "string":
+                target = project.resolve(module.path, module.tokens[index + 2].value)
+                if target:
+                    found.add(target)
+            elif token.kind in ("name", "jsx<") and token.value.split(".")[0] in module.bindings:
+                target = project.resolve(module.path, module.bindings[token.value.split(".")[0]][0])
+                if target:
+                    found.add(target)
+        return found
+
+    @property
+    def pages(self) -> dict[str, tuple[Pattern, frozenset[str]]]:
+        if self._pages is None:
+            pages = {}
+            for address, entry in (self.config.get("pages") or {}).items():
+                if "*" in entry:
+                    before, after = entry.split("*", 1)
+                    expression = re.compile(re.escape(before) + "([^/]+)" + re.escape(after))
+                    for path in sorted(self.files):
+                        if match := expression.fullmatch(path):
+                            concrete = address.replace("*", match.group(1), 1)
+                            pages[concrete] = (pattern(concrete), frozenset({path}))
+                elif entry in self.files:
+                    pages[address] = (pattern(address), frozenset({entry}))
+                else:
+                    raise Unavailable(f"the standalone page {address} names a missing entry")
+            self._pages = pages
+        return self._pages
+
+    @property
+    def shell(self) -> Closure:
+        if self._shell is None:
+            shell = self.config.get("shell")
+            if shell and shell not in self.files:
+                raise Unavailable("the application shell is not a tracked file")
+            stop = frozenset().union(*(route.entries for route in self.routes)) if self.routes else frozenset()
+            self._shell = self.project.closure({shell} if shell else set(), stop)
+        return self._shell
+
+    def page_closure(self, address: str) -> Closure:
+        if address not in self._page_closures:
+            self._page_closures[address] = self.project.closure(self.pages[address][1])
+        return self._page_closures[address]
+
+    @property
+    def shell_links(self) -> frozenset:
+        if self._shell_links is None:
+            self._shell_links = self._links(self.shell)
+        return self._shell_links
+
+    def route_closure(self, route: Route) -> Closure:
+        if route.pattern.text not in self._route_closures:
+            self._route_closures[route.pattern.text] = self.project.closure(route.entries)
+        return self._route_closures[route.pattern.text]
+
+    def _links(self, closure: Closure) -> frozenset:
+        router = self.config.get("router")
+        found: set = set()
+        for path in sorted(closure.files):
+            if path != router:
+                found |= self.project.referenced(path)
+        return frozenset(found)
+
+    def route_links(self, route: Route) -> frozenset:
+        if route.pattern.text not in self._route_links:
+            self._route_links[route.pattern.text] = self._links(self.route_closure(route)) | route.references
+        return self._route_links[route.pattern.text]
+
+    # -- specs ------------------------------------------------------------------------------
+
+    def destinations(self, spec: str, closure: Closure) -> tuple[set[Shape], list[str]]:
+        runner = _Runner(self.project)
+        for path in sorted(closure.files):
+            if not path.endswith(CODE) or self.project.app(path):
+                continue
+            module = self.project.module(path)
+            if isinstance(module, Broken):
+                runner.unresolved.append(f"{path}:{module.broken[0]}: {module.broken[1]}")
+            elif isinstance(module, Module):
+                runner.root(module)
+        return runner.shapes, runner.unresolved
+
+    def reach(self, spec: str) -> Reach:
+        if spec in self._reach:
+            return self._reach[spec]
+        own = self.project.closure({spec})
+        shapes, unresolved = self.destinations(spec, own)
+        held = set(own.files)
+        unknown = list(own.unknown)
+        patterns = [route.pattern for route in self.routes]
+        by_pattern = {route.pattern: route for route in self.routes}
+        page_patterns = {value[0]: address for address, value in self.pages.items()}
+        start_routes: set[Pattern] = set()
+        pages: set[str] = set()
+        app = False
+        for shape in shapes:
+            if not address_like(shape, origin=True) and not _text(shape).startswith("\0"):
+                shape = ("/",) + shape
+            opened = matching(shape, list(page_patterns))
+            if opened:
+                pages |= {page_patterns[item] for item in opened}
+                continue
+            found = matching(shape, patterns)
+            app = True
+            start_routes |= set(found)
+        reached: set[Pattern] = set()
+        if app:
+            pending = deque(start_routes)
+            for shape in self.shell_links:
+                pending.extend(matching(shape, patterns))
+            while pending:
+                item = pending.popleft()
+                if item in reached:
+                    continue
+                reached.add(item)
+                for shape in self.route_links(by_pattern[item]):
+                    pending.extend(other for other in matching(shape, patterns) if other not in reached)
+            held |= self.shell.files
+            unknown.extend(self.shell.unknown)
+            for item in reached:
+                closure = self.route_closure(by_pattern[item])
+                held |= closure.files
+                unknown.extend(closure.unknown)
+        for address in pages:
+            closure = self.page_closure(address)
+            held |= closure.files
+            unknown.extend(closure.unknown)
+        everything = [f"{place}: a goto destination cannot be resolved; {spec} runs for every change"
+                      for place in unresolved]
+        answer = Reach(own.files, held, list(dict.fromkeys(unknown)), everything, {item.text for item in reached}, pages, app)
+        self._reach[spec] = answer
+        return answer
+
+    def holders(self, path: str) -> list[str]:
+        labels = []
+        if path in self.shell.files:
+            labels.append("the application shell")
+        labels += [f"route {route.pattern.text}" for route in sorted(self.routes, key=lambda item: item.pattern.text)
+                   if path in self.route_closure(route).files]
+        labels += [f"page {address}" for address in sorted(self.pages)
+                   if path in self.page_closure(address).files]
+        return labels
+
+    # -- the answer ------------------------------------------------------------------------
+
+    def text_namespace(self, path: str) -> str | None:
+        texts = self.config.get("texts")
+        if not texts:
+            return None
+        before, after = texts["files"].split("{namespace}", 1)
+        expression = re.compile(_glob(before).pattern + "([^/]+)" + _glob(after).pattern, re.DOTALL)
+        match = expression.fullmatch(path)
+        return match.group(1) if match else None
+
+    def answer(self, changed: set[str], whole: str | None = None) -> dict:
+        total = len(self.specs)
+
+        def full(reason: str) -> dict:
+            return {"whole": True, "tests": [], "total": total, "reasons": [reason]}
+
+        if whole:
+            return full(whole)
+        if not changed:
+            return {"whole": False, "tests": [], "total": total, "reasons": ["no changed files"]}
+        config = self.config
+        server = config.get("server") or {}
+        selected: set[str] = set()
+        reasons: list[str] = []
+        servers: list[str] = []
+        counted = False
+        try:
+            for path in sorted(changed):
+                if path == workflow_config.FILE or _under(path, ".github/workflows"):
+                    return full(f"{path}: the selection or CI configuration changed")
+                if _globbed(path, config.get("whole") or []):
+                    return full(f"{path}: global setup of the browser suite")
+                if _globbed(path, config.get("ignore") or []):
+                    continue
+                counted = True
+                if server and _globbed(path, server["paths"]):
+                    servers.append(path)
+                    continue
+                namespace = self.text_namespace(path)
+                if namespace is not None:
+                    picks, reason = self._texts(path, namespace)
+                    if picks is None:
+                        return full(reason)
+                elif path in self.specs:
+                    picks, reason = {path}, "a spec"
+                else:
+                    picks, reason = self._held(path)
+                    if picks is None:
+                        return full(reason)
+                selected |= picks
+                count = len(picks)
+                reasons.append(f"{path}: {reason}; {count} spec" + ("" if count == 1 else "s"))
+            if servers:
+                picks, reason = self._server(servers)
+                if picks is None:
+                    return full(reason)
+                selected |= picks
+                reasons.append(reason)
+            if counted:
+                for spec in self.specs:
+                    everything = self.reach(spec).everything
+                    if everything:
+                        selected.add(spec)
+                        reasons.extend(everything)
+        except Unavailable as error:
+            return full(str(error))
+        return {"whole": False, "tests": sorted(selected), "total": total, "reasons": reasons}
+
+    def _held(self, path: str) -> tuple[set[str] | None, str]:
+        project = self.project
+        inside = project.app(path) or project.spec_side(path)
+        picks = set()
+        unknown_reason = None
+        for spec in self.specs:
+            reach = self.reach(spec)
+            if path in reach.held:
+                picks.add(spec)
+            elif inside and project.app(path) and reach.unknown:
+                picks.add(spec)
+                unknown_reason = unknown_reason or reach.unknown[0]
+        held = [spec for spec in picks if path in self.reach(spec).held]
+        if held:
+            labels = self.holders(path)
+            if any(path in self.reach(spec).own for spec in self.specs):
+                labels.append("the specs that import it")
+            text = "held by " + ", ".join(labels) if labels else "held by the specs"
+            if unknown_reason:
+                text += f", and may be loaded where an import is unknown ({unknown_reason})"
+            return picks, text
+        if picks:
+            return picks, f"may be loaded where an import is unknown ({unknown_reason})"
+        if not inside:
+            return None, f"{path}: outside the application, the specs and the server, and loaded by no spec"
+        if path.endswith(CODE):
+            return set(), "no page or spec loads it"
+        return None, f"{path}: no module imports it, and a page may fetch it by its address"
+
+    def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
+        project = self.project
+        users = set()
+        for module in sorted(self.files):
+            if module.endswith(CODE) and project.app(module):
+                used = project.namespaces(module)
+                if used is None or namespace in used:
+                    users.add(module)
+        if not users:
+            return None, f"{path}: no module uses the namespace {namespace}"
+        picks = {spec for spec in self.specs if self.reach(spec).held & users}
+        count = len(users)
+        return picks, f"namespace {namespace}, used by {count} module" + ("" if count == 1 else "s")
+
+    def _server(self, paths: list[str]) -> tuple[set[str] | None, str]:
+        command = (self.config.get("server") or {}).get("command")
+        first = paths[0]
+        if not command:
+            return None, f"{first}: a server change, and no server command is configured"
+        if not self.base:
+            return None, f"{first}: a server change, and no change base for the server command"
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="shipline-server-",
+                                             suffix=".txt") as listing:
+                listing.write("".join(path + "\n" for path in paths))
+                listing.flush()
+                done = subprocess.run(
+                    [*shlex.split(command), self.base, "--files-from", listing.name],
+                    cwd=self.project.root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=COMMAND_SECONDS, check=False,
+                )
+            if done.returncode:
+                raise ValueError
+            answer = json.loads(done.stdout)
+            if not isinstance(answer, dict) or not isinstance(answer.get("whole"), bool) or not isinstance(
+                answer.get("tests", []), list
+            ):
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError, UnicodeError, RecursionError):
+            return None, f"{first}: the server command failed"
+        if answer["whole"]:
+            return None, f"{first}: the server command asks for the whole suite"
+        tests = answer.get("tests", [])
+        if not all(isinstance(test, str) and test in self.specs for test in tests):
+            return None, f"{first}: the server command named a file that is not a spec"
+        count = len(tests)
+        files = len(paths)
+        return set(tests), (f"{first}: server change" + ("" if files == 1 else f" with {files - 1} more")
+                            + f", by the server command; {count} spec" + ("" if count == 1 else "s"))
+
+
+class _Runner:
+    """Runs a spec's code in the mind: where its gotos go, through the helpers it calls."""
+
+    def __init__(self, project: Project):
+        self.project = project
+        self.shapes: set[Shape] = set()
+        self.unresolved: list[str] = []
+        self.ran: set[tuple[str, int]] = set()
+        self.calls = 0
+
+    def root(self, module: Module) -> None:
+        key = (module.path, -1)
+        if key in self.ran:
+            return
+        self.ran.add(key)
+        self.run(module, 0, len(module.tokens), self.project.root_scope(module), None, 0)
+
+    def run(self, module: Module, start: int, end: int, scope: Scope, own: int | None, depth: int) -> None:
+        project = self.project
+        tokens = module.tokens
+        index = start
+        while index < end:
+            if index != own and index in module.deferred:
+                index = module.deferred[index]
+                continue
+            token = tokens[index]
+            if token.kind != "name" or module.in_statement(index) or index in module.declared:
+                index += 1
+                continue
+            following = tokens[index + 1] if index + 1 < len(tokens) else None
+            dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
+            if dotted and token.value in NAVIGATION and following is not None and _is(following, "("):
+                spans = module.arguments(index + 1)
+                if spans:
+                    value = project.value(module, *spans[0], project.scope_at(module, index, scope))
+                    if value is None:
+                        self.unresolved.append(f"{module.path}:{token.line}")
+                    else:
+                        self.shapes |= value
+            elif not dotted and not (following is not None and _is(following, ":") and
+                                     _is(tokens[index - 1], "{", ",")):
+                self.reference(module, index, scope, depth)
+            index += 1
+
+    def reference(self, module: Module, index: int, scope: Scope, depth: int) -> None:
+        project = self.project
+        tokens = module.tokens
+        here = project.scope_at(module, index, scope)
+        found = project.find(module, tokens[index].value, here)
+        following = index + 1
+        if found is not None and found[0] == "namespace" and following + 1 < len(tokens) and \
+                _is(tokens[following], ".", "?.") and tokens[following + 1].kind == "name":
+            # `helpers.open(...)` through `import * as helpers`.
+            found = project.export(found[1].path, tokens[following + 1].value)
+            following += 2
+        if found is None or found[0] != "decl":
+            return
+        target, declaration, where = found[1], found[2], found[3]
+        if project.app(target.path) or declaration.span is None or declaration.span[0] not in target.deferred:
+            return
+        thing = project.declared(target, declaration, where, 0)
+        if following < len(tokens) and _is(tokens[following], ".", "?.") and following + 2 < len(tokens) and \
+                tokens[following + 1].kind == "name" and _is(tokens[following + 2], "("):
+            member = project.member(thing, tokens[following + 1].value, 0)
+            if member is not None and member[0] == "function":
+                self.call(member, module, following + 2, here, depth)
+                return
+        if thing is not None and thing[0] == "function" and following < len(tokens) and _is(tokens[following], "("):
+            self.call(thing, module, following, here, depth)
+            return
+        start = declaration.span[0]
+        key = (target.path, start)
+        if key in self.ran:
+            return
+        self.ran.add(key)
+        self.run(target, start, target.deferred[start], project.scope_at(target, start, None), start, depth + 1)
+
+    def call(self, thing: tuple, module: Module, opened: int, scope: Scope, depth: int) -> None:
+        target, function, near = thing[1], thing[2], thing[3]
+        self.calls += 1
+        if depth > 12 or self.calls > MOST_CALLS:
+            key = (target.path, function.start)
+            if key not in self.ran:
+                self.ran.add(key)
+                self.run(target, function.start, function.end, self.project.scope_at(target, function.start, None),
+                         function.start, depth + 1)
+            return
+        spans = module.arguments(opened)
+        arguments = None if any(_is(module.tokens[start], "...") for start, _ in spans) else {
+            position: (module, span, scope) for position, span in enumerate(spans)}
+        inner = Scope(target, function.index, arguments, self.project.lexical(target, function, near))
+        self.run(target, function.body[0], function.body[1], inner, function.start, depth + 1)
+
+
+def tracked(root: Path) -> set[str]:
+    return set(_git(root, "ls-files", "-z").split("\0")) - {""}
+
+
+def _git(root: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(["git", *args], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=GIT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        raise Unavailable("git is unavailable or did not finish") from None
+    if done.returncode:
+        raise Unavailable(f"git {args[0]} exited {done.returncode}")
+    return done.stdout
+
+
+def select(root: Path, config: dict | None, changed: set[str], *, files: set[str] | None = None,
+           base: str | None = None, whole: str | None = None) -> dict:
+    """The browser specs to run for `changed`, in the selectors' JSON shape."""
+    if not config:
+        return {"whole": True, "tests": [], "total": 0, "reasons": ["no browser selector is configured"]}
+    try:
+        files = tracked(root) if files is None else set(files)
+    except Unavailable as error:
+        return {"whole": True, "tests": [], "total": 0, "reasons": [str(error)]}
+    selector = Selector(root, config, files, base)
+    try:
+        return selector.answer(changed, whole)
+    except RecursionError:
+        return {"whole": True, "tests": [], "total": len(selector.specs),
+                "reasons": ["the sources nest too deeply to read"]}
+
+
+def _listed(path: Path) -> set[str]:
+    listing = path.read_bytes().decode("utf-8")
+    return set(listing.split("\0") if "\0" in listing else listing.splitlines()) - {""}
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="shipline select browser")
+    parser.add_argument("base", nargs="?")
+    parser.add_argument("--files-from", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        config = workflow_config.load()
+        root = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+        whole = None
+        changed: set[str] = set()
+        base = None
+        if not args.base:
+            whole = "no change base was supplied"
+        else:
+            try:
+                base = _git(root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").strip()
+                changed = set(_git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base,
+                                   "--").split("\0")) - {""}
+                if args.files_from:
+                    changed = _listed(args.files_from)
+            except (OSError, UnicodeError):
+                whole = "the changed file list could not be read"
+            except Unavailable as error:
+                whole = str(error)
+        print(json.dumps(select(root, config.browser, changed, base=base, whole=whole)))
+        return 0
+    except (workflow_config.ConfigError, OSError, Unavailable) as error:
+        print(f"shipline select browser: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
