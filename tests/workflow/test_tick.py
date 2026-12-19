@@ -2417,3 +2417,50 @@ def test_a_pull_request_the_tick_merged_gets_no_reviewer_in_the_same_tick(
     assert not (_folder(workflow) / "review-7.start-refused").exists()
     assert "reviewer start refused" not in done.stdout + done.stderr
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def _merged_now(workflow: Workflow, number: int = 7) -> None:
+    """The listing still shows pull request N open and ready; its own reading says merged."""
+    _, branch, head = (workflow.state / "pr" / str(number)).read_text().split()
+    (workflow.state / "pr-now").mkdir(exist_ok=True)
+    (workflow.state / "pr-now" / str(number)).write_text(f"MERGED {branch} {head}\n")
+
+
+def _auto(workflow: Workflow, claude: int) -> dict[str, str]:
+    """The worker program `auto`, with Claude's five-hour window at `claude` percent."""
+    from datetime import UTC, datetime
+
+    now = 1792432800
+    workflow.usage(claude, datetime.fromtimestamp(now + 7200, UTC).isoformat())
+    return {"WORKFLOW_NOW": str(now), "TZ": "UTC", "WORKFLOW_WORKER_PROGRAM": "auto"}
+
+
+def test_a_merged_pull_request_is_named_in_no_auto_wait_line(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _merged_now(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, 95))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "7 waits" not in done.stdout
+    assert _started(workflow) == []
+
+
+def test_a_merged_pull_request_releases_no_refused_launch(workflow: Workflow) -> None:
+    """Routed to the machine under `auto`, with a refused cloud launch on record and another
+    start holding its lock: a merged pull request is left before the release, which would fail."""
+    workflow.add_pull_request(7, draft=False)
+    folder = workflow.repo / ".local" / "workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "cloud-7").write_text(json.dumps({"status": "retryable", "role": "review"}) + "\n")
+    (folder / "cloud-moved-7-1").write_text(json.dumps({"role": "review"}) + "\n")
+    _merged_now(workflow)
+    env = _auto(workflow, 20)
+
+    with (folder / "start-7.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (folder / "cloud-7").exists()
+    assert _started(workflow) == []

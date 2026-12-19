@@ -2350,6 +2350,12 @@ while read -r number draft base; do
     ((started == 0)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
+    # The labelled listing asked again above can still show a pull request open after the gate
+    # merged it in this tick. Its own reading is current: a closed one gets no route, no release
+    # of a refused launch, no wait line and no start.
+    head=$(gh pr view "$number" --json state,headRefName,headRefOid \
+      --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
+    [[ ${head%% *} == OPEN ]] || continue
     # Under `auto` an independent review starts in the cloud while it has room, else locally.
     reviewer=""
     # A review waits while Claude is tight.
@@ -2363,11 +2369,6 @@ while read -r number draft base; do
     fi
     [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
     [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }
-    head=$(gh pr view "$number" --json state,headRefName,headRefOid \
-      --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
-    # The labelled listing asked again above can still show a pull request open after the gate
-    # merged it in this tick. Its own reading is current: a closed one gets no start.
-    [[ ${head%% *} == OPEN ]] || continue
     mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
     if [[ $base == main ]]; then
       ((shadow)) || rm -f "$mark" || { tick_failed; continue; }
