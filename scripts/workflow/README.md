@@ -289,6 +289,7 @@ installation folder, even if the checkout has a file of the same name.
 | `annotations.server_tests` | name | The server tests annotation title read by the merge gate. | `"Server tests"` |
 | `annotations.web_suite` | name | The web suite annotation title read by the merge gate. | `"Web suite"` |
 | `answer_for_owner_after_minutes` | minutes | Minutes before the tick answers a question marked Owner only: no; 0 disables it, at most 1440. | `15` |
+| `browser` | browser-selection | Browser spec selection by route: spec roots and globs, application sources, the shell, the router and a route table, standalone pages, import aliases, global setup (whole), ignored paths, namespaced texts and a server command. Omitted runs every spec. | none |
 | `checks.advisory_annotation` | name | The advisory notice title on main; omitted means advisories make main red. | none |
 | `checks.ci_plan` | name | The CI planner check name. | `"CI: what to run"` |
 | `checks.ci_result` | name | The check that sums up CI. | `"CI result"` |

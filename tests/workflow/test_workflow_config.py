@@ -125,6 +125,7 @@ _DEFAULTS = {
     "hot_paths": [],
     "conflict_review": None,
     "dependency_watch": None,
+    "browser": None,
     "ticket_repository": None,
     "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
@@ -534,6 +535,7 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
                 ".hunts.areas", ".hunts.settings", ".hunts.area_settings",
                 ".cloud_pre_push.suites", ".sampled_shards",
             )
+            or prefix in (".browser.routes", ".browser.pages", ".browser.aliases")
             or prefix.startswith(".commands.")
         ):
             return {prefix}
@@ -542,7 +544,11 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     # The conflict reviewer is one object, named whole or left out.
     named = {**_DEFAULTS,
              "conflict_review": {"effort": "", "model": "", "max_changed_lines": 0, "program": ""},
-             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"}}
+             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"},
+             "browser": {"specs": [], "tests": [], "sources": [], "shell": "", "router": "", "routes": {},
+                         "pages": {}, "aliases": {}, "whole": [], "ignore": [],
+                         "texts": {"files": "", "calls": [], "default": ""},
+                         "server": {"paths": [], "command": ""}}}
     assert keys(example) == keys(named)
     assert example["hot_paths"]
     assert example["repository"].endswith("/example-app")
@@ -1211,6 +1217,15 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"commands": {"test": ["pytest"]}}', "commands.test"),
         ('{"commands": {"browser": ""}}', "commands.browser"),
         ('{"merge": {"scratch_prefix": ""}}', "merge.scratch_prefix"),
+        ('{"browser": {"sources": ["src"]}}', "browser.specs"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "specs_root": "e2e"}}', "browser.specs_root"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "router": "src/"}}', "browser.router"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "routes": {"settings": "src/Settings.tsx"}}}', "browser.routes"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "pages": {"/design/*.html": "design/buttons.html"}}}', "browser.pages"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "aliases": {"@ app/": "src/"}}}', "browser.aliases"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "texts": {"files": "locales/{namespace}.json", "calls": ["t("]}}}', "browser.texts.calls"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "texts": {"files": "locales/{namespace}.json", "calls": ["t"], "default": "a\\\\b"}}}', "browser.texts.default"),
+        ('{"browser": {"specs": ["e2e"], "sources": ["src"], "server": {"paths": ["api"], "command": "tools/x \\"open"}}}', "browser.server.command"),
         ('{"runner": {"labels": "home"}}', "runner.labels"),
         ('{"state_folder": "/var/workflow"}', "state_folder"),
         ('{"state_folder": "../workflow"}', "state_folder"),

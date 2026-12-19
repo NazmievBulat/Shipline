@@ -561,6 +561,20 @@ class ShardSampling:
 @config_section
 class Config:
     annotations: Annotations = section(position=5)
+    browser: dict[str, Any] | None = option(
+        'browser-selection', None,
+        'Browser spec selection by route: spec roots and globs, application sources, the shell, the router and a route table, standalone pages, import aliases, global setup (whole), ignored paths, namespaced texts and a server command. Omitted runs every spec.',
+        example={'specs': ['web/e2e'], 'tests': ['web/e2e/**/*.spec.ts'],
+                 'sources': ['web/src', 'web/design', 'web/index.html'], 'shell': 'web/index.html',
+                 'router': 'web/src/router.tsx', 'routes': {'/reports/*': 'web/src/reports/index.tsx'},
+                 'pages': {'/design/*.html': 'web/design/*.html'}, 'aliases': {'@/': 'web/src/'},
+                 'whole': ['web/playwright.config.ts', 'web/e2e/global-setup.ts'],
+                 'ignore': ['docs/**', '**/*.md'],
+                 'texts': {'files': 'web/src/locales/*/{namespace}.json', 'calls': ['useTranslation'],
+                           'default': 'common'},
+                 'server': {'paths': ['server/**'], 'command': 'tools/shipline/server-specs'}},
+        optional=True, position=39,
+    )
     answer_for_owner_after_minutes: int = option('minutes', 15, 'Minutes before the tick answers a question marked Owner only: no; 0 disables it, at most 1440.', shell=(30, 'ANSWER_FOR_OWNER_AFTER_MINUTES'), position=18)
     checks: Checks = section(position=4)
     cloud_pre_push: CloudPrePush = section(position=20)
@@ -870,14 +884,16 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
         elif DECLARATIONS[name].kind == "command" and isinstance(given[key], dict):
             merged[key] = _command_entry(given[key], key)
         elif DECLARATIONS[name].kind in ("paths", "conflict", "machines", "areas", "suites", "settings",
-                                         "area_settings", "dependency-watch", "sampled-shards"):
+                                         "area_settings", "dependency-watch", "browser-selection",
+                                         "sampled-shards"):
             kind = DECLARATIONS[name].kind
             readers = {"paths": _hot_paths, "conflict": _conflict_review,
                        "machines": lambda value, _: _machines(value),
                        "areas": lambda value, _: _areas(value),
                        "suites": lambda value, _: _suites(value),
                        "settings": _settings, "area_settings": _area_settings,
-                       "dependency-watch": _dependency_watch, "sampled-shards": _sampled_shards}
+                       "dependency-watch": _dependency_watch, "browser-selection": _browser_selection,
+                       "sampled-shards": _sampled_shards}
             merged[key] = readers[kind](given[key], name)
         elif DECLARATIONS[name].kind == "names":
             value = given[key]
@@ -957,6 +973,94 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                 )
             merged[key] = value
     return merged
+
+
+_BROWSER_KEYS = {"specs", "tests", "sources", "shell", "router", "routes", "pages", "aliases", "whole", "ignore",
+                 "texts", "server"}
+
+
+def _browser_selection(value: Any, name: str) -> dict[str, Any] | None:
+    """`browser`: what `shipline select browser` reads (`select_browser.py`)."""
+    if value is None:
+        return None
+
+    def require(valid: bool, key: str, description: str) -> None:
+        if not valid:
+            raise ConfigError(f"{FILE}: {name}.{key} must be {description}")
+
+    def path(word: Any) -> bool:
+        return (isinstance(word, str) and bool(word.strip()) and word.isprintable()
+                and not word.startswith(("/", "!")) and "\\" not in word
+                and ".." not in PurePosixPath(word).parts)
+
+    def paths(key: str, *, required: bool = False) -> None:
+        words = value.get(key)
+        if words is None and not required:
+            return
+        require(isinstance(words, list) and bool(words) and all(map(path, words)), key,
+                "a nonempty list of checkout paths")
+
+    def address(word: Any) -> bool:
+        return isinstance(word, str) and word.startswith("/") and word.isprintable() and " " not in word
+
+    if not isinstance(value, dict):
+        raise ConfigError(f"{FILE}: {name} must be an object")
+    if unknown := set(value) - _BROWSER_KEYS:
+        raise ConfigError(f"{FILE}: unknown key {name}.{sorted(unknown)[0]}")
+    paths("specs", required=True)
+    paths("sources", required=True)
+    for key in ("tests", "whole", "ignore"):
+        paths(key)
+    for key in ("shell", "router"):
+        if key in value:
+            require(path(value[key]) and "*" not in value[key] and not value[key].endswith("/"), key,
+                    "a checkout path of a file")
+    for key, mirrored in (("routes", False), ("pages", True), ("aliases", False)):
+        if key not in value:
+            continue
+        entries = value[key]
+        require(isinstance(entries, dict) and bool(entries), key, "a nonempty object")
+        for given, target in entries.items():
+            if key == "aliases":
+                require(isinstance(given, str) and bool(re.fullmatch(r"[^\s./\\][^\s\\]*", given))
+                        and given.isprintable() and path(target), key,
+                        "an object of import prefixes to checkout paths")
+            else:
+                require(address(given) and path(target), key, "an object of addresses to checkout paths")
+                if mirrored:
+                    require(given.count("*") == target.count("*") <= 1, key,
+                            "an object whose address and entry hold the same single *")
+                else:
+                    require("*" not in target, key, "an object of addresses to entry modules")
+    if "texts" in value:
+        texts = value["texts"]
+        require(isinstance(texts, dict) and set(texts) <= {"files", "calls", "default"}, "texts",
+                "an object with files, calls and an optional default")
+        require(path(texts.get("files")) and texts["files"].count("{namespace}") == 1, "texts.files",
+                "a checkout path pattern holding {namespace} once")
+        calls = texts.get("calls")
+        require(isinstance(calls, list) and bool(calls) and all(
+            isinstance(call, str) and re.fullmatch(r"[A-Za-z_$][\w$]*", call) for call in calls
+        ), "texts.calls", "a nonempty list of function names")
+        if "default" in texts:
+            require(isinstance(texts["default"], str) and bool(re.fullmatch(r"[\w.-]+", texts["default"])),
+                    "texts.default", "a namespace name")
+    if "server" in value:
+        server = value["server"]
+        require(isinstance(server, dict) and set(server) <= {"paths", "command"}, "server",
+                "an object with paths and an optional command")
+        words = server.get("paths")
+        require(isinstance(words, list) and bool(words) and all(map(path, words)), "server.paths",
+                "a nonempty list of checkout paths")
+        if "command" in server:
+            command = server["command"]
+            require(isinstance(command, str) and bool(command.strip()) and command.isprintable(),
+                    "server.command", "a command line")
+            try:
+                require(bool(shlex.split(command)), "server.command", "a command line")
+            except ValueError:
+                require(False, "server.command", "a command line")
+    return value
 
 
 def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
