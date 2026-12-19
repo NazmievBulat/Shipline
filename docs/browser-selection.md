@@ -61,7 +61,7 @@ The `browser` key of `shipline.json`:
 | `whole` | Globs of global setup: a change to one, or to a file one imports (the `baseURL` a `playwright.config.ts` reads from `e2e/env.ts`), runs the whole suite. |
 | `ignore` | Globs of files that no spec can depend on. A change to one selects nothing. |
 | `texts` | Namespaced texts: `files` is a path pattern holding `{namespace}` once; `calls` are the functions whose first argument names a namespace (a string or a list of strings); `default` is the namespace of a call without one. A module also uses a namespace its keys name (`t("results:title")`) or an `ns` attribute or option gives (`<Trans ns="results">`); an `ns` that is not a string counts as every namespace. An `i18nKey`, an `i18n.t(...)` call or a `t(...)` imported from a package (`import {t} from "i18next"`) whose key names no namespace uses `default`, and with no `default` every namespace. `getFixedT` takes the language first and the namespace second. |
-| `server` | `paths` are the server's globs. With `command`, a changed server file adds the specs the command names; without it, the whole suite runs. |
+| `server` | `paths` are the server's globs. With `command`, a changed server file adds the specs the command names to the specs that load it (a shared package a screen imports); without it, the whole suite runs. |
 
 Address patterns use `:name` for one segment, `:name?` for an optional one, `$name` and
 `[name]` likewise, and `*`, `**`, `$`, `:name*` or `[...name]` for the rest of the address.
@@ -101,6 +101,9 @@ before every spec: a Cypress support file's `beforeEach(() => cy.visit("/setting
 Playwright set-up project's `page.goto("/settings")`. Its starts are every spec's, what it
 imports every spec loads, and a destination there it cannot resolve makes every spec run for
 every change.
+A call is read alike in every form: `page.goto(...)`, `page.goto?.(...)`, `page["goto"](...)`,
+`cy["visit"](...)`, `helpers["visit"](page, ...)`; the same holds for Cypress commands and
+package functions below.
 `Cypress.Commands.add(...)` defines a command and is followed only where a spec calls it.
 `Cypress.Commands.overwrite("visit", ...)` anywhere on the spec side changes where every visit
 goes: every spec then runs for every change.
@@ -125,7 +128,9 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
 - a Cypress command that is neither Cypress's own nor a custom command defined on the spec
   side;
 - a function from a package, other than the test runner's own, given the page
-  (`signIn(page)` from a package of helpers).
+  (`signIn(page)` from a package of helpers);
+- a call by a member that is not a plain string, on the page, `cy` or an import
+  (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`).
 
 ## Where a spec can go
 
@@ -192,7 +197,11 @@ load it:
   `fallbackNS` that is not a string or a list of strings counts for every namespace). A spec
   whose closure is open (an import Shipline cannot place) is selected
   too, as it is for a changed module. A namespace no module uses runs the whole suite.
-- A server file selects what the server command names, or else the whole suite.
+- A server file selects what the server command names, or else the whole suite. With a
+  command, the specs whose routes hold the file (a shared package a screen imports) and, where
+  an unknown import may name it, the specs whose closures are open run too. Server code under
+  `sources` that no screen loads (an API folder beside the screens) is the command's alone: it
+  does not run the whole suite as other unloaded code does.
 - A text file that a module imports itself selects that module's specs too, and a spec that
   imports it selects itself; a module gathering the files of several namespaces does not count.
 - A deleted module selects nothing when a changed module, page or stylesheet (not an ignored
