@@ -44,6 +44,39 @@ def _wake(
     return workflow.run_script("wake", *woken, env=at or _at(23, 0))
 
 
+@pytest.mark.parametrize("reason", ["Codex count full (8/8)", "memory is short", "Codex review reserve (2 places of 8)"])
+def test_check_in_names_why_a_machine_start_waited(night: Workflow, reason: str) -> None:
+    night.orchestrator("idle")
+    pending = night.repo / ".local/workflow/ticket-starts.pending"
+    pending.mkdir(parents=True)
+    line = f"12 waits: the machine ({reason})"
+    (pending / "example.json").write_text(json.dumps({"lines": [line]}))
+    done = _wake(night)
+    assert done.returncode == 0, done.stderr
+    assert any(line in message for message in night.sent())
+
+
+def test_check_in_ignores_a_legacy_codex_selection_notice(night: Workflow) -> None:
+    night.orchestrator("idle")
+    notes = night.repo / ".local/workflow"
+    pending = notes / "ticket-starts.pending"
+    pending.mkdir(parents=True)
+    (notes / "machine-pick-12").touch()
+    line = "12 waits: the machine (memory is short)"
+    (pending / "example.json").write_text(json.dumps({
+        "lines": ["started 12 (priority high)", "started 11 (priority medium)", line],
+    }))
+
+    done = _wake(night)
+
+    assert done.returncode == 0, done.stderr
+    [check_in] = night.sent()
+    assert line in check_in
+    assert "started 11 (priority medium)" in check_in
+    assert "started 12 (priority high)" not in check_in
+    assert not list(pending.glob("*.json"))
+
+
 def _second_repository(workflow: Workflow, *, configured: bool = True) -> Path:
     """One list response, with commit dates at the recorded heads."""
     if configured:

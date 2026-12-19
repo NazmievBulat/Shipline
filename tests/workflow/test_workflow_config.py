@@ -111,6 +111,9 @@ _DEFAULTS = {
     "cloud_wake_after_minutes": 30,
     "cloud_sessions": 20,
     "codex_workers": 8,
+    "codex_review_reserve": 2,
+    "machine_starts_per_tick": 4,
+    "session_cpu_percent": 400,
     "cloud_starts_per_tick": 6,
     # The fast lane is on, and four prefixes are tested at once.
     "merge_fast_lane": True,
@@ -573,6 +576,23 @@ def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) 
     _write(repo, {"cloud_starts_per_tick": count})
 
     assert workflow_config.load(repo).cloud_starts_per_tick == count
+
+
+@pytest.mark.parametrize("key", ["machine_starts_per_tick", "codex_review_reserve"])
+@pytest.mark.parametrize("value", [-1, True, 1.5, "4", 1001])
+def test_machine_counts_reject_invalid_values(tmp_path: Path, key: str, value: object) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {key: value})
+    with pytest.raises(workflow_config.ConfigError, match=f"{key} must be a whole number"):
+        workflow_config.load(repo)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 2.5, "400", 10001])
+def test_cpu_quota_requires_a_positive_whole_percentage(tmp_path: Path, value: object) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"session_cpu_percent": value})
+    with pytest.raises(workflow_config.ConfigError, match="session_cpu_percent must be a whole number"):
+        workflow_config.load(repo)
 
 
 def test_share_limit_defaults_to_one_and_accepts_three(tmp_path: Path) -> None:
@@ -2604,6 +2624,7 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original["ticket_repository"] = "example-org/example-tool"
     original["session_prefix"] = "exampleapp"
     original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
+    original.update(codex_review_reserve=2, machine_starts_per_tick=4, session_cpu_percent=400)
     original["merge_fast_lane"] = True
     original["merge_window"] = 4
     original["sampled_shards"] = {"CI: sweeps": {"pull_request": 1, "whole_on_gate": True}}
