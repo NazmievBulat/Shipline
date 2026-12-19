@@ -46,7 +46,9 @@ worker program; Codex's screen check, kept in `route-N` per head and description
 - Codex starts on the machine use free memory and `codex_workers`, leaving
   `codex_review_reserve` places free for reviews. Up to `machine_starts_per_tick` a pick,
   without load or time spacing. Selected workers hold their places until they launch or
-  are routed to another program.
+  are routed to another program. Each notes the last start, as a local Claude pick does; one
+  that goes to local Claude at its launch starts only when local Claude's pacing allows
+  (`machine-holds`), after the tick's other starts.
 - Local Claude waits until memory and load have been under the ceilings of `session start`
   for 10 minutes, nothing started in the last 5 and the usage window allows starts. One a pick.
 - A start that goes to the cloud (`cloud`, or `auto` while the cloud has room) waits for none
@@ -564,7 +566,11 @@ MACHINE_LAST_START = Path.home() / ".local/state/workflow/last-start"
 def last_start(notes: Path) -> int:
     """When a session last started: on this repository, or on any other the machine serves."""
     moments = [0]
-    for path in (notes / "last-start", MACHINE_LAST_START):
+    paths = [notes / "last-start", MACHINE_LAST_START]
+    if os.environ.get("SHIPLINE_SHADOW") and (snapshot := os.environ.get("WORKFLOW_SESSION_SNAPSHOT")):
+        # A shadow tick's own starts, as `session start` would have noted them.
+        paths.append(Path(snapshot + ".last-start"))
+    for path in paths:
         try:
             moments.append(int(path.read_text().split()[0]))
         except OSError, ValueError, IndexError:

@@ -1230,8 +1230,8 @@ The orchestrator session does what needs judgment:
   have been under the ceilings of `session start` for
   10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
   the check-in rule below). A Codex pick or start counts as a start for that spacing, and a
-  Codex pick that goes to local Claude at its launch starts only by Claude's pacing; Claude's
-  spacing holds no Codex start. A start that
+  Codex pick that goes to local Claude at its launch starts only by Claude's pacing, after the
+  tick's other starts; Claude's spacing holds no Codex start. A start that
   goes to the cloud (under `cloud`, or under `auto` while the cloud has room, by the same
   routing as the worker start) waits for none of the machine's ceilings and not for the 5
   minutes: only for room in the cloud, as `auto` measures it, and for the usage window. One

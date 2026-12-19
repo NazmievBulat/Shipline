@@ -64,8 +64,8 @@
 #      review reserve, up to `machine_starts_per_tick` (4) a tick, with no load ceiling or
 #      spacing. A local Claude start needs 10 minutes of room and 5 minutes since the last start,
 #      at most one a tick; a Codex pick or start counts as one, and a Codex pick that goes to
-#      local Claude at its launch keeps Claude's pacing. A cloud start needs room in the cloud
-#      and in the usage window, up to `cloud_starts_per_tick` (6).
+#      local Claude at its launch keeps Claude's pacing, after the tick's other starts. A cloud
+#      start needs room in the cloud and in the usage window, up to `cloud_starts_per_tick` (6).
 #      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
@@ -517,6 +517,9 @@ shadow_start() {
   # Only the tick's private snapshot changes: room and route probes count
   # simulated programs instead of stale markers in real worktrees.
   echo "$name ${program:-claude}" >>"$WORKFLOW_SESSION_SNAPSHOT.shadow-starts"
+  # A start on the machine notes the last start, as `session start` does, for a later pick's
+  # pacing in the same shadow tick (`machine-holds`).
+  [[ $program == cloud ]] || echo "$NOW" >"$WORKFLOW_SESSION_SNAPSHOT.last-start"
   if [[ $program == codex && $kind == worker ]]; then
     local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
     [[ ! -r $counter ]] || read -r starts <"$counter"
@@ -2346,6 +2349,16 @@ claude_held() {
   ((claude_starts_held)) || return 1
   echo "$1 waits: an earlier local Claude start of this tick waits on load"
 }
+# A pick that goes to local Claude after all (`paced_if_picked`) starts after the tick's other
+# starts: a labelled local Claude draft starts with no pacing of its own, so it goes first and its
+# start holds the rerouted pick by Claude's 5 minutes. `$2` is the pacing's program.
+rerouted_claude=()
+rerouting=1
+claude_after_others() {
+  ((rerouting)) || return 1
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || machine_pick_pending "$1" || return 1
+  rerouted_claude+=("$1 ${2:-}")
+}
 # Under `auto` the ready pull requests come first: a review takes a free cloud place before a
 # new build does. Within the draft starts, serve the pick's reserved workers before other
 # labelled drafts, preserving the train order within each group.
@@ -2486,6 +2499,7 @@ while read -r number draft base; do
       claude)
         ! memory_held "$number" || continue
         ! claude_held "$number" || continue
+        ! claude_after_others "$number" auto || continue
         paced_if_picked "$number" auto || continue
         release_refused "$number" || { tick_failed; continue; }
         session start worker "$number"
@@ -2516,6 +2530,7 @@ while read -r number draft base; do
       release_codex_place "$number" || { tick_failed; continue; }
       ! memory_held "$number" || continue
       ! claude_held "$number" || continue
+      ! claude_after_others "$number" || continue
       paced_if_picked "$number" || continue
       session start worker "$number"
     fi
@@ -2574,6 +2589,22 @@ while read -r number draft base; do
   fi
 done <<<"$start_order"
 hold_later_starts
+rerouting=0
+for entry in "${rerouted_claude[@]}"; do
+  read -r number pacing <<<"$entry"
+  ! memory_held "$number" || continue
+  ! claude_held "$number" || continue
+  paced_if_picked "$number" ${pacing:+"$pacing"} || continue
+  if [[ $pacing == auto ]]; then
+    release_refused "$number" || { tick_failed; continue; }
+  fi
+  session start worker "$number"
+  started=$?
+  ((started == 0 || started == 75)) || tick_failed
+  note_machine_start "$number" worker
+  ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
+  hold_later_starts
+done
 unset WORKFLOW_CLAUDE_LOAD_HELD
 
 # Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under

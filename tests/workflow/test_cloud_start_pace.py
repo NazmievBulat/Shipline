@@ -2720,11 +2720,12 @@ def test_a_codex_pick_that_launches_as_local_claude_keeps_claudes_pacing(
 
 def test_rerouted_codex_picks_start_local_claude_at_most_one_a_tick(workflow: Workflow) -> None:
     """Several Codex picks that screen work sends to local Claude at the next tick: Claude's
-    pacing lets none go in the same minutes as the pick, never more than one a tick."""
+    pacing lets none go in the same minutes as the pick, and then one a tick."""
     _settings(workflow, codex_workers=8, codex_review_reserve=2)
     for number in (21, 22, 23):
         _backend(workflow, number, f"scripts/example-{number}.py")
-    _pick(workflow, _start_now(), "codex")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
     assert _labelled(workflow) == ["21", "22", "23"]
     for number in (21, 22, 23):  # screen work arrives: no longer Codex-eligible
         (workflow.state / f"body-{number}").write_text(
@@ -2732,8 +2733,88 @@ def test_rerouted_codex_picks_start_local_claude_at_most_one_a_tick(workflow: Wo
         )
     done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
     assert done.returncode == 0, done.stderr
+    assert not [n for n in (21, 22, 23) if workflow.is_running(f"ticket-{n}")]
+
+    _room_since(workflow, moment + 360, 25)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex", "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
     running = [n for n in (21, 22, 23) if workflow.is_running(f"ticket-{n}")]
-    assert len(running) <= 1, running
+    assert len(running) == 1, done.stdout
+
+
+def test_a_rerouted_pick_waits_for_the_same_picks_local_claude_start(workflow: Workflow) -> None:
+    """One pick labels 9 for local Claude and 10 for Codex; 10 goes to local Claude at its launch.
+    9 is the pick's own start and needs no pacing at its launch: it goes first, and its start
+    holds 10, so the two never start in one tick."""
+    _model(workflow)
+    _backend(workflow, 10, "scripts/example-10.py")
+    _ticket(workflow, 9, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+    _pick(workflow, moment, "codex")
+    assert _labelled(workflow) == ["9", "10"]
+    _ticket(workflow, 9, "web", labels=("workflow",))
+    _ticket(workflow, 10, "web", labels=("workflow",))
+
+    _room_since(workflow, moment + 360, 16)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex", "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("ticket-9")
+    assert not workflow.is_running("ticket-10")
+    assert "10 waits: a session started in the last 5 minutes" in done.stdout
+
+
+def test_a_rerouted_pick_waits_for_a_labelled_local_claude_draft(workflow: Workflow) -> None:
+    """A labelled draft for local Claude starts at the tick with no pacing of its own; a Codex pick
+    sent to local Claude in the same tick goes after it and waits for its start."""
+    _backend(workflow, 21, "scripts/example-21.py")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    assert _labelled(workflow) == ["21"]
+    _ticket(workflow, 21, "web", labels=("workflow",))
+    _ticket(workflow, 30, "web/other.html", labels=("workflow",))
+
+    _room_since(workflow, moment + 360, 25)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex", "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("ticket-30")
+    assert not workflow.is_running("ticket-21")
+    assert "21 waits: a session started in the last 5 minutes" in done.stdout
+
+
+def test_a_shadow_tick_starts_one_rerouted_pick_as_local_claude_as_the_tick_does(
+    workflow: Workflow,
+) -> None:
+    from workflow.test_shadow_run import _decisions, _shadow_log
+
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    for number in (21, 22, 23):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    assert _labelled(workflow) == ["21", "22", "23"]
+    for number in (21, 22, 23):
+        _ticket(workflow, number, "web", labels=("workflow",))
+    (_notes(workflow) / "last-start").write_text(f"{moment - 600}\n")
+    _machine_start(workflow).write_text(f"{moment - 600} example-app\n")
+    _room_since(workflow, moment + 360, 25)
+    assert workflow.run_script("usage").returncode == 0
+
+    env = {"WORKFLOW_WORKER_PROGRAM": "codex", "WORKFLOW_NOW": str(moment + 360)}
+    shadow = workflow.run_script("tick", "--shadow", env=env)
+    assert shadow.returncode == 0, shadow.stdout + shadow.stderr
+    started = [n for n in (21, 22, 23) if f"ticket-{n} started" in _decisions(_shadow_log(workflow))]
+    assert started == [21], _decisions(_shadow_log(workflow))
+
+    done = workflow.run_script("tick", env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [n for n in (21, 22, 23) if workflow.is_running(f"ticket-{n}")] == [21]
 
 
 def test_codex_picks_that_auto_sends_to_claude_when_codex_turns_tight_keep_claudes_pacing(
