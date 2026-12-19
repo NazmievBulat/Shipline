@@ -454,6 +454,25 @@ def _opening(tokens: list[Token], index: int) -> int | None:
     return None
 
 
+def _member_bracket(tokens: list[Token], index: int) -> bool:
+    """Whether the `[` at `index` reads a member (`x["a"]`, `f()["a"]`, `x?.["a"]`), not an array."""
+    if index < 1 or not _is(tokens[index], "["):
+        return False
+    before = tokens[index - 1]
+    return before.kind == "name" and before.value not in _BEFORE_VALUE or before.kind == "string" \
+        or _is(before, ")", "]", "?.")
+
+
+# Words after which `[` opens an array, not a member: `return [a]`, `for (x of [a])`.
+_BEFORE_VALUE = frozenset({"return", "of", "in", "await", "yield", "typeof", "case", "else", "do", "new", "void",
+                           "delete", "throw", "instanceof", "export", "default", "extends"})
+
+
+def _holder(tokens: list[Token], index: int) -> int:
+    """The last token of the object a member `[` at `index` reads, past a `?.`."""
+    return index - 2 if index >= 2 and _is(tokens[index - 1], "?.") else index - 1
+
+
 def _named(token: Token, *values: str) -> bool:
     return token.kind == "name" and token.value in values
 
@@ -3057,18 +3076,10 @@ class Selector:
                     return full(reason)
                 selected |= picks
                 reasons.append(reason)
-                # The command adds specs; a server file the application imports (a shared
-                # package) still selects as an application file does. One under the sources or
-                # specs gets the whole answer an application file gets; one outside them, the
-                # specs whose routes hold it.
+                # The command adds specs; the specs that load a server file the application
+                # imports (a shared package) still run.
                 for path in servers:
-                    if self.project.app(path) or self.project.spec_side(path):
-                        held, reason = self._held(path)
-                        if held is None:
-                            return full(reason)
-                    else:
-                        held = {spec for spec in self.specs if path in self.reach(spec).held}
-                        reason = self._held_by(path) if held else ""
+                    held, reason = self._server_held(path)
                     if held:
                         selected |= held
                         reasons.append(f"{path}: {reason}; {len(held)} spec" + ("" if len(held) == 1 else "s"))
@@ -3123,6 +3134,25 @@ class Selector:
             return found, reason
         text = f"may be loaded where an import is unknown ({unknown_reason})"
         return picks | found, text + (f"; {reason}" if found else "")
+
+    def _server_held(self, path: str) -> tuple[set[str], str]:
+        """The specs whose reach holds a server file, or whose open closure may load it by an
+        unknown import. The server command answers for the rest: no `whole` for server code that
+        no screen loads, as an application file would get."""
+        picks: set[str] = set()
+        unknown = None
+        reaches = {spec: self.reach(spec) for spec in self.specs}
+        may_name = self.project.may_name(path)  # Known once the reaches are read.
+        for spec, reach in reaches.items():
+            if path in reach.held:
+                picks.add(spec)
+            elif reach.unknown and may_name:
+                picks.add(spec)
+                unknown = unknown or reach.unknown[0]
+        if any(path in self.reach(spec).held for spec in picks):
+            text = self._held_by(path)
+            return picks, text + (f", and may be loaded where an import is unknown ({unknown})" if unknown else "")
+        return picks, f"may be loaded where an import is unknown ({unknown})"
 
     def _held_by(self, path: str) -> str:
         """The reason for a file some spec's reach holds: the routes, pages or shell that hold it."""
@@ -3435,38 +3465,42 @@ class _Runner:
                 index = module.deferred[index]
                 continue
             token = tokens[index]
-            if token.kind == "string" and token.value in NAVIGATION and 2 <= index and index + 2 < end \
-                    and _is(tokens[index - 1], "[") and _is(tokens[index + 1], "]") \
-                    and _opening(tokens, index + 2) is not None and not module.in_statement(index):
-                # `page["goto"]("/x")`: a navigation by bracket access.
-                target = index - 3 if _is(tokens[index - 2], "?.") else index - 2
-                if not self.local(module, target, scope):
-                    self.navigate(module, _opening(tokens, index + 2), token.line, scope, index)
+            if token.kind == "punct" and token.value == "[" and not module.in_statement(index):
+                self.computed(module, index)
                 index += 1
                 continue
-            if token.kind != "name" or module.in_statement(index) or index in module.declared:
+            # A member: `.name`, `?.name`, `["name"]` or `?.["name"]`, after the object at `holder`.
+            dotted = index > 0 and _is(tokens[index - 1], ".", "?.") and token.kind == "name"
+            keyed = token.kind == "string" and index + 1 < end and _is(tokens[index + 1], "]") \
+                and _member_bracket(tokens, index - 1)
+            if keyed and not module.in_statement(index):
+                holder, opening = _holder(tokens, index - 1), _opening(tokens, index + 2)
+            elif dotted:
+                holder, opening = index - 2, _opening(tokens, index + 1)
+            else:
+                holder, opening = -1, None
+            if token.kind != "name" and not keyed or module.in_statement(index) or index in module.declared:
                 index += 1
                 continue
             following = tokens[index + 1] if index + 1 < len(tokens) else None
-            dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
             if token.value == "Commands" and index + 3 < end and _is(tokens[index + 1], ".") and \
                     _named(tokens[index + 2], "add", "overwrite") and _is(tokens[index + 3], "("):
                 # `Cypress.Commands.add("name", fn)` defines a command: it runs where a spec calls it.
                 index = module.pair[index + 3] + 1
                 continue
-            if dotted and following is not None and _is(following, "(") and token.value not in NAVIGATION \
-                    and index >= 2 and _named(tokens[index - 2], "cy") \
-                    and not (index > 2 and _is(tokens[index - 3], ".", "?.")):
-                self.cypress(module, index, scope, depth)
-            elif dotted and following is not None and _is(following, "(") and token.value not in NAVIGATION \
+            member = dotted or keyed
+            if member and opening is not None and token.value not in NAVIGATION and holder >= 0 \
+                    and _named(tokens[holder], "cy") and not (holder > 0 and _is(tokens[holder - 1], ".", "?.")):
+                self.cypress(module, index, opening, scope, depth)
+            elif member and opening is not None and token.value not in NAVIGATION \
                     and token.value not in CYPRESS_COMMANDS and token.value in project.commands():
                 # `cy.get("body").openSettings()`: a custom command on a subject.
-                self.cypress(module, index, scope, depth)
-            elif dotted and token.value in NAVIGATION and _opening(tokens, index + 1) is not None \
-                    and not self.local(module, index - 2, scope):
-                # `page.goto("/x")`, or `page.goto?.("/x")`.
-                self.navigate(module, _opening(tokens, index + 1), token.line, scope, index)
-            elif not dotted and not (following is not None and _is(following, ":") and
+                self.cypress(module, index, opening, scope, depth)
+            elif member and token.value in NAVIGATION and opening is not None \
+                    and not self.local(module, holder, scope):
+                # `page.goto("/x")`, `page.goto?.("/x")` or `page["goto"]("/x")`.
+                self.navigate(module, opening, token.line, scope, index)
+            elif not member and not (following is not None and _is(following, ":") and
                                      _is(tokens[index - 1], "{", ",")):
                 self.packaged(module, index, scope)
                 self.reference(module, index, scope, depth)
@@ -3483,7 +3517,23 @@ class _Runner:
             else:
                 self.shapes |= value
 
-    def cypress(self, module: Module, index: int, scope: Scope, depth: int) -> None:
+    def computed(self, module: Module, index: int) -> None:
+        """`page[name](...)`, `cy[name]()`, `helpers[name](...)`: a call by a member that is not a
+        plain string, on the page, `cy` or an import, may navigate anywhere."""
+        tokens = module.tokens
+        closed = module.pair.get(index)
+        if closed is None or closed == index + 2 and tokens[index + 1].kind == "string" \
+                or not _member_bracket(tokens, index) or _opening(tokens, closed + 1) is None:
+            return
+        holder = _holder(tokens, index)
+        if holder < 0 or tokens[holder].kind != "name" or (holder > 0 and _is(tokens[holder - 1], ".", "?.")):
+            return
+        name = tokens[holder].value
+        if name == "cy" or name in _page_names(module) or name in module.bindings:
+            self.unresolved.append(f"{module.path}:{tokens[index].line}: a call by a computed member of "
+                                   f"{name} cannot be followed")
+
+    def cypress(self, module: Module, index: int, opening: int, scope: Scope, depth: int) -> None:
         """`cy.name(...)`: Cypress's own commands do not navigate but `visit`; a custom command
         is followed into its definition; any other may navigate anywhere."""
         name = module.tokens[index].value
@@ -3495,17 +3545,23 @@ class _Runner:
                                    "selector cannot follow")
             return
         target, function = command
-        self.call(("function", target, function, self.project.root_scope(target)), module, index + 1, scope, depth)
+        self.call(("function", target, function, self.project.root_scope(target)), module, opening, scope, depth)
 
     def packaged(self, module: Module, index: int, scope: Scope) -> None:
         """A function from a package, given the browser page: the selector cannot read where it
         goes. A test framework's own functions (`expect(page)`) do not navigate."""
         tokens = module.tokens
         name = tokens[index].value
-        opened = index + 1
-        if opened + 2 < len(tokens) and _is(tokens[opened], ".") and tokens[opened + 1].kind == "name":
-            opened += 2
-        if name not in module.bindings or opened >= len(tokens) or not _is(tokens[opened], "("):
+        after = index + 1
+        if after + 1 < len(tokens) and _is(tokens[after], ".", "?.") and tokens[after + 1].kind == "name":
+            after += 2  # `lib.go(page)`
+        else:
+            bracket = after + 1 if after < len(tokens) and _is(tokens[after], "?.") else after
+            if bracket + 2 < len(tokens) and _is(tokens[bracket], "[") and tokens[bracket + 1].kind == "string" \
+                    and _is(tokens[bracket + 2], "]"):
+                after = bracket + 3  # `lib["go"](page)`
+        opened = _opening(tokens, after)
+        if name not in module.bindings or opened is None:
             return
         source = module.bindings[name][0]
         if source.startswith(_FRAMEWORKS) or self.project.resolve(module.path, source) is not False:

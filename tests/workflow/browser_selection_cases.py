@@ -1748,9 +1748,76 @@ def test_a_server_file_the_application_may_load_by_an_unknown_import_keeps_those
     assert not answer["whole"], answer
     assert answer["tests"] == expected
 
-    # Code under the sources that no screen loads runs the whole suite, server path or not.
-    del config["server"]
+    # Outside the sources too: `~/shared/types` names no alias, so the results screen's closure
+    # is open and may load it.
+    config = {**CONFIG, "server": {"paths": ["shared/**"], "command": str(command)}}
     (root / "web/src/pages/Settings.tsx").write_text('export function Component() { return <a href="/profile">x</a>; }\n')
-    assert _select(root, "shared/types.ts", config=config)["whole"]
-    config["server"] = {"paths": ["shared/**"], "command": str(command)}
-    assert _select(root, "shared/types.ts", config=config, base="base-commit")["whole"]
+    (root / "web/src/pages/Results.tsx").write_text(
+        'import {kinds} from "~/shared/types";\nexport function Component() { return <p>{kinds}</p>; }\n')
+    answer = _select(root, "shared/types.ts", config=config, base="base-commit")
+    assert not answer["whole"] and "web/e2e/results.spec.ts" in answer["tests"], answer
+
+
+def test_server_code_under_the_sources_that_no_screen_loads_is_the_command_s_alone(tmp_path: Path) -> None:
+    # `server.paths` says what the server command answers for: code beside the screens that no
+    # screen loads (API handlers) is no cause for the whole suite, as other unloaded code is.
+    root = _app(tmp_path, {"web/src/api/handler.ts": "export const handle = 1;\n",
+                           "web/src/api/schema.sql": "select 1;\n"})
+    command = tmp_path / "server-specs"
+    command.write_text("#!/bin/sh\necho '{\"whole\": false, \"tests\": [\"web/e2e/settings.spec.ts\"]}'\n")
+    command.chmod(0o755)
+    assert _select(root, "web/src/api/handler.ts")["whole"]
+
+    config = {**CONFIG, "server": {"paths": ["web/src/api/**"], "command": str(command)}}
+    for path in ("web/src/api/handler.ts", "web/src/api/schema.sql"):
+        answer = _select(root, path, config=config, base="base-commit")
+        assert answer == {"whole": False, "tests": ["web/e2e/settings.spec.ts"], "total": 5,
+                          "reasons": [f"{path}: server change, by the server command; 1 spec"]}
+
+
+@pytest.mark.parametrize("call", [
+    'cy.mystery?.()', 'cy["mystery"]()', 'cy?.["mystery"]?.()',
+    'cy.openSettings?.()', 'cy["openSettings"]()', 'cy.get("body").openSettings?.()', 'cy.get("body")["openSettings"]()',
+    'cy[name]()', "cy[`visit`]('/settings')",
+])
+def test_a_cypress_command_in_any_call_form_is_followed_or_runs_for_every_change(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/support/commands.ts": 'Cypress.Commands.add("openSettings", () => { cy.visit("/settings"); });\n',
+        "web/e2e/probe.cy.ts": f'const name = String(Date.now());\nit("p", () => {{ cy.visit("/about"); {call}; }});\n'})
+    config = {**CONFIG, "whole": ["web/playwright.config.ts", "web/e2e/support/**"]}
+
+    assert "web/e2e/probe.cy.ts" in _select(root, "web/src/pages/Settings.tsx", config=config)["tests"]
+
+
+@pytest.mark.parametrize("call", [
+    "go?.(page)", "lib.go?.(page)", 'lib["go"](page)', 'lib?.["go"]?.(page)', "lib[name](page)",
+    'page[name]("/settings")', 'page[`goto`]("/settings")', 'helpers[`visit`](page, "/settings")',
+    'helpers[name](page, "/settings")', 'page[name]?.("/settings")',
+])
+def test_a_page_package_or_helper_call_in_any_form_is_followed_or_runs_for_every_change(tmp_path: Path,
+                                                                                       call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n'
+        'import {go} from "@example-app/e2e-kit";\n'
+        'import * as lib from "@example-app/e2e-kit";\n'
+        'import * as helpers from "./helpers";\n\n'
+        'const name = String(Date.now());\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_computed_member_of_a_plain_object_is_no_navigation(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {expect, test} from "@playwright/test";\n\n'
+        'const checks = {title: (value: string) => value.length};\n'
+        'test("home", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        '  const key = "title";\n'
+        '  expect(checks[key]("x")).toBe(1);\n'
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
