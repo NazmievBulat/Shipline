@@ -830,3 +830,55 @@ def test_a_route_table_route_beside_the_router_is_a_start(tmp_path: Path) -> Non
 
     answer = _select(root, "web/src/reports/index.tsx", config=config)
     assert not answer["whole"] and answer["tests"] == [spec], answer
+
+
+@pytest.mark.parametrize("address", ["/profile/", "/profile?x=1#top", "http://example-app.localhost:5173/profile",
+                                     "//example-app.localhost/profile", "/PROFILE", "/profile/../profile"])
+def test_an_address_variant_of_the_profile_still_selects_its_spec(tmp_path: Path, address: str) -> None:
+    root = _app(tmp_path)
+    spec = _spec(root, "variant.spec.ts", f'  await page.goto("{address}");')
+
+    answer = _select(root, "web/src/pages/Profile.tsx")
+    assert answer["whole"] or spec in answer["tests"], answer
+
+
+def test_a_template_link_from_a_screen_reaches_the_route_it_names(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    (root / "web/src/pages/Profile.tsx").write_text(
+        'import {Link} from "react-router-dom";\nexport function Profile({id}: {id: string}) {\n'
+        '  return <Link to={`/results/${id}`}>r</Link>;\n}\n')
+
+    assert "web/e2e/settings.spec.ts" in _select(root, "web/src/pages/Results.tsx")["tests"]
+
+
+def test_a_navigate_call_from_a_screen_reaches_the_route_it_names(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    (root / "web/src/pages/Profile.tsx").write_text(
+        'import {useNavigate} from "react-router-dom";\nexport function Profile() {\n'
+        '  const navigate = useNavigate();\n  return <button onClick={() => navigate("/about")}>a</button>;\n}\n'
+        'export function Leave() {\n  const go = useNavigate();\n  go("/results/1");\n  return null;\n}\n')
+
+    assert "web/e2e/settings.spec.ts" in _select(root, "web/src/pages/Results.tsx")["tests"]
+
+
+def test_a_deleted_module_with_a_base_git_cannot_read_runs_the_whole_suite(tmp_path: Path) -> None:
+    # The base lookup fails halfway (an unknown commit): no narrower answer is proven.
+    root = _app(tmp_path)
+    _repo(root)
+    (root / "web/src/components/Chart.tsx").unlink()
+
+    answer = _select(root, "web/src/components/Chart.tsx", "web/src/pages/Results.tsx",
+                     base="0000000000000000000000000000000000000000")
+    assert answer["whole"] or set(RESULTS) <= set(answer["tests"]), answer
+
+
+def test_a_deleted_module_its_changed_importer_named_at_the_base_is_placed_by_the_importer(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    base = _repo(root)
+    (root / "web/src/components/Chart.tsx").unlink()
+    (root / "web/src/pages/Results.tsx").write_text(
+        'import {useTranslation} from "react-i18next";\n\nexport function Component() {\n'
+        '  const {t} = useTranslation("results");\n  return <section title={t("title")} />;\n}\n')
+
+    answer = _select(root, "web/src/components/Chart.tsx", "web/src/pages/Results.tsx", base=base)
+    assert not answer["whole"] and answer["tests"] == RESULTS, answer
