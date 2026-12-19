@@ -114,9 +114,11 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
   names the file and line of the `goto`;
 - an address that matches no route and no standalone page, or only a catch-all route (`*`,
   or optional segments before one, `/:lang?/*`):
-  the catch-all also takes the addresses of routes Shipline cannot read, such as children
-  the router does not hold inline or a `basename` it cannot read, so a spec for the not-found
-  page runs for every change too;
+  the catch-all also takes the addresses of routes Shipline cannot read, such as a `basename`
+  it cannot read, so a spec for the not-found page runs for every change too. An address under
+  a route that no other route takes (`/dashboard/stats` beside `/dashboard`, whose children
+  the router does not hold inline: `children: dashboardRoutes`) starts on that route, which
+  holds those children;
 - no destination at all, as when a spec navigates only by a runner setting;
 - a Cypress command that is neither Cypress's own nor a custom command defined on the spec
   side;
@@ -135,8 +137,15 @@ each of its parents; a string or template starting with `./` or `../` counts whe
 (`` `contacts/${id}` ``) counts in those places as a string does. The application shell's references count for
 every route, since every screen shows it. And so on, transitively, from each route reached.
 
-- An address matches every route it can stand for. A catch-all route (`*`) stands only for an
-  address no other route takes, such as a link to a route the router lacks.
+- An address matches every route it can stand for. One no route takes reaches each route
+  whose address leads it (`/dashboard/stats` reaches `/dashboard`, which may hold unread
+  children), and a catch-all route (`*`) stands only for an address no other route takes,
+  such as a link to a route the router lacks.
+- A link written as a hash address (`href="#/settings"`, for a hash router) is a link to its
+  path.
+- A member of a path object or menu that holds a spread (`{...base, home: () => "/"}`,
+  `[...common, {to: "/about"}]`) is read through the spread; a member Shipline cannot read
+  stands for every address the object holds.
 - The shell holds the modules it imports, a route's entry included when a shell module other
   than the router imports it (a bar rendering a screen or two): a change there selects every
   spec of the application. The imports of entries by the router, and by the modules the router
@@ -174,8 +183,8 @@ load it:
 - A text file matching `texts.files` selects the specs that load a module using its namespace,
   or a namespace whose texts nest its own (`"Welcome to $t(common:app)"`), even when one global
   module imports every text file. When the application names a `fallbackNS`, a module using any
-  namespace counts. A namespace no module uses runs the
-  whole suite.
+  namespace counts. A spec whose closure is open (an import Shipline cannot place) is selected
+  too, as it is for a changed module. A namespace no module uses runs the whole suite.
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that
   imports it selects itself; a module gathering the files of several namespaces does not count.
@@ -244,8 +253,9 @@ are addresses read from data files, nor navigation inside `page.evaluate(...)`. 
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. Relative links are read
 only in the places named above. A router whose routes are built by a function or spread from
-another module is read in part: the routes it cannot read are left to the shell, and a spec
-that opens one (whether it matches no route or only the catch-all) runs for every change.
+another module is read in part: the routes it cannot read are left to the route that holds
+them, or else to the catch-all, and a spec that opens an address only the catch-all matches
+runs for every change.
 Text calls are found by name only, on their own or on an object (`i18n.getFixedT("en",
 "results")`, whose language comes first); a `t` passed in props or by a higher-order
 component (`withTranslation("results")`, unless listed in `calls`) names no namespace. Check a selection over

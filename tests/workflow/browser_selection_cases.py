@@ -761,7 +761,7 @@ _ADMIN = {
     'export const router = createBrowserRouter([{path: "/", element: <Home />},\n'
     '  {path: "/admin/users", element: <Users />}, {path: "*", element: <NotFound />}], {basename: BASE});\n',
 ], ids=["unread-children", "constant-basename"])
-def test_an_address_only_a_catch_all_matches_makes_its_spec_run_for_every_change(
+def test_an_address_only_a_catch_all_or_a_parent_route_matches_still_runs_its_spec(
     tmp_path: Path, router: str
 ) -> None:
     files = {**_ADMIN, "web/src/router.tsx": router}
@@ -772,8 +772,12 @@ def test_an_address_only_a_catch_all_matches_makes_its_spec_run_for_every_change
 
     answer = _select(root, "web/src/admin/Users.tsx")
     assert "web/e2e/admin.spec.ts" in answer["tests"], answer
-    assert "web/e2e/admin.spec.ts: /app/admin/users matches only a catch-all route; " \
-           "web/e2e/admin.spec.ts runs for every change" in answer["reasons"]
+    if "admin/routes" in router:
+        # The route that holds the unread children renders the address under its own.
+        assert "web/src/admin/Users.tsx: held by route /app/admin; 1 spec" in answer["reasons"]
+    else:
+        assert "web/e2e/admin.spec.ts: /app/admin/users matches only a catch-all route; " \
+               "web/e2e/admin.spec.ts runs for every change" in answer["reasons"]
 
 
 def test_a_route_entry_a_shell_module_imports_is_in_the_shell(tmp_path: Path) -> None:
@@ -1307,3 +1311,79 @@ def test_an_overwritten_visit_makes_every_spec_run_for_every_change(tmp_path: Pa
     answer = _select(root, "web/src/pages/Profile.tsx")
     assert answer["tests"] == SPECS
     assert any("cy.visit is overwritten" in reason for reason in answer["reasons"])
+
+
+def test_a_link_into_child_routes_kept_in_another_module_reaches_their_parent_route(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text()
+    router = router.replace('import {About} from "./pages/About";',
+                            'import {About} from "./pages/About";\nimport {Dash} from "./pages/Dash";\n'
+                            'import {dashboardRoutes} from "./dashboard/routes";')
+    router = router.replace('{path: "/about", element: <About />},',
+                            '{path: "/about", element: <About />},\n'
+                            '  {path: "/dashboard", element: <Dash />, children: dashboardRoutes},')
+    root = _app(tmp_path, {
+        "web/src/router.tsx": router,
+        "web/src/pages/Dash.tsx": 'import {Outlet} from "react-router-dom";\nexport function Dash() { return <Outlet />; }\n',
+        "web/src/dashboard/routes.tsx": 'import {Stats} from "./Stats";\n'
+                                        'export const dashboardRoutes = [{path: "stats", element: <Stats />}];\n',
+        "web/src/dashboard/Stats.tsx": "export function Stats() { return <p>stats</p>; }\n",
+        # Every screen's bar links to /about, and About links into the dashboard's children.
+        "web/src/pages/About.tsx": 'import {Link} from "react-router-dom";\n'
+                                   'export function About() {\n  return <Link to="/dashboard/stats">Stats</Link>;\n}\n',
+    })
+    assert '{path: "/dashboard"' in router
+
+    assert _picked(root, "web/src/dashboard/Stats.tsx") == APPLICATION
+
+
+@pytest.mark.parametrize("extra", [
+    {"web/src/paths.ts": 'const base = {settings: () => "/settings"};\n\nexport const paths = {\n  ...base,\n'
+                         '  home: () => "/",\n  results: (id: string) => `/results/${id}`,\n};\n',
+     "web/src/pages/About.tsx": 'import {Link} from "react-router-dom";\nimport {paths} from "../paths";\n'
+                                'export function About() {\n  return <Link to={paths.settings()}>Settings</Link>;\n}\n'},
+    {"web/src/menu.ts": 'const common = [{to: "/settings"}];\nexport const menu = [...common, {to: "/about"}];\n',
+     "web/src/pages/About.tsx": 'import {Link} from "react-router-dom";\nimport {menu} from "../menu";\n'
+                                'export function About() {\n'
+                                '  return <>{menu.map((item) => <Link to={item.to}>x</Link>)}</>;\n}\n'},
+], ids=["object", "array"])
+def test_a_spread_into_a_path_object_or_menu_keeps_its_links(tmp_path: Path, extra: dict[str, str]) -> None:
+    root = _app(tmp_path, extra)
+
+    assert _picked(root, "web/src/pages/Settings.tsx") == APPLICATION
+
+
+def test_a_namespace_used_behind_an_unknown_import_selects_the_open_closures(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/pages/About.tsx": 'import {Widget} from "@/widgets/Widget";\n'
+                                   'export function About() {\n  return <Widget />;\n}\n',
+        "web/src/widgets/Widget.tsx": 'import {useTranslation} from "react-i18next";\nexport function Widget() {\n'
+                                      '  const {t} = useTranslation("widget");\n  return <p>{t("hello")}</p>;\n}\n',
+        "web/src/locales/en/widget.json": '{"hello": "Hello"}\n',
+    })
+
+    assert _picked(root, "web/src/widgets/Widget.tsx") == APPLICATION
+    assert _picked(root, "web/src/locales/en/widget.json") == APPLICATION
+
+
+def test_a_link_written_as_a_hash_address_reaches_its_route(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace("createBrowserRouter", "createHashRouter")
+    root = _app(tmp_path, {
+        "web/src/router.tsx": router,
+        "web/src/pages/About.tsx": 'export function About() {\n  return <a href="#/settings">Settings</a>;\n}\n',
+    })
+    assert "createHashRouter" in router
+
+    assert _picked(root, "web/src/pages/Settings.tsx") == APPLICATION
+
+
+def test_a_large_constant_object_is_read_in_linear_time(tmp_path: Path) -> None:
+    entries = "".join(f'  c{index}: "Country number {index}",\n' for index in range(4000))
+    root = _app(tmp_path, {
+        "web/src/countries.ts": "export const countries = {\n" + entries + "};\n",
+        "web/src/pages/About.tsx": 'import {countries} from "../countries";\n'
+                                   'export function About() {\n  return <p>{countries.c1}</p>;\n}\n',
+    })
+
+    started = time.monotonic()
+    _select(root, "web/src/pages/Profile.tsx")
+    assert time.monotonic() - started < 5

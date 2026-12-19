@@ -1070,7 +1070,8 @@ def address_like(shape: Shape, *, origin: bool = False) -> bool:
     text = _text(shape)
     if origin and re.match(r"https?://", text):
         return True
-    return (text.startswith("/") and not text.startswith("//")) or text.startswith("\0/")
+    # `#/settings` and `#!/settings`: a hash router's address, written as a link.
+    return (text.startswith("/") and not text.startswith("//")) or text.startswith(("\0/", "#/", "#!/"))
 
 
 def _segments(text: str) -> list[str]:
@@ -1088,8 +1089,9 @@ def addresses(shape: Shape) -> list[list[str]]:
         if mark in text:
             text = text[:text.index(mark)]
     if fragment:
-        # A hash router reads its address from the fragment; the path stands too.
-        return [*addresses((text or "/",)), _segments(fragment.group(1))]
+        # A hash router reads its address from the fragment; the path stands too, unless the
+        # link is the fragment alone, which keeps the page's path.
+        return [*(addresses((text,)) if text else []), _segments(fragment.group(1))]
     if text.startswith("\0") and not origin:
         # A leading part may be an origin or one segment.
         rest = text[1:]
@@ -1313,7 +1315,13 @@ def matching(shape: Shape, patterns: list[Pattern]) -> list[Pattern]:
     found = list(dict.fromkeys(found))
     # A catch-all route stands for an address only when no other route does.
     specific = [item for item in found if not item.catch_all]
-    return specific or found
+    if specific:
+        return specific
+    # A route whose children the router does not show (`children: dashboardRoutes`, kept in
+    # another module) renders the addresses under its own: `/dashboard/stats` is `/dashboard`'s.
+    parents = [item for item in patterns if not item.catch_all and item.parts for path in addresses(shape)
+               if any(_matches(path[:length], item.parts) for length in range(1, len(path)))]
+    return list(dict.fromkeys(parents)) + found
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1424,6 +1432,8 @@ class Project:
         self.depends: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {}
         self.references: dict[str, frozenset] = {}
         self.addressed: dict[tuple, frozenset] = {}
+        # Each object literal's members, read once: a lookup of each member would read them again.
+        self.entries: dict[tuple[int, tuple[int, int]], tuple[Module, list]] = {}
         self.aliases = sorted((config.get("aliases") or {}).items(), key=lambda item: -len(item[0]))
         self._folders: set[str] | None = None
         self._workspaces: list[tuple[str, str]] | None = None
@@ -1976,6 +1986,9 @@ class Project:
     def _entries(self, module: Module, span: tuple[int, int]) -> list[tuple[str, str, int, int]]:
         """The members of an object literal or enum: (kind, name, start, end) of each, the kind
         being value, method, short (`{name}`), bare (an enum member without a value) or spread."""
+        known = self.entries.get((id(module), span))
+        if known is not None and known[0] is module:
+            return known[1]
         entries = []
         tokens = module.tokens
         for start, end in module.arguments(span[0]):
@@ -1996,6 +2009,7 @@ class Project:
                     entries.append(("short", token.value, index, end))
                 else:
                     entries.append(("bare", token.value, index, end))
+        self.entries[(id(module), span)] = (module, entries)
         return entries
 
     def member(self, found: tuple | None, name: str, depth: int) -> tuple | None:
@@ -2007,7 +2021,15 @@ class Project:
             # The last member of a name wins, as it does in an object literal.
             for entry, key, start, end in reversed(self._entries(module, span)):
                 if entry == "spread":
-                    return None
+                    # `{...base, home}`: the member is the spread's when it holds one, else an
+                    # earlier entry's; a spread that cannot be read leaves the member unknown.
+                    source = self.normal(module, start, end, scope, depth + 1)
+                    if source is None or source[0] not in ("object", "enum"):
+                        return None
+                    keys = {item[1] for item in self._entries(source[1], source[2])}
+                    if name in keys or any(item[0] == "spread" for item in self._entries(source[1], source[2])):
+                        return self.member(source, name, depth + 1)
+                    continue
                 if key != name:
                     continue
                 if entry == "value":
@@ -2170,11 +2192,15 @@ class Project:
         if kind == "function":
             result |= self.returns(found[1], found[2], None, found[3], 0) or frozenset()
         elif kind in ("object", "enum"):
-            for entry, name, _, _ in self._entries(found[1], found[2]):
-                if entry != "spread":
+            for entry, name, start, end in self._entries(found[1], found[2]):
+                if entry == "spread":
+                    result |= self.addressed_by(self.normal(found[1], start, end, found[3], 0), depth + 1)
+                else:
                     result |= self.addressed_by(self.member(found, name, 0), depth + 1)
         elif kind == "array":
             for start, end in found[1].arguments(found[2][0]):
+                if start < end and _is(found[1].tokens[start], "..."):
+                    start += 1  # `[...common, {to: "/about"}]`: the spread's members are the array's.
                 result |= self.addressed_by(self.normal(found[1], start, end, found[3], 0), depth + 1)
         else:
             result |= self.realize(found, 0) or frozenset()
@@ -2328,7 +2354,9 @@ class Project:
                 thing = self.thing(module, token.value, scope, 0)
                 if thing is not None and thing[0] in ("object", "enum", "namespace") and \
                         index + 2 < len(tokens) and _is(tokens[index + 1], ".", "?.") and tokens[index + 2].kind == "name":
-                    thing = self.member(thing, tokens[index + 2].value, 0)
+                    # A member that cannot be read stands for every address its object holds.
+                    thing = self.member(thing, tokens[index + 2].value, 0) or (
+                        thing if thing[0] != "namespace" else None)
                 found |= self.addressed_by(thing)
             index += 1
         return found
@@ -3158,10 +3186,15 @@ class Selector:
         if not users and not importers:
             return None, f"{path}: no module uses the namespace {namespace}"
         picks = {spec for spec in self.specs if self.reach(spec).held & users} | importers
+        # A user module may be loaded where an import is unknown, as a changed module may.
+        unknown = {spec for spec in self.specs if users and self.reach(spec).unknown} - picks
+        picks |= unknown
         count = len(users)
         reason = f"namespace {namespace}, used by {count} module" + ("" if count == 1 else "s")
         if importers:
             reason += ", and imported by specs"
+        if unknown:
+            reason += f", and may be used where an import is unknown ({self.reach(min(unknown)).unknown[0]})"
         return picks, reason
 
     def _server(self, paths: list[str]) -> tuple[set[str] | None, str]:
