@@ -110,6 +110,13 @@ jobs:
             # tests/workflow/test_decisions.py: 63.50s
             # tests/workflow/test_flow_page.py: 31.79s
             # tests/workflow/test_load_trial.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_eight.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_five.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_five_b.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_nine.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_seven.py: not yet measured
+            # tests/workflow/test_machine_admission_breaker_round_six.py: not yet measured
             # tests/workflow/test_several_repositories.py: not yet measured
             # tests/workflow/test_tick_waits.py: 2358.78s
             # tests/workflow/test_tmp_slots.py: 20.26s
@@ -127,6 +134,13 @@ jobs:
               tests/workflow/test_decisions.py
               tests/workflow/test_flow_page.py
               tests/workflow/test_load_trial.py
+              tests/workflow/test_machine_admission_breaker.py
+              tests/workflow/test_machine_admission_breaker_round_eight.py
+              tests/workflow/test_machine_admission_breaker_round_five.py
+              tests/workflow/test_machine_admission_breaker_round_five_b.py
+              tests/workflow/test_machine_admission_breaker_round_nine.py
+              tests/workflow/test_machine_admission_breaker_round_seven.py
+              tests/workflow/test_machine_admission_breaker_round_six.py
               tests/workflow/test_several_repositories.py
               tests/workflow/test_tick_waits.py
               tests/workflow/test_tmp_slots.py

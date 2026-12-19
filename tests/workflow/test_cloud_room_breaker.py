@@ -162,13 +162,13 @@ def test_auto_never_routes_screen_work_to_codex(kind: str) -> None:
 def test_auto_keeps_codex_within_codex_workers_across_ticks(workflow: Workflow) -> None:
     """The PR tests only `codex_workers: 0`; here one Codex worker runs and the limit is 1."""
     workflow.add_pull_request(7)
-    first = workflow.run_script("tick", env=_auto(workflow, codex_workers=1))
+    first = workflow.run_script("tick", env=_auto(workflow, codex_workers=1, codex_review_reserve=0))
     assert first.returncode == 0, first.stderr
     assert workflow.is_running("codex-7")
 
     workflow.add_pull_request(9)
     second = workflow.run_script(
-        "tick", env=_auto(workflow, _NOW + 600, codex_workers=1)
+        "tick", env=_auto(workflow, _NOW + 600, codex_workers=1, codex_review_reserve=0)
     )
 
     assert second.returncode == 0, second.stderr
@@ -643,7 +643,7 @@ def test_another_installations_codex_workers_are_not_counted(
         workflow.running(f"exampleapp-ticket-{number}")
     workflow.add_pull_request(7)
 
-    done = workflow.run_script("tick", env=_auto(workflow, codex_workers=1))
+    done = workflow.run_script("tick", env=_auto(workflow, codex_workers=1, codex_review_reserve=0))
 
     assert done.returncode == 0, done.stderr
     assert workflow.is_running("codex-7")
@@ -654,13 +654,13 @@ def test_a_prefixed_installation_counts_its_own_codex_workers(
 ) -> None:
     workflow.prefixed("exampleapp")
     workflow.add_pull_request(7)
-    first = workflow.run_script("tick", env=_auto(workflow, codex_workers=1))
+    first = workflow.run_script("tick", env=_auto(workflow, codex_workers=1, codex_review_reserve=0))
     assert first.returncode == 0, first.stderr
     assert workflow.is_running("exampleapp-codex-7"), workflow.calls("tmux")
 
     workflow.add_pull_request(9)
     second = workflow.run_script(
-        "tick", env=_auto(workflow, _NOW + 600, codex_workers=1)
+        "tick", env=_auto(workflow, _NOW + 600, codex_workers=1, codex_review_reserve=0)
     )
 
     assert second.returncode == 0, second.stderr

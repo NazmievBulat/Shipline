@@ -1637,3 +1637,60 @@ def test_failed_requested_panel_retries_its_failed_reviewer_when_requested_again
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(workflow.calls("tmux codex-7 send-keys -t =codex-7: -l Workflow update:")) == 3
     assert (workflow.state / "claude-runs").read_text().splitlines() == ["run", "run"]
+
+
+@pytest.mark.parametrize("usual", ["absent", "current", "obsolete"])
+def test_reviewer_program_preview_keeps_records_unchanged(
+    workflow: Workflow, usual: str
+) -> None:
+    head, main = _codex_conflict(workflow)
+    folder = _folder(workflow)
+    record = folder / "review-7.conflict-reviewer"
+    record.write_text('{"program": "claude"}\n')
+    usual_record = folder / "review-7.usual-reviewer"
+    if usual != "absent":
+        usual_record.write_text((head if usual == "current" else main) + "\n")
+    before = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(folder), "7")
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert preview.stdout.strip() == ("claude" if usual == "current" else "codex")
+    assert {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()} == before
+    _reviewer(workflow)
+    assert record.exists() == (usual != "current")
+    assert usual_record.exists() == (usual == "current")
+
+
+def test_reviewer_program_preview_leaves_git_objects_untouched(workflow: Workflow) -> None:
+    _codex_conflict(workflow)
+    objects = workflow.repo / ".git/objects"
+    before = sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file())
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert preview.stdout.strip() == "codex"
+    assert sorted(path.relative_to(objects) for path in objects.rglob("*") if path.is_file()) == before
+
+
+@pytest.mark.parametrize("command_kind", ["driver", "filter"])
+def test_reviewer_program_preview_does_not_run_external_merge_drivers(
+    workflow: Workflow, command_kind: str,
+) -> None:
+    _codex_conflict(workflow)
+    if command_kind == "driver":
+        workflow.git("config", "merge.default", "probe")
+        workflow.git("config", "merge.probe.driver", "touch preview-driver-ran; exit 1")
+    else:
+        attributes = workflow.root / "attributes"
+        attributes.write_text("* filter=probe\n")
+        workflow.git("config", "core.attributesfile", str(attributes))
+        workflow.git("config", "merge.renormalize", "true")
+        workflow.git("config", "filter.probe.clean", "touch preview-driver-ran; cat")
+
+    preview = workflow.run_python("conflict_review.py", "preview-program", str(_folder(workflow)), "7")
+
+    assert preview.returncode == 0, preview.stderr
+    assert preview.stdout.strip() == "claude"
+    assert not list(workflow.repo.rglob("preview-driver-ran"))

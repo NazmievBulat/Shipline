@@ -80,6 +80,8 @@ def scope_words(name: str, unit: str, memory: str = "8G", swap: str = "4G") -> l
         "OOMPolicy=continue",
         "-p",
         "Delegate=yes",
+        "-p",
+        "CPUQuota=400%",
         "--",
         "bash",
         "-c",
@@ -102,13 +104,13 @@ def in_scope(
     assert arguments[start - len(PANE_WORDS) : start] == PANE_WORDS
     words = scope_words(machine or name, arguments[start + 5], memory, swap)
     assert arguments[start : start + len(words)] == words
-    check = arguments[start + len(words) : start + len(words) + 6]
+    check = arguments[start + len(words) : start + len(words) + 7]
     # The script `session` holds as IN_SCOPE: it reads the group the scope's process is in.
     assert check[0].startswith('group=$2$(sed -n "s/^0:://p" /proc/self/cgroup); '), check
     assert check[1] == "bash"
     assert check[2].endswith(f"/{name}.limits"), check
     assert check[3].endswith("/cgroup"), check
-    assert check[4:] == [str(limit_bytes(memory)), str(limit_bytes(swap))]
+    assert check[4:] == [str(limit_bytes(memory)), str(limit_bytes(swap)), "400"]
     return arguments[: start - len(PANE_WORDS)] + arguments[start + len(words) + len(check) :]
 
 
@@ -568,6 +570,7 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do
   case $1 in
     MemoryMax=*) numfmt --from=iec "${1#*=}" > "$group/memory.max" ;;
     MemorySwapMax=*) numfmt --from=iec "${1#*=}" > "$group/memory.swap.max" ;;
+    CPUQuota=*) percent=${1#*=}; echo "$(( ${percent%?} * 1000 )) 100000" > "$group/cpu.max" ;;
   esac
   shift
 done
