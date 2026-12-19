@@ -113,6 +113,8 @@ _ENTRIES = {"index", "jest-preset"}
 # A file named by a runner config that is a runner config too, such as a shared base config,
 # a preset or a workspace file: the names it gives count as well.
 _CHAIN = re.compile(r".*(?:config|preset|base|workspace|jest|vitest|playwright|cypress|mocha|karma|wdio).*")
+# A relative module a runner config imports or requires, such as shared options.
+_RELATIVE = re.compile(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`](\.{1,2}(?:/[^"'`]*)?)["'`]""")
 # The runner's own folder, named alone, as in `setupFiles: ["<rootDir>"]`.
 _OWN_FOLDER = re.compile(r"""(?:<rootDir>|(?<![\w.-])\.)/?["'`]""")
 
@@ -190,7 +192,8 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
     its file name, without its extension or with another script extension; a folder's `index`
     script or Jest preset by the folder's name; a package's entry by its folder's name or its
     package name; and the runner's own folder named alone. A runner config such a file names,
-    such as a shared base config, names more in turn. They run before the tests as the config
+    such as a shared base config, names more in turn, and so does a module such a config
+    imports by a relative path, such as shared options. They run before the tests as the config
     does. Tests and specs it names, such as by a `testMatch`, are left out."""
     whole = config.get("whole", [])
     if not whole:
@@ -226,8 +229,12 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
             folder = PurePosixPath(path).parent
             named |= packages.get(folder.as_posix(), set()) | index.entries.get(folder.as_posix(), set())
         found |= named
-        for chained in sorted(named - read):
-            if _CHAIN.fullmatch(PurePosixPath(chained).name.lower()):
+        # The names a config gives may sit in a module it imports, in any number of steps.
+        imported = set().union(*(index.resolve(os.path.normpath((PurePosixPath(path).parent / spec).as_posix()))
+                                 for spec in _RELATIVE.findall(text)))
+        found |= imported
+        for chained in sorted((named | imported) - read):
+            if chained in imported or _CHAIN.fullmatch(PurePosixPath(chained).name.lower()):
                 read.add(chained)
                 pending.append(chained)
     return frozenset(path for path in found if not looks_like_test(path, config))

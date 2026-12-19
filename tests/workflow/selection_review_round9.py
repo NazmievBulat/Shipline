@@ -199,6 +199,16 @@ LAYOUTS = {
     "package-main-outside": {"web/vitest.config.ts": 'export default {test: {setupFiles: ["./test/kit"]}};\n',
                              "web/test/kit/package.json": '{"main": "../shared/boot.ts"}\n',
                              "web/test/shared/boot.ts": _setup("web/test/shared/boot.ts")},
+    "imported-options": {"web/vitest.config.ts": 'import {options} from "./shared-options";\n'
+                                                 'export default {test: options};\n',
+                         "web/shared-options.ts": 'export const options = {setupFiles: ["./test/setup.ts"]};\n',
+                         "web/test/setup.ts": _setup("web/test/setup.ts")},
+    "imported-twice": {"web/vitest.config.ts": 'import {options} from "./vitest.shared";\n'
+                                               'export default {test: options};\n',
+                       "web/vitest.shared.ts": 'import {files} from "./test-files";\n'
+                                               'export const options = {setupFiles: files};\n',
+                       "web/test-files.ts": 'export const files = ["./test/setup.ts"];\n',
+                       "web/test/setup.ts": _setup("web/test/setup.ts")},
     "own-folder": {"web/jest.config.ts": 'export default {setupFiles: ["<rootDir>"]};\n',
                    "web/index.ts": _setup("web/index.ts")},
 }

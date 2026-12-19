@@ -71,7 +71,8 @@ as the `setupFiles` of a test config, other than a test or spec: by its file nam
 extension or with another script extension (`./test/setup.js` for `setup.ts`), by its folder
 for the folder's `index` script or Jest preset, by a package's folder or package name for the
 entry its `package.json` names, or as the runner's own folder (`<rootDir>`). A runner config
-such a file names, such as a shared base config or a preset, names more in turn. Such a name may
+such a file names, such as a shared base config or a preset, names more in turn, and so does a
+module such a config imports by a relative path, such as shared options. Such a name may
 also match an unrelated script of the same name, which then counts as setup too: a wider run,
 never a narrower one. If one cannot be read, the selection
 runs whole. A package manifest or lockfile
