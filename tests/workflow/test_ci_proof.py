@@ -1699,8 +1699,9 @@ def test_selection_requires_a_compiler_outside_the_target_checkout(selection_rep
 from workflow import (  # noqa: E402
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
     selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
-    selection_break_134_round6b, selection_break_134_round7, selection_properties, selection_review,
-    selection_review_round6, selection_review_round7, selection_review_round8)
+    selection_break_134_round6b, selection_break_134_round7, selection_break_134_round8,
+    selection_properties, selection_review, selection_review_round6, selection_review_round7,
+    selection_review_round8, selection_review_round9)
 
 go_repo = selection_break_134.go_repo
 reader_answers = selection_properties.reader_answers
@@ -1709,8 +1710,9 @@ source_answers = selection_review_round6.source_answers
 for _module in (
         selection_break_134, selection_break_134_round2, selection_break_134_round3,
         selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
-        selection_break_134_round6b, selection_break_134_round7, selection_properties, selection_review,
-        selection_review_round6, selection_review_round7, selection_review_round8):
+        selection_break_134_round6b, selection_break_134_round7, selection_break_134_round8,
+        selection_properties, selection_review, selection_review_round6, selection_review_round7,
+        selection_review_round8, selection_review_round9):
     for _name, _value in vars(_module).items():
         if _name.startswith("test_"):
             globals()[_name if _name not in globals() else f"{_name}_{_module.__name__.rsplit('.', 1)[1]}"] = _value

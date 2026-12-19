@@ -300,8 +300,8 @@ def _package_note(**extra) -> dict:
 def test_a_note_naming_only_a_package_is_never_earlier(tmp_path: Path) -> None:
     """A Go note without the test's name (none, empty, null, or only another key) is the same
     note for every failure in its package, so it never matches the parent's, in one or two
-    attempts: the merge's failure is its own, a miss. With the test's name, or at its test
-    file, the same note is `EARLIER`, and another name or file is not."""
+    attempts: the merge's failure is its own, a miss, at its test file too. With the test's
+    name the same note is `EARLIER`, and another name is not."""
     made, commits = _history(tmp_path)
     named = _package_note(name="TestV")
     at_file = {**_package_note(), "path": "server/leaf/leaf_test.go", "start_line": 3, "end_line": 3}
@@ -311,7 +311,7 @@ def test_a_note_naming_only_a_package_is_never_earlier(tmp_path: Path) -> None:
              ("other-key", _package_note(attempt=1), _package_note(attempt=1), False),
              ("named", named, named, True),
              ("another-name", named, _package_note(name="TestW"), False),
-             ("at-file", at_file, at_file, True),
+             ("at-file", at_file, at_file, False),
              ("another-file", at_file, {**at_file, "path": "server/leaf/extra_test.go"}, False)]
     cases, expected = [], []
     for label, before, after, earlier in pairs:
@@ -387,12 +387,13 @@ def test_a_whole_file_naming_its_setup_keeps_the_rest_narrow(tmp_path: Path, pla
 @pytest.mark.parametrize("extra, path, matches", [
     ({}, ".github", False), ({}, None, False), ({"name": ""}, ".github", False),
     ({"name": None}, ".github", False), ({"name": 3}, ".github", False), ({"attempt": 1}, ".github", False),
-    ({"name": "lists items"}, ".github", True), ({}, "web/specs/a.spec.ts", True),
+    ({"name": "lists items"}, ".github", True), ({}, "web/specs/a.spec.ts", False),
+    ({"name": ""}, "web/specs/a.spec.ts", False), ({"name": "lists items"}, "web/specs/a.spec.ts", True),
 ])
 def test_a_selector_note_matches_itself_only_when_it_names_a_case(
         selector: str, test: str, extra: dict, path: str | None, matches: bool) -> None:
     """For every selector: the same `Shipline failing test` note read twice is one failure only
-    when it names the failing test, or sits at a file."""
+    when it names the failing test, wherever it sits."""
     note = {"path": path, "annotation_level": "failure", "title": "Shipline failing test",
             "message": json.dumps({"selector": selector, "test": test, **extra})}
     done = subprocess.run([sys.executable, "-B", "-c", textwrap.dedent(_EVIDENCE), str(SCRIPTS), json.dumps(note)],

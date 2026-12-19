@@ -344,7 +344,7 @@ spec or a package's Go test file identifies the test. CI can alternatively add a
 titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts","name":"lists items"}`. For Go use the
 same package argument returned in `tests`. Put the failing test's name in `name`: a note
-without one, at no file, is the same for every failure of its package or spec, so it never
+without one, at no file or at its test file, is the same for every failure of its package or spec, so it never
 counts as a failure main's parent already showed. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts

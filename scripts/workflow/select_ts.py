@@ -111,10 +111,30 @@ def whole_scripts(config: dict, files: set[str]) -> frozenset[str]:
 _TOKEN = re.compile(rb"[\w.-]+")
 
 
+def _words(text: bytes) -> set[bytes]:
+    """The names a text gives, each also without a script extension: a runner resolves
+    `./test/setup.js` to `setup.ts` and `./test/setup` to `setup.ts` or `setup/index.ts`."""
+    words = set(_TOKEN.findall(text))
+    return words | {word.rsplit(b".", 1)[0] for word in words
+                    if _SCRIPT.fullmatch(word.decode(errors="replace").lower())}
+
+
+def _read(root: Path, path: str) -> bytes | None:
+    location = inside(root, path)
+    if location.is_dir():
+        return None
+    try:
+        return location.read_bytes()
+    except OSError:
+        raise Unavailable("a ts.whole file could not be read") from None
+
+
 def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]) -> frozenset[str]:
-    """The scripts a `ts.whole` file names by their file name, with or without its extension,
-    such as a test config's `setupFiles` or Cypress's `supportFile`, wherever they are. They run before the tests as
-    the config does. Tests and specs it names, such as by a `testMatch`, are left out."""
+    """The scripts a `ts.whole` file names as a runner resolves a name, such as a test
+    config's `setupFiles` or Cypress's `supportFile`, wherever they are: by the script's file
+    name, with or without its extension, or by its folder's name for the folder's `index`
+    script or the script its `package.json` names. They run before the tests as the config
+    does. Tests and specs it names, such as by a `testMatch`, are left out."""
     whole = config.get("whole", [])
     if not whole:
         return frozenset()
@@ -122,22 +142,27 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
     for path in files:
         name = PurePosixPath(path).name
         if _SCRIPT.fullmatch(name.lower()) and not _MARKED.fullmatch(name.lower()) and path not in specs:
-            # A runner resolves a name without its extension too, as in `./test/setup`.
-            for word in {name, PurePosixPath(name).stem}:
+            stem = PurePosixPath(name).stem
+            words = {name, stem}
+            # A folder resolves to its `index` script.
+            if stem.lower() == "index" and (folder := PurePosixPath(path).parent.name):
+                words.add(folder)
+            for word in words:
                 scripts.setdefault(word.encode(), set()).add(path)
+    # A folder with a `package.json` resolves to the script its `main` or `exports` names.
+    packages = {PurePosixPath(path).parent: path for path in files
+                if PurePosixPath(path).name == "package.json" and PurePosixPath(path).parent.name}
     found = set()
     for path in sorted(files):
-        if not matches(path, whole):
+        if not matches(path, whole) or (text := _read(root, path)) is None:
             continue
-        location = inside(root, path)
-        if location.is_dir():
-            continue
-        try:
-            words = set(_TOKEN.findall(location.read_bytes()))
-        except OSError:
-            raise Unavailable("a ts.whole file could not be read") from None
+        words = _words(text)
         for word in words & scripts.keys():
             found |= scripts[word]
+        for folder, manifest in packages.items():
+            if folder.name.encode() in words and (named := _read(root, manifest)) is not None:
+                found |= {script for word in _words(named) & scripts.keys() for script in scripts[word]
+                          if PurePosixPath(script).is_relative_to(folder)}
     return frozenset(path for path in found if not looks_like_test(path, config))
 
 
