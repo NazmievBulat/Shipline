@@ -1949,3 +1949,16 @@ def test_a_cypress_spy_on_a_history_push_is_no_navigation(tmp_path: Path) -> Non
     answer = _select(root, "web/src/pages/Settings.tsx")
 
     assert not answer["whole"] and "web/e2e/probe.cy.ts" not in answer["tests"], answer
+
+
+def test_a_computed_call_on_a_local_name_for_the_page_runs_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        '  const p = page;\n'
+        '  const how = String(Date.now());\n'
+        '  await p[how]("/settings");\n'
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")

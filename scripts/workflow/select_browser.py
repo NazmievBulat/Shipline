@@ -3646,11 +3646,24 @@ class _Runner:
         member = holder > 0 and _is(tokens[holder - 1], ".", "?.")
         project = self.project
         if name in ("cy", "page") or name in _page_names(module) or not member and (
-                name in module.bindings
-                or (project.find(module, name, project.scope_at(module, holder, scope)) or ("",))[0]
-                in ("unknown", "expr")):
+                name in module.bindings or self.unplaced(module, holder, scope)):
             self.unresolved.append(f"{module.path}:{tokens[index].line}: a call by a computed member of "
                                    f"{name} cannot be followed")
+
+    def unplaced(self, module: Module, index: int, scope: Scope) -> bool:
+        """Whether the name at `index` is a parameter or a local value the reader cannot place
+        (`p` in `run(p, how)`, or `const p = page`), which may hold the page; a local object,
+        class or function (`checks` in `checks[key](x)`) does not."""
+        project = self.project
+        found = project.find(module, module.tokens[index].value, project.scope_at(module, index, scope))
+        if found is None:
+            return False
+        if found[0] in ("unknown", "expr"):
+            return True
+        if found[0] != "decl":
+            return False
+        thing = project.declared(found[1], found[2], found[3], 0)
+        return thing is None or thing[0] in ("expr", "unknown")
 
     def cypress(self, module: Module, index: int, opening: int, scope: Scope, depth: int) -> None:
         """`cy.name(...)`: Cypress's own commands do not navigate but `visit`; a custom command

@@ -130,8 +130,9 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
 - a function from a package, other than the test runner's own, given the page
   (`signIn(page)` from a package of helpers);
 - a call by a member that is not a plain string, on the page, `cy`, an import or a
-  parameter (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`,
-  `p[how](url)` in a helper), or on a member named `page` or used as a page
+  parameter or a local name whose value cannot be read (`page[method]("/x")`,
+  `` cy[`visit`]("/x") ``, `helpers[name](page)`, `p[how](url)` in a helper or after
+  `const p = page`), or on a member named `page` or used as a page
   (`this.page[how](url)` in a page object);
 - a `goto` or `visit` of the page taken as a value rather than called: `page.goto.call(...)`,
   `.apply(...)`, `.bind(page)`, `(0, page.goto)(...)`, `const {goto} = page`. A type
