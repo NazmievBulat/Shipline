@@ -89,12 +89,14 @@ class Names:
     def named(self, names: set[str]) -> dict[str, set[str]]:
         """The files that name each name."""
         if self._index is None:
-            self._index = {}
+            # Kept only once complete, so a read error leaves nothing half known.
+            index: dict[bytes, set[str]] = {}
             for source in self.files:
                 text = self._text(source) or b""
                 for word in self._wanted.intersection(_TOKEN.findall(text)):
-                    self._index.setdefault(word, set()).add(source)
+                    index.setdefault(word, set()).add(source)
                 del text
+            self._index = index
         found = {}
         missing = set()
         for name in names:
@@ -108,13 +110,13 @@ class Names:
             pattern = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
                 re.escape(name.encode()) for name in sorted(missing, key=len, reverse=True))
                 + rb")(?![\w.-])")
-            for name in missing:
-                self._searched[name] = set()
+            searched: dict[str, set[str]] = {name: set() for name in missing}
             for source in self.files:
                 for match in pattern.finditer(self._text(source) or b""):
-                    self._searched[match[0].decode()].add(source)
+                    searched[match[0].decode()].add(source)
+            self._searched.update(searched)
             for name in missing:
-                found[name] = set(self._searched[name])
+                found[name] = set(searched[name])
         return found
 
 

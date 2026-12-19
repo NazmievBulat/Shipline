@@ -105,29 +105,53 @@ class Selection:
     def data_readers(self) -> dict[str, set[str]]:
         return self.namers({path for path in self.changed if self.data(path)})
 
-    def held(self, path: str) -> bool:
-        """Whether the graph of the file's own language holds it, such as a Go source in the
-        module. That graph places it; a file naming its basename, such as a `package.json`
-        naming `index.ts`, does not read it."""
+    def _graphs(self, path: str) -> list[tuple[str, Graph]]:
+        """The graphs of the file's own language that hold it, such as Go's for a Go source in
+        the module."""
+        held = []
         for kind in languages(path):
             loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
-            if loaded and not isinstance(loaded, str) and path in (
-                    loaded if kind == "go" else loaded[0]).owners:
-                return True
-        return False
+            if loaded and not isinstance(loaded, str):
+                graph = loaded if kind == "go" else loaded[0]
+                if path in graph.owners:
+                    held.append((kind, graph))
+        return held
+
+    def dependents(self, path: str) -> set[str]:
+        """The files of each graph holding a source that import it, in turn: a script that
+        bundles an entry point reads every module the entry point imports."""
+        found = set()
+        for _, graph in self._graphs(path):
+            nodes = set(graph.owners[path])
+            pending = list(nodes)
+            while pending:
+                for importer in graph.reverse.get(pending.pop(), set()) - nodes:
+                    nodes.add(importer)
+                    pending.append(importer)
+            found |= {source for source, owners in graph.owners.items() if owners & nodes}
+        return found - {path}
+
+    def _manifest(self, source: str, reader: str) -> bool:
+        """Whether a reader of a source is its language's own configuration, such as a
+        `package.json` naming `src/index.ts`. The graph already reads it."""
+        return any(select_go.setup(reader, self.config.go) if kind == "go"
+                   else select_ts.setup(reader, self.config.ts) for kind, _ in self._graphs(source))
 
     def soft(self, path: str) -> set[str]:
         """The readers of a file that is not data, and their readers in turn, such as a script
-        that runs a migration and the test that runs the script. CI configuration is left out:
-        it names every script it runs. A schema is kept, and not followed: it runs whole."""
-        found, frontier = set(), {path}
+        that runs a migration and the test that runs the script. A source a graph holds is read
+        as well wherever a file that imports it is, such as by a script that bundles an entry
+        point. CI configuration is left out: it names every script it runs. A schema is kept,
+        and not followed: it runs whole."""
+        start = {path} | self.dependents(path)
+        found, frontier = set(), set(start)
         while frontier:
-            level = self.namers({source for source in frontier
-                                 if not self.data(source) and not self.held(source)})
+            level = self.namers({source for source in frontier if not self.data(source)})
             frontier = set()
-            for readers in level.values():
-                for reader in readers - found - {path}:
-                    if reader == workflow_config.FILE or under(reader, ".github/workflows"):
+            for source, readers in sorted(level.items()):
+                for reader in readers - found - start:
+                    if reader == workflow_config.FILE or under(reader, ".github/workflows") \
+                            or self._manifest(source, reader):
                         continue
                     found.add(reader)
                     if not self.whole_for("data", reader):

@@ -136,9 +136,9 @@ runs. `data.readers` maps a data glob to checkout-relative code and spec globs, 
 paths constructed at runtime. Shipline also scans every tracked file for the changed file's
 path or name, except `shipline.json` and documentation outside the data globs (`.md`,
 `.markdown`, `.rst`, `.adoc`, and a `README`, `LICENSE`, `NOTICE`, `CHANGELOG`, `AUTHORS` or
-`COPYING` without a suffix). A tracked symbolic link names its target. Each file is read once
-for the basenames of tracked files; a name it did not record, such as a deleted file's or one
-with a space, is searched for once more.
+`COPYING` without a suffix). A tracked symbolic link names its target. One pass over each
+file records where the basenames of tracked files stand; names it did not record, such as a
+deleted file's or one with a space, are searched for in one more pass for each batch of them.
 
 Every file that names a changed data file, or that `data.readers` declares, is a reader, wherever
 it is and whether a data glob matches it or not: code, scripts, build files such as a `Makefile`
@@ -202,9 +202,11 @@ is not data, and every reader that is not data, is also scanned for readers by n
 is, and so are those readers in turn; the jobs they reach run as well. Examples are a CI script
 that runs a seed inside the Go module, and a Go test that runs a migration script. Those
 readers only add jobs; a reader that is CI configuration adds none and is not followed, and a
-reader that is a data schema runs the whole matrix. A Go or TypeScript source that its own
-graph holds is placed by that graph alone: a file that names its basename, such as a
-`package.json` naming `src/index.ts`, is not taken to read it. A suite adds, in the same way,
+reader that is a data schema runs the whole matrix. A Go or TypeScript source that a graph
+holds is read wherever a file that imports it is read: a script that bundles an entry point
+or checks a package reads every module the entry point or package imports. That language's
+own configuration, such as a `package.json` naming `src/index.ts`, is not taken to read the
+source; the graph reads it already. A suite adds, in the same way,
 the tests its graph reaches through such readers, such as a test that reads a file another
 package embeds, and runs whole for a schema among them. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph

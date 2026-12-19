@@ -195,10 +195,6 @@ def test_a_reader_keeps_what_it_keeps_when_it_changes_itself(reader_answers: dic
     if kind == "index.md" and found == "named":
         # Documentation outside a data glob names files without reading them.
         return
-    if kind == "load.go" and place == "module":
-        # A Go source in the module is placed by the Go graph; a wrapper naming its basename
-        # does not read it.
-        own = {f"own {index:03d}"}
     assert _covers(data["jobs"], reader["jobs"], "matrix"), (data["jobs"], reader["jobs"])
     # A suite runs whole for any change its graph does not hold, but a reader that another
     # selector claims, a TypeScript file outside the Go module, is left to that selector.
@@ -363,6 +359,32 @@ def test_a_file_named_like_a_source_does_not_read_it(tmp_path: Path) -> None:
                                   "jobs": {"a": {"ts": ["web/a/**"]}, "b": {"ts": ["web/b/**"]}}})
     [answer] = _evaluate(made, [{"web/a/src/index.ts"}])
     assert answer["ts"]["tests"] == ["web/a/a.spec.ts"] and _names(answer["jobs"]) == {"a"}, answer
+
+
+@needs_go
+def test_a_go_source_is_read_by_a_script_or_test_that_names_it(tmp_path: Path) -> None:
+    """A lint script and a test that reads source text name `leaf.go`: the graph holds it, and
+    they read it too."""
+    files = {**GO_FILES, "server/gen/gen.go": "package gen\n",
+             "server/gen/gen_test.go": _read("gen", "../leaf/leaf.go"),
+             "scripts/check.sh": "gofmt -l server/leaf/leaf.go\n"}
+    made = Repo(tmp_path, files, _go_config(**{"CI: server tests": {"go": ["**"]},
+                                               "CI: lint": {"paths": ["scripts/**"]}}))
+    [answer] = _evaluate(made, [{"server/leaf/leaf.go"}])
+    assert "./gen" in answer["go"]["tests"] or answer["go"]["whole"], answer["go"]
+    assert _names(answer["jobs"]) == {"CI: server tests", "CI: lint"}, answer["jobs"]
+
+
+@needs_both
+@pytest.mark.parametrize("changed", ["web/src/reader.ts", "web/src/value.ts"])
+def test_a_script_that_bundles_an_entry_point_reads_what_it_imports(tmp_path: Path, changed: str) -> None:
+    files = {**TS_FILES, "scripts/bundle.sh": "esbuild web/src/reader.ts --bundle\n"}
+    made = Repo(tmp_path, files, {"repository": REPOSITORY,
+                                  "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+                                  "jobs": {"CI: browser": {"ts": ["web/specs/**"]},
+                                           "CI: bundle": {"paths": ["scripts/**"]}}})
+    [answer] = _evaluate(made, [{changed}])
+    assert _names(answer["jobs"]) == {"CI: browser", "CI: bundle"}, answer["jobs"]
 
 
 _BACKTEST = """
