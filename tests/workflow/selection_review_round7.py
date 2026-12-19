@@ -140,8 +140,9 @@ out = []
 for attempts in ATTEMPTS:
     def api(path, key=None, attempts=attempts):
         if "/check-runs?filter=all" in path:
-            return [{"id": at, "name": "CI: tests", "conclusion": conclusion, "check_suite": {"id": 7}}
-                    for at, (conclusion, _) in enumerate(attempts)]
+            return [{"id": at, "name": "CI: tests", "conclusion": conclusion,
+                     "check_suite": {"id": 8 if branch is None else 7}}
+                    for at, (conclusion, _, branch) in enumerate(attempts)]
         if "/annotations" in path:
             named = attempts[int(path.split("/check-runs/")[1].split("/")[0])][1]
             if named is None:
@@ -150,28 +151,33 @@ for attempts in ATTEMPTS:
                      "message": json.dumps({"selector": "go", "test": test})} for test in named]
         if path.endswith("/check-suites/7"):
             return {"head_branch": "main"}
+        if path.endswith("/check-suites/8"):
+            return {"head_branch": None}
         raise AssertionError(path)
     found = backtest._parent(SimpleNamespace(api="api"), "parent", None, api, {}, "CI: tests")
     out.append(None if found is None else [found[0], sorted(test for _, test in found[1])])
 print(json.dumps(out))
 """
 
-# One attempt each: what it concluded, and the tests it named (None: a failure naming none).
+# One attempt each: what it concluded, the tests it named (None: a failure naming none), and
+# its suite's branch (None: no recorded branch, which may be main's).
 ATTEMPT_KINDS = [
-    ("failure", ["./leaf"]), ("failure", ["./other"]), ("failure", ["./leaf", "./other"]),
-    ("failure", None), ("timed_out", ["./leaf"]), ("cancelled", []), ("success", []),
+    ("failure", ["./leaf"], "main"), ("failure", ["./other"], "main"),
+    ("failure", ["./leaf", "./other"], "main"), ("failure", None, "main"),
+    ("timed_out", ["./leaf"], "main"), ("cancelled", [], "main"), ("success", [], "main"),
+    ("success", [], None), ("failure", ["./leaf"], None), ("cancelled", [], None),
 ]
 FAILED = {"failure", "timed_out", "action_required", "startup_failure"}
 
 
 def _expected(attempts: tuple) -> list | None:
-    if any(conclusion == "success" for conclusion, _ in attempts):
+    if any(conclusion == "success" for conclusion, _, _ in attempts):
         return ["success", []]
-    if not any(conclusion in FAILED for conclusion, _ in attempts):
+    if not any(conclusion in FAILED and branch for conclusion, _, branch in attempts):
         return None
     every = {"./leaf", "./other"}
-    for conclusion, named in attempts:
-        every &= set(named or []) if conclusion in FAILED else set()
+    for conclusion, named, branch in attempts:
+        every &= set(named or []) if conclusion in FAILED and branch else set()
     return ["failure", sorted(every)]
 
 
@@ -185,3 +191,20 @@ def test_a_test_is_earlier_exactly_when_every_parent_attempt_failed_it() -> None
     wrong = [(attempts, got, _expected(attempts)) for attempts, got in zip(sequences, found)
              if got != _expected(attempts)]
     assert not wrong, wrong[:5]
+
+
+@needs_both
+@pytest.mark.parametrize("where", sorted(ROOTS))
+def test_a_job_s_spec_that_is_a_script_and_not_a_module_keeps_its_job(tmp_path: Path, where: str) -> None:
+    """A Cypress spec without imports or exports is a script: its declarations are global to
+    the type checker. Its own change keeps its job, and a module only unit tests import stays
+    narrow when the spec is outside the roots."""
+    files = {**_TS, "web/cypress/e2e/login.cy.ts": 'describe("login", () => {});\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ROOTS[where], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": ["web/cypress/**/*.cy.ts"]}},
+    })
+    itself, other = _evaluate(made, [{"web/cypress/e2e/login.cy.ts"}, {"web/src/other.ts"}])
+    assert itself["jobs"]["whole"] or "CI: e2e" in _names(itself["jobs"]), itself["jobs"]
+    assert other["jobs"]["whole"] or _names(other["jobs"]) >= {"CI: unit"}, other["jobs"]

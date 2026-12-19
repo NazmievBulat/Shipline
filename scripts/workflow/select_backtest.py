@@ -85,21 +85,23 @@ def _identified(config: workflow_config.Config, check: dict, selection: Selectio
 def _parent(config: workflow_config.Config, base: str, selection: Selection, api,
             branches: dict[int, str | None], name: str) -> tuple[str, set] | None:
     """What main's parent showed for a check: ("success", set()) when any attempt passed,
-    ("failure", the tests every attempt failed) when no attempt passed and at least one
-    failed, or None for no failure there. A test is only in that set when each attempt, a
+    ("failure", the tests every attempt failed) when no attempt passed and at least one on
+    main failed, or None for no failure there. A test is only in that set when each attempt, a
     re-run included, failed and named it: one that passed on a re-run, or that an attempt
     failed without naming, or that an attempt which neither passed nor failed (cancelled,
     skipped) left open, does not show that the next merge's failure came from before it."""
-    checks = [check for check, branch in _main_checks(config, base, api, branches)
-              if check.get("name") == name and branch]
-    if any(check.get("conclusion") == "success" for check in checks):
+    # An attempt whose suite has no recorded branch may be main's: it can pass a test or leave
+    # it open, but only an attempt on main shows a failure.
+    checks = [(check, branch) for check, branch in _main_checks(config, base, api, branches)
+              if check.get("name") == name]
+    if any(check.get("conclusion") == "success" for check, _ in checks):
         return "success", set()
-    if not any(check.get("conclusion") in FAILED for check in checks):
+    if not any(check.get("conclusion") in FAILED and branch for check, branch in checks):
         return None
     every: set | None = None
-    for check in checks:
+    for check, branch in checks:
         named = set()
-        if check.get("conclusion") in FAILED:
+        if check.get("conclusion") in FAILED and branch:
             named = _identified(config, check, selection, api)[1] - {None}
         every = named if every is None else every & named
     return "failure", every or set()

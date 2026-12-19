@@ -46,28 +46,29 @@ def looks_like_test(path: str, config: dict) -> bool:
     return matches(path, [*config.get("tests", []), *_TESTS])
 
 
-def unheld(config: dict, files: set[str], globs: list[str]) -> list[str]:
-    """Files a job's `ts` globs match that are not the graph's tests, other than files no
-    runner runs. The job may run such a file, whatever its runner's naming."""
-    held = tests(config, files)
-    return sorted(path for path in files - held if not inert(path) and matches(path, globs))
-
-
 _SCRIPT = re.compile(r".*\.[cm]?[jt]sx?")
 
 
-def job_specs(config: dict, files: set[str], globs: list[str]) -> set[str] | str:
-    """The specs a job's `ts` globs name by its runner's own convention, such as Cypress's
-    `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`: scripts that do not look like tests.
-    The graph reads them, inside the roots or not, as that job's tests. A file that looks like
-    a test but is not one of the graph's tests, or a file the graph cannot read, is reached by
-    no change: the reason is returned instead."""
-    specs = set()
-    for path in unheld(config, files, globs):
-        if looks_like_test(path, config) or not _SCRIPT.fullmatch(path):
-            return path
-        specs.add(path)
-    return specs
+def job_specs(config: dict, files: set[str], jobs: list[list[str]]) -> list[set[str] | str]:
+    """For each job's `ts` globs, the specs it names by its runner's own convention, such as
+    Cypress's `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`: scripts that are not the
+    graph's tests and do not look like tests. The graph reads them, inside the roots or not,
+    as that job's tests. Files no runner runs are left out. A file that looks like a test but
+    is not one of the graph's tests, or that the graph cannot read, is reached by no change:
+    it is returned instead of the job's specs."""
+    held = tests(config, files)
+    candidates = sorted(path for path in files - held if not inert(path))
+    answers = []
+    for globs in jobs:
+        specs: set[str] | str = set()
+        for path in candidates:
+            if matches(path, globs):
+                if looks_like_test(path, config) or not _SCRIPT.fullmatch(path):
+                    specs = path
+                    break
+                specs.add(path)
+        answers.append(specs)
+    return answers
 
 
 def manifest(path: str, config: dict) -> bool:
@@ -126,7 +127,7 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
     raw = run(root, str(_trusted(Path(node), checkouts, "Node.js executable")),
               "-e", _READ_IMPORTS, str(entry), str(tsconfig),
               data=json.dumps({"files": sorted(files), "roots": config["roots"],
-                              "tests": sorted(selected | specs), "specs": sorted(specs)}),
+                              "tests": sorted(selected), "specs": sorted(specs)}),
               timeout=GRAPH_SECONDS, env={**os.environ, "NODE_OPTIONS": "", "NODE_PATH": ""})
     try:
         answer = json.loads(raw)

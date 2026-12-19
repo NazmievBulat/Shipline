@@ -195,14 +195,19 @@ class Selection:
             return str(error)
 
     @cached_property
+    def ts_job_specs(self) -> dict[str, set[str] | str]:
+        """Each job part's specs named by its runner's own convention, such as `*.cy.ts`, or
+        the file it names that no change reaches. One pass over the tracked files serves all."""
+        if not self.config.ts:
+            return {}
+        named = [(part.name, part.inputs["ts"]) for part in job_parts(self.config.jobs or {})
+                 if part.inputs.get("ts")]
+        found = select_ts.job_specs(self.config.ts, self.files, [globs for _, globs in named])
+        return {name: specs for (name, _), specs in zip(named, found)}
+
+    @cached_property
     def ts_specs(self) -> set[str]:
-        """The specs jobs name by their runner's own convention, such as `*.cy.ts`."""
-        specs = set()
-        for part in job_parts(self.config.jobs or {}):
-            if self.config.ts and (globs := part.inputs.get("ts")):
-                found = select_ts.job_specs(self.config.ts, self.files, globs)
-                specs |= found if isinstance(found, set) else set()
-        return specs
+        return set().union(*(specs for specs in self.ts_job_specs.values() if isinstance(specs, set)))
 
     @cached_property
     def ts_job_graph(self) -> Graph | str:
@@ -212,8 +217,7 @@ class Selection:
         if isinstance(loaded, str):
             return loaded
         graph = loaded[0]
-        return Graph(graph.owners, graph.imports,
-                     {**graph.targets, **{spec: spec for spec in self.ts_specs if spec in graph.owners}})
+        return Graph(graph.owners, graph.imports, {**graph.targets, **{spec: spec for spec in self.ts_specs}})
 
     @cached_property
     def ts_setup(self) -> set[str]:
@@ -539,12 +543,12 @@ class Selection:
             # A file a job's `ts` input names that is not one of the graph's tests, outside the
             # roots, left out of `ts.tests` or named by a runner's own convention, is reached by
             # no change.
-            if self.config.ts:
-                for part in parts:
-                    if globs := part.inputs.get("ts"):
-                        if isinstance(outside := select_ts.job_specs(self.config.ts, self.files, globs), str):
-                            raise Unavailable(f"{part.name} runs a TypeScript test the graph does not hold: "
-                                              f"{outside}")
+            for name, outside in self.ts_job_specs.items():
+                if isinstance(outside, str):
+                    raise Unavailable(f"{name} runs a TypeScript test the graph does not hold: {outside}")
+            if self.ts_specs and isinstance(loaded := self.ts_graph, tuple) and (
+                    missing := sorted(self.ts_specs - loaded[0].owners.keys())):
+                raise Unavailable(f"the TypeScript graph did not read a job's spec: {missing[0]}")
             # One scan finds the files naming every changed file and every reader of one.
             self.namers(self.changed | {reader for readers in self.data_readers.values()
                                         for reader in readers if not self.data(reader)})

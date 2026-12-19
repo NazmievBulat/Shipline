@@ -335,8 +335,9 @@ a selected image build. Record failing test identifiers for test jobs, including
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a test the same check already failed
 in every attempt on the parent is printed as `EARLIER` and charged to no merge. Every attempt
-must have failed and named that test: one the parent passed on a re-run, that another attempt
-failed without naming, or that a cancelled attempt left open is still the merge's. A failure whose check has no passing result
+on main, or in a suite with no recorded branch, must have failed and named that test: one
+the parent passed on a re-run, that another attempt failed without naming, or that a
+cancelled attempt left open is still the merge's. Checks on other branches are not main's. A failure whose check has no passing result
 on the parent has no established cause, so a selection that ran it is
 `UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 
