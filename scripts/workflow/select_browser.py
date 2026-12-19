@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -1443,6 +1444,7 @@ class Project:
         self._packages: frozenset[str] | None = None
         self._commands: dict[str, tuple[Module, Function]] | None = None
         self._imported: tuple[set[tuple[str, str]], set[str]] | None = None
+        self._namespaces: dict[str, frozenset[str] | None] = {}
 
     # -- files -----------------------------------------------------------------------------
 
@@ -2312,6 +2314,9 @@ class Project:
                 except (AssertionError, ValueError):
                     pass
                 found |= {(link,) for link in page.links}
+        elif path.endswith(".json"):
+            # A menu kept in data (`[{"to": "/settings"}]`) that a module imports and renders.
+            found |= {(value,) for value in _json_strings(self.read(path))}
         else:
             module = self.module(path)
             if isinstance(module, Module):
@@ -2404,6 +2409,13 @@ class Project:
 
     def namespaces(self, path: str) -> set[str] | None:
         """The namespaces a module's text calls name; None for every namespace."""
+        if path not in self._namespaces:
+            found = self._read_namespaces(path)
+            self._namespaces[path] = None if found is None else frozenset(found)
+        found = self._namespaces[path]
+        return None if found is None else set(found)
+
+    def _read_namespaces(self, path: str) -> set[str] | None:
         texts = self.config.get("texts") or {}
         module = self.module(path)
         if not isinstance(module, Module):
@@ -2443,6 +2455,9 @@ class Project:
             elif token.kind == "name" and token.value == "ns" and index + 1 < len(tokens) and \
                     _is(tokens[index + 1], "=", ":") and not (index > 0 and _is(tokens[index - 1], ".")):
                 # `<Trans ns="results">` and `{ns: "results"}`; any other value may name any namespace.
+                if _set_up_option(module, index):
+                    # `i18n.init({ns: ["home", "results"]})` lists what is loaded, not what is used.
+                    continue
                 following = tokens[index + 2] if index + 2 < len(tokens) else None
                 if following is not None and _is(following, "{") and index + 3 < len(tokens):
                     following = tokens[index + 3] if module.pair.get(index + 2) == index + 4 else None
@@ -2478,8 +2493,9 @@ class Project:
 
 class Selector:
     def __init__(self, root: Path, config: dict, files: set[str], base: str | None = None,
-                 history: tuple[Path, str] | None = None):
+                 history: tuple[Path, str] | None = None, words: Callable[[str], list[str]] | None = None):
         self.project = Project(root, config, files)
+        self.words = words or shlex.split
         self.config = config
         self.files = files
         self.base = base
@@ -2505,6 +2521,8 @@ class Selector:
         self._anchored: frozenset[str] | None = None
         self._router_links: frozenset = frozenset()
         self._global: dict[str, str] | None = None
+        self._nested: dict[str, set[str]] | None = None
+        self._fallback: tuple[set[str] | None] | tuple[()] = ()
         self._tooling: dict[str, str] | None = None
         self.loose: frozenset[str] = frozenset()
         self.setup_closure = Closure(frozenset(), ())
@@ -2999,6 +3017,8 @@ class Selector:
                         return full(reason)
                 elif path in self.specs:
                     picks, reason = {path}, "a spec"
+                elif self._deleted_spec(path):
+                    picks, reason = set(), "a deleted spec"
                 else:
                     picks, reason = self._held(path)
                     if picks is None:
@@ -3021,6 +3041,13 @@ class Selector:
         except Unavailable as error:
             return full(str(error))
         return {"whole": False, "tests": sorted(selected), "total": total, "reasons": reasons}
+
+    def _deleted_spec(self, path: str) -> bool:
+        """Whether `path` was a spec the change deleted: the runner no longer loads it, and no
+        spec that is left imports it (a spec that did would not be reachable)."""
+        return (path not in self.files and self.project.spec_side(path)
+                and _globbed(path, self.config.get("tests") or DEFAULT_TESTS)
+                and not any(path in self.reach(spec).own for spec in self.specs))
 
     def _held(self, path: str) -> tuple[set[str] | None, str]:
         project = self.project
@@ -3087,9 +3114,12 @@ class Selector:
             return None, (f"{path}: no screen, spec, test or story loads it, and a tool may load it by "
                           "configuration; name it under whole or ignore")
         if path.endswith(CODE):
+            labels = self.holders(path)
+            text = ("held by " + ", ".join(labels) + ", which no spec reaches" if labels
+                    else "no route, page or spec loads it")
             if any(self.reach(spec).everything for spec in self.specs):
-                return set(), "no route, page or spec loads it, beyond the specs that run for every change"
-            return set(), "no route, page or spec loads it"
+                return set(), text + ", beyond the specs that run for every change"
+            return set(), text
         return None, f"{path}: no module imports it, and a page may fetch it by its address"
 
     @property
@@ -3177,6 +3207,8 @@ class Selector:
 
     def _nesting(self) -> dict[str, set[str]]:
         """For each namespace, the namespaces whose texts nest one of its own (`$t(common:app)`)."""
+        if self._nested is not None:
+            return self._nested
         nesting: dict[str, set[str]] = {}
         for item in sorted(self.files):
             outer = self.text_namespace(item)
@@ -3184,17 +3216,38 @@ class Selector:
                 continue
             for inner in re.findall(r"\$t\(\s*([\w.-]+):", self.project.read(item) or ""):
                 nesting.setdefault(inner, set()).add(outer)
+        self._nested = nesting
         return nesting
 
-    def _falls_back(self) -> bool:
-        """Whether the application names a fallback namespace (`fallbackNS`): a text missing from
-        any namespace is then read from it."""
+    def _fallbacks(self) -> set[str] | None:
+        """The fallback namespaces the application names (`fallbackNS: "common"`): a text missing
+        from any namespace is read from them, so a change to one reaches every module that reads
+        texts. None when a fallback is named by a value that is not read (every namespace)."""
+        if self._fallback:
+            return self._fallback[0]
+        found: set[str] = set()
+        unread = False
         for module in sorted(self.files):
             if module.endswith(CODE) and self.project.app(module):
                 code = self.project.module(module)
-                if isinstance(code, Module) and any(_named(token, "fallbackNS") for token in code.tokens):
-                    return True
-        return False
+                if not isinstance(code, Module):
+                    continue
+                tokens = code.tokens
+                for at, token in enumerate(tokens):
+                    if not (_named(token, "fallbackNS") and at + 1 < len(tokens) and _is(tokens[at + 1], ":", "=")):
+                        if _named(token, "fallbackNS"):
+                            unread = True
+                        continue
+                    value = at + 2
+                    if value < len(tokens) and tokens[value].kind == "string":
+                        found.add(tokens[value].value)
+                    elif value < len(tokens) and _is(tokens[value], "[") and all(
+                            b - a == 1 and tokens[a].kind == "string" for a, b in code.arguments(value)):
+                        found |= {tokens[a].value for a, _ in code.arguments(value)}
+                    else:
+                        unread = True
+        self._fallback = (None if unread else found,)
+        return self._fallback[0]
 
     def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
         project = self.project
@@ -3205,7 +3258,8 @@ class Selector:
             for outer in sorted(nesting.get(pending.pop(), set()) - namespaces):
                 namespaces.add(outer)
                 pending.append(outer)
-        falls_back = self._falls_back()
+        fallbacks = self._fallbacks()
+        falls_back = fallbacks is None or bool(fallbacks & namespaces)
         users = set()
         for module in sorted(self.files):
             if module.endswith(CODE) and project.app(module):
@@ -3247,7 +3301,7 @@ class Selector:
                 listing.write("".join(path + "\n" for path in paths))
                 listing.flush()
                 done = subprocess.run(
-                    [*shlex.split(command), self.base, "--files-from", listing.name],
+                    [*self.words(command), self.base, "--files-from", listing.name],
                     cwd=self.project.root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     timeout=COMMAND_SECONDS, check=False,
                 )
@@ -3258,7 +3312,8 @@ class Selector:
                 answer.get("tests", []), list
             ):
                 raise ValueError
-        except (OSError, ValueError, subprocess.SubprocessError, UnicodeError, RecursionError):
+        except (OSError, ValueError, subprocess.SubprocessError, UnicodeError, RecursionError,
+                workflow_config.ConfigError):
             return None, f"{first}: the server command failed"
         if answer["whole"]:
             return None, f"{first}: the server command asks for the whole suite"
@@ -3440,6 +3495,41 @@ class _Runner:
         self.run(target, function.body[0], function.body[1], inner, function.start, depth + 1)
 
 
+def _json_strings(text: str | None) -> set[str]:
+    """The string values of a JSON document, read without recursion."""
+    try:
+        pending = [json.loads(text)] if text is not None else []
+    except (ValueError, RecursionError):
+        return set()
+    found = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            found.add(value)
+        elif isinstance(value, list):
+            pending += value
+        elif isinstance(value, dict):
+            pending += value.values()
+    return found
+
+
+def _set_up_option(module: Module, at: int) -> bool:
+    """Whether the key at `at` sits directly in the options object of a text library's set-up
+    call (`i18n.init({...})`, `i18next.createInstance({...})`)."""
+    tokens = module.tokens
+    index = at - 1
+    while index >= 0:
+        token = tokens[index]
+        if (token.value if token.kind == "punct" else token.kind) in _CLOSERS and index in module.pair:
+            index = module.pair[index] - 1
+            continue
+        if _opens(token):
+            return (_is(token, "{") and index >= 2 and _is(tokens[index - 1], "(")
+                    and _named(tokens[index - 2], "init", "createInstance"))
+        index -= 1
+    return False
+
+
 def _page_names(module: Module) -> frozenset[str]:
     """The names a module drives a browser page through: `page` in `page.click()`."""
     if module.pages is None:
@@ -3466,18 +3556,25 @@ def _git(root: Path, *args: str) -> str:
 
 
 def select(root: Path, config: dict | None, changed: set[str], *, files: set[str] | None = None,
-           base: str | None = None, whole: str | None = None, history: tuple[Path, str] | None = None) -> dict:
-    """The browser specs to run for `changed`, in the selectors' JSON shape."""
+           base: str | None = None, whole: str | None = None, history: tuple[Path, str] | None = None,
+           words: Callable[[str], list[str]] | None = None) -> dict:
+    """The browser specs to run for `changed`, in the selectors' JSON shape. `words` splits the
+    server command into its program and arguments; the command line passes the configuration's,
+    which reads the repository's own program from its main checkout."""
     if not config:
         return {"whole": True, "tests": [], "total": 0, "reasons": ["no browser selector is configured"]}
     try:
         files = tracked(root) if files is None else set(files)
     except Unavailable as error:
         return {"whole": True, "tests": [], "total": 0, "reasons": [str(error)]}
-    if not whole and not all(map(_representable, files | changed)):
-        # Selected paths are passed to a runner as arguments, one a line.
-        whole = "a path cannot be represented safely in the selection"
-    selector = Selector(root, config, files, base, history)
+    selector = Selector(root, config, files, base, history, words)
+    if not whole:
+        # Selected specs are passed to a runner as arguments, one a line: what may be selected
+        # (the spec side's files) and what changed. Other tracked names are never passed.
+        unsafe = sorted(path for path in files | changed if (path in changed or selector.project.spec_side(path))
+                        and not _representable(path))
+        if unsafe:
+            whole = f"a path cannot be represented safely in the selection: {ascii(unsafe[0])}"
     try:
         return selector.answer(changed, whole)
     except RecursionError:
@@ -3523,7 +3620,7 @@ def main(argv: list[str]) -> int:
                 whole = "the changed file list could not be read"
             except Unavailable as error:
                 whole = str(error)
-        print(json.dumps(select(root, config.browser, changed, base=base, whole=whole)))
+        print(json.dumps(select(root, config.browser, changed, base=base, whole=whole, words=config.words)))
         return 0
     except (workflow_config.ConfigError, OSError, Unavailable) as error:
         print(f"shipline select browser: {error}", file=sys.stderr)

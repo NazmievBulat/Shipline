@@ -23,8 +23,9 @@ Run the whole browser suite when `whole` is true. Otherwise pass `tests` to the 
 an empty list with `whole: false` needs no browser specs. To use it as the browser suite's
 selection, set `cloud_pre_push.suites.browser.select` to `shipline select browser`, which reads
 `whole` as well as `tests`. A command that passes on the spec list alone would read a `whole`
-answer as no specs at all. A path that cannot be passed to a runner as an argument (one
-starting with `-`, or holding a line break) runs the whole suite.
+answer as no specs at all. A spec-side or changed path that cannot be passed to a runner as an
+argument (one starting with `-`, or holding a line break) runs the whole suite, and the reason
+names it; other tracked names (a screenshot with an unusual space in its name) do not matter.
 
 ## Settings
 
@@ -66,7 +67,9 @@ Address patterns use `:name` for one segment, `:name?` for an optional one, `$na
 `[name]` likewise, and `*`, `**`, `$`, `:name*` or `[...name]` for the rest of the address.
 Path globs follow the rules of `hot_paths`.
 
-The server command is run from the checkout as `<command> <base> --files-from <file>`, the file
+The server command is run in the checkout as `<command> <base> --files-from <file>`, its program
+read from the main checkout as every configured command's is (a pull request never supplies
+it), the file
 listing the changed server files, and answers the same JSON shape. Its `tests` must be spec
 files; `whole: true`, a failure, an answer that takes over 120 seconds, or anything else that
 cannot be read runs the whole suite.
@@ -178,11 +181,14 @@ load it:
 - A screen selects the specs that start on its route or can navigate there.
 - A file only the shell loads selects every spec of the application, and never a spec that only
   opens a standalone page that does not load it.
-- A spec selects itself; a helper selects the specs that import it.
+- A spec selects itself; a helper selects the specs that import it. A deleted or renamed spec
+  selects nothing of its own: the runner no longer loads it.
 - A text file matching `texts.files` selects the specs that load a module using its namespace,
   or a namespace whose texts nest its own (`"Welcome to $t(common:app)"`), even when one global
-  module imports every text file. When the application names a `fallbackNS`, a module using any
-  namespace counts. A spec whose closure is open (an import Shipline cannot place) is selected
+  module imports every text file. The namespaces a set-up call lists
+  (`i18n.init({ns: ["home", "results"]})`) are loaded, not used, and do not count. A change to a
+  namespace the application names as its `fallbackNS` counts every module using any namespace
+  (a `fallbackNS` that is not a string or a list of strings counts for every namespace). A spec whose closure is open (an import Shipline cannot place) is selected
   too, as it is for a changed module. A namespace no module uses runs the whole suite.
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that
@@ -234,6 +240,8 @@ for every change:
 | `web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs` | Selected by its namespace. |
 | `web/src/lib/generated.ts: may be loaded where an import is unknown (web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec` | An open closure. Make the import followable (an alias, a tracked file) to narrow it. |
 | `web/src/components/Unused.tsx: no route, page or spec loads it; 0 specs` | No spec can reach it (only a unit test imports it). When some specs run for every change, the reason adds `beyond the specs that run for every change`. |
+| `web/src/pages/Admin.tsx: held by route /admin, which no spec reaches; 0 specs` | A route holds it, but no spec starts on that route or links to it. |
+| `web/e2e/old.spec.ts: a deleted spec; 0 specs` | A deleted or renamed spec. |
 | `server/results/handler.go: server change, by the server command; 1 spec` | The server command's answer. |
 | `web/e2e/broken.spec.ts:4: a goto destination cannot be resolved; web/e2e/broken.spec.ts runs for every change` | Make that address resolvable to narrow the spec. |
 | `web/e2e/old.spec.ts: /reports/2020 matches no route or page; web/e2e/old.spec.ts runs for every change` | Add the route to the router or the route table, or fix the address. |
@@ -253,7 +261,8 @@ With `whole: true`, the one reason names the file and why it cannot be placed, s
 
 Shipline reads code; it does not run it. Navigation to an address the application computes at
 run time (`navigate(location.state.from)`, `window.location.href = next`) is not followed, nor
-are addresses read from data files, nor navigation inside `page.evaluate(...)`. A `${...}`
+are addresses read from data files a module fetches (a JSON file it imports is read: every
+string in it that is an address counts as a link), nor navigation inside `page.evaluate(...)`. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. Relative links are read
 only in the places named above. A router whose routes are built by a function or spread from

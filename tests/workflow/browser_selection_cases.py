@@ -954,14 +954,27 @@ def test_a_standalone_page_s_links_into_the_application_are_followed(tmp_path: P
     assert "web/e2e/design.spec.ts" in _picked(root, "web/src/pages/Profile.tsx")
 
 
-@pytest.mark.parametrize("name", ["web/e2e/a\n--update-snapshots.spec.ts", "--update-snapshots"])
+@pytest.mark.parametrize("name", ["web/e2e/a\n--update-snapshots.spec.ts", "web/e2e/a\\\\b.spec.ts"])
 def test_a_path_that_cannot_be_passed_to_a_runner_gives_whole(tmp_path: Path, name: str) -> None:
     root = _app(tmp_path)
     files = _files(root) | {name}
 
     answer = select_browser.select(root, CONFIG, {"web/src/pages/Profile.tsx"}, files=files)
     assert answer["whole"]
-    assert answer["reasons"] == ["a path cannot be represented safely in the selection"]
+    assert answer["reasons"] == [f"a path cannot be represented safely in the selection: {ascii(name)}"]
+    answer = select_browser.select(root, CONFIG, {"--update-snapshots"}, files=_files(root) | {"--update-snapshots"})
+    assert answer["whole"]
+    assert answer["reasons"] == ["a path cannot be represented safely in the selection: '--update-snapshots'"]
+
+
+def test_an_unprintable_name_no_runner_is_given_leaves_the_selection_narrow(tmp_path: Path) -> None:
+    # A screenshot's name holds a narrow no-break space; it is never a spec nor changed.
+    root = _app(tmp_path)
+    files = _files(root) | {"docs/Screenshot at 10.00.00\u202fAM.png", "--update-snapshots"}
+
+    answer = select_browser.select(root, CONFIG, {"web/src/pages/Profile.tsx"}, files=files)
+    assert answer == {"whole": False, "tests": ["web/e2e/settings.spec.ts"], "total": 5,
+                      "reasons": ["web/src/pages/Profile.tsx: held by route /profile; 1 spec"]}
 
 
 def test_a_large_module_of_top_level_functions_is_read_in_linear_time(tmp_path: Path) -> None:
@@ -1476,3 +1489,107 @@ def test_the_docs_do_not_offer_a_command_form_that_drops_whole() -> None:
     docs = (Path(__file__).resolve().parents[2] / "docs/browser-selection.md").read_text()
 
     assert '"field": "tests"' not in docs
+
+
+def test_links_in_an_imported_json_file_are_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/src/nav.json": '[{"label": "Home", "to": "/"}, {"label": "Settings", "to": "/settings"}]\n',
+        "web/src/pages/About.tsx": 'import {Link} from "react-router-dom";\nimport nav from "../nav.json";\n'
+                                   'export function About() {\n'
+                                   '  return <>{nav.map((item) => <Link to={item.to}>{item.label}</Link>)}</>;\n}\n',
+    })
+
+    # Every screen's bar links to /about, whose menu, kept in JSON, links to /settings.
+    assert _picked(root, "web/src/pages/Settings.tsx") == APPLICATION
+
+
+def _server_script(path: Path, marker: Path | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        + (f"open({str(marker)!r}, 'w').close()\n" if marker else "")
+        + "print(json.dumps({'whole': False, 'tests': ['web/e2e/results.spec.ts'], 'total': 5, 'reasons': []}))\n")
+    path.chmod(0o755)
+
+
+def test_the_server_command_is_the_main_checkout_s_never_the_change_s(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    config = {**CONFIG, "ignore": ["tools/**"],
+              "server": {"paths": ["server/**"], "command": "tools/server-specs"}}
+    (root / "shipline.json").write_text(json.dumps({"repository": "example-org/example-app", "browser": config}))
+    (root / "server").mkdir()
+    (root / "server/handler.go").write_text("package server\n")
+    _server_script(root / "tools/server-specs", None)
+    base = _committed(root)
+    worktree = tmp_path / "change"
+    _git(root, "worktree", "add", "--quiet", str(worktree), "-b", "change")
+    # The change edits the server command to do something else, and the command is ignored.
+    marker = tmp_path / "ran-the-change-s-command"
+    _server_script(worktree / "tools/server-specs", marker)
+    (worktree / "server/handler.go").write_text("package server\n\nvar x = 1\n")
+
+    env = {**os.environ}
+    env.pop("SHIPLINE_CONFIG", None)
+    env.pop("SHIPLINE_REPO", None)
+    done = subprocess.run([sys.executable, str(SCRIPTS / "select_browser.py"), base], cwd=worktree, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert not marker.exists()
+    assert json.loads(done.stdout)["tests"] == ["web/e2e/results.spec.ts"]
+
+
+def test_the_namespaces_an_init_loads_are_no_use_and_a_fallback_is_its_own_namespace(tmp_path: Path) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "default": "common"}}
+    root = _app(tmp_path, {
+        "web/src/locales/en/common.json": '{"ok": "OK"}\n',
+        "web/src/i18n.ts": (APP / "web/src/i18n.ts").read_text().replace(
+            "i18n.init({", 'i18n.init({ns: ["home", "results", "common"], defaultNS: "common", '
+                           'fallbackNS: "common", ')})
+
+    assert _picked(root, "web/src/locales/en/home.json", config=config) == ["web/e2e/home.spec.ts"]
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/locales/en/common.json", config=config)
+
+
+def test_many_changed_text_files_read_each_module_s_namespaces_once(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    extra = {f"web/src/locales/{language}/home.json": "{}\n" for language in ("de", "fr", "es", "it")}
+    root = _app(tmp_path, extra)
+    calls: list[str] = []
+    namespaces = select_browser.Project._read_namespaces
+
+    def counted(self, path: str):
+        calls.append(path)
+        return namespaces(self, path)
+
+    monkeypatch.setattr(select_browser.Project, "_read_namespaces", counted)
+    assert _picked(root, *extra, "web/src/locales/en/home.json") == ["web/e2e/home.spec.ts"]
+    assert len(calls) == len(set(calls))
+
+
+def test_a_deleted_or_renamed_spec_selects_nothing_of_its_own(tmp_path: Path) -> None:
+    root = _app(tmp_path)
+    base = _committed(root)
+    _git(root, "mv", "web/e2e/settings.spec.ts", "web/e2e/preferences.spec.ts")
+    (root / "web/e2e/home.spec.ts").unlink()
+
+    answer = _select(root, "web/e2e/settings.spec.ts", "web/e2e/preferences.spec.ts", "web/e2e/home.spec.ts",
+                     base=base)
+    assert answer == {"whole": False, "tests": ["web/e2e/preferences.spec.ts"], "total": 4, "reasons": [
+        "web/e2e/home.spec.ts: a deleted spec; 0 specs",
+        "web/e2e/preferences.spec.ts: a spec; 1 spec",
+        "web/e2e/settings.spec.ts: a deleted spec; 0 specs",
+    ]}
+
+
+def test_a_file_held_by_a_route_no_spec_reaches_says_so(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace(
+        '{path: "/about", element: <About />},', '{path: "/about", element: <About />},\n'
+        '  {path: "/admin", element: <Admin />},').replace(
+        'import {About} from "./pages/About";', 'import {About} from "./pages/About";\n'
+        'import {Admin} from "./pages/Admin";')
+    root = _app(tmp_path, {"web/src/router.tsx": router,
+                           "web/src/pages/Admin.tsx": "export function Admin() { return null; }\n"})
+
+    answer = _select(root, "web/src/pages/Admin.tsx")
+    assert answer["reasons"] == ["web/src/pages/Admin.tsx: held by route /admin, which no spec reaches; 0 specs"]
