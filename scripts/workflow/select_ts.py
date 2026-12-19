@@ -112,8 +112,8 @@ _TOKEN = re.compile(rb"[\w.-]+")
 
 
 def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]) -> frozenset[str]:
-    """The scripts a `ts.whole` file names by their file name, such as a test config's
-    `setupFiles` or Cypress's `supportFile`, wherever they are. They run before the tests as
+    """The scripts a `ts.whole` file names by their file name, with or without its extension,
+    such as a test config's `setupFiles` or Cypress's `supportFile`, wherever they are. They run before the tests as
     the config does. Tests and specs it names, such as by a `testMatch`, are left out."""
     whole = config.get("whole", [])
     if not whole:
@@ -122,7 +122,9 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
     for path in files:
         name = PurePosixPath(path).name
         if _SCRIPT.fullmatch(name.lower()) and not _MARKED.fullmatch(name.lower()) and path not in specs:
-            scripts.setdefault(name.encode(), set()).add(path)
+            # A runner resolves a name without its extension too, as in `./test/setup`.
+            for word in {name, PurePosixPath(name).stem}:
+                scripts.setdefault(word.encode(), set()).add(path)
     found = set()
     for path in sorted(files):
         if not matches(path, whole):

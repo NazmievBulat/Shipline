@@ -73,10 +73,10 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str, str] | N
                 return None
         except (TypeError, KeyError, ValueError, RecursionError):
             return None
-        # A Go test is a package, so a note naming only the package, at no test file, is the
-        # same note for every failure in it: it can never match the parent's.
-        if (kind == "go" and fields.keys() <= {"selector", "test"}
-                and not str(note.get("path") or "").endswith("_test.go")):
+        # A note without the failing test's name, at no file, is the same note for every
+        # failure of its package or spec: it can never match the parent's.
+        name = fields.get("name")
+        if not (isinstance(name, str) and name.strip()) and note.get("path") in (None, "", ".github"):
             identity = _Unmatched()
         return kind, test, identity
     path = note.get("path")

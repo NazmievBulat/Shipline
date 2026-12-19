@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from workflow.selection_break_134 import Repo, _names
+from workflow.selection_break_134 import SCRIPTS, Repo, _names
 
 needs_go = pytest.mark.skipif(not shutil.which("go"), reason="Go is not installed")
 needs_ts = pytest.mark.skipif(not (shutil.which("tsc") and shutil.which("node")),
@@ -296,13 +298,17 @@ def _package_note(**extra) -> dict:
 
 @needs_go
 def test_a_note_naming_only_a_package_is_never_earlier(tmp_path: Path) -> None:
-    """A Go note naming only the package is the same note for every failure in it, so it never
-    matches the parent's, in one or two attempts: the merge's failure is its own, a miss. With
-    the test's name, or at its test file, the same note is `EARLIER`, and another name is not."""
+    """A Go note without the test's name (none, empty, null, or only another key) is the same
+    note for every failure in its package, so it never matches the parent's, in one or two
+    attempts: the merge's failure is its own, a miss. With the test's name, or at its test
+    file, the same note is `EARLIER`, and another name or file is not."""
     made, commits = _history(tmp_path)
     named = _package_note(name="TestV")
     at_file = {**_package_note(), "path": "server/leaf/leaf_test.go", "start_line": 3, "end_line": 3}
     pairs = [("package-only", _package_note(), _package_note(), False),
+             ("empty-name", _package_note(name=""), _package_note(name=""), False),
+             ("null-name", _package_note(name=None), _package_note(name=None), False),
+             ("other-key", _package_note(attempt=1), _package_note(attempt=1), False),
              ("named", named, named, True),
              ("another-name", named, _package_note(name="TestW"), False),
              ("at-file", at_file, at_file, True),
@@ -327,6 +333,8 @@ CONFIGS = {
     "jest": ("web/jest.config.ts", 'export default {{setupFilesAfterEnv: ["<rootDir>/{relative}"]}};\n'),
     "vitest": ("web/vitest.config.ts", 'export default {{test: {{setupFiles: ["./{relative}"]}}}};\n'),
     "json": ("web/jest.config.json", '{{"setupFiles": ["<rootDir>/{relative}"]}}\n'),
+    # Jest and Vitest resolve a setup file named without its extension.
+    "extensionless": ("web/jest.config.ts", 'export default {{setupFilesAfterEnv: ["<rootDir>/{bare}"]}};\n'),
 }
 
 
@@ -336,7 +344,8 @@ def _named_repo(tmp_path: Path, place: str, config: str, chain: str, target: str
     relative = Path(*[".."] * (len(Path(path).parent.parts)), place).as_posix()
     settings = json.loads((made.repo / "shipline.json").read_text())
     settings["ts"]["whole"] = [path]
-    made.commit({path: text.format(relative=relative), "shipline.json": json.dumps(settings)})
+    made.commit({path: text.format(relative=relative, bare=relative.removesuffix(".ts")),
+                 "shipline.json": json.dumps(settings)})
     return made
 
 
@@ -372,3 +381,35 @@ def test_a_whole_file_naming_its_setup_keeps_the_rest_narrow(tmp_path: Path, pla
     assert not suite["whole"] and suite["tests"] == ["web/src/plain.test.ts"], suite
     plan = made.answer("jobs", base)
     assert not plan["whole"] and _names(plan) == {"CI: unit (2 of 3)"}, plan
+
+
+@pytest.mark.parametrize("selector, test", [("go", "./leaf"), ("ts", "web/specs/a.spec.ts")])
+@pytest.mark.parametrize("extra, path, matches", [
+    ({}, ".github", False), ({}, None, False), ({"name": ""}, ".github", False),
+    ({"name": None}, ".github", False), ({"name": 3}, ".github", False), ({"attempt": 1}, ".github", False),
+    ({"name": "lists items"}, ".github", True), ({}, "web/specs/a.spec.ts", True),
+])
+def test_a_selector_note_matches_itself_only_when_it_names_a_case(
+        selector: str, test: str, extra: dict, path: str | None, matches: bool) -> None:
+    """For every selector: the same `Shipline failing test` note read twice is one failure only
+    when it names the failing test, or sits at a file."""
+    note = {"path": path, "annotation_level": "failure", "title": "Shipline failing test",
+            "message": json.dumps({"selector": selector, "test": test, **extra})}
+    done = subprocess.run([sys.executable, "-B", "-c", textwrap.dedent(_EVIDENCE), str(SCRIPTS), json.dumps(note)],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    kind, named, same = json.loads(done.stdout)
+    assert (kind, named) == (selector, test)
+    assert same is matches, done.stdout
+
+
+_EVIDENCE = """\
+    import json, sys
+    sys.path.insert(0, sys.argv[1])
+    from types import SimpleNamespace
+    import select_backtest
+    note = json.loads(sys.argv[2])
+    selection = SimpleNamespace(config=SimpleNamespace(ts=None, go=None))
+    first, second = (select_backtest._test_evidence(dict(note), selection) for _ in range(2))
+    print(json.dumps([first[0], first[1], first == second]))
+    """

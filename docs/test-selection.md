@@ -66,8 +66,8 @@ dependency manifests and global source files cause whole runs, and so does every
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
 file names by its path, such as a test config's `globalSetup`. A `ts.whole` script is read
 wherever it is, inside the roots or not, such as a Vitest setup file beside them or a Cypress
-support file, and so is a script a `ts.whole` file names by its file name, such as the
-`setupFiles` of a test config, other than a test or spec. If one cannot be read, the selection
+support file, and so is a script a `ts.whole` file names by its file name, with or without
+its extension, such as the `setupFiles` of a test config, other than a test or spec. If one cannot be read, the selection
 runs whole. A package manifest or lockfile
 outside the roots, such as a workspace package's `package.json`, is an input of every file
 the graph holds below it, since it decides which file an import of that package runs.
@@ -343,9 +343,9 @@ failed attempts that later passed on retry. A failing annotation naming a TypeSc
 spec or a package's Go test file identifies the test. CI can alternatively add an annotation
 titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts","name":"lists items"}`. For Go use the
-same package argument returned in `tests`, and put the failing test's name in `name`: a Go
-note that names only a package, at no test file, is the same for every failure in it, so it
-never counts as a failure main's parent already showed. The exact check name identifies an omitted matrix row or
+same package argument returned in `tests`. Put the failing test's name in `name`: a note
+without one, at no file, is the same for every failure of its package or spec, so it never
+counts as a failure main's parent already showed. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a failure the same check already
