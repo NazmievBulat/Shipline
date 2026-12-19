@@ -195,6 +195,10 @@ def test_a_reader_keeps_what_it_keeps_when_it_changes_itself(reader_answers: dic
     if kind == "index.md" and found == "named":
         # Documentation outside a data glob names files without reading them.
         return
+    if kind == "load.go" and place == "module":
+        # A Go source in the module is placed by the Go graph; a wrapper naming its basename
+        # does not read it.
+        own = {f"own {index:03d}"}
     assert _covers(data["jobs"], reader["jobs"], "matrix"), (data["jobs"], reader["jobs"])
     # A suite runs whole for any change its graph does not hold, but a reader that another
     # selector claims, a TypeScript file outside the Go module, is left to that selector.
@@ -293,6 +297,102 @@ def test_a_long_chain_of_data_is_read_once(tmp_path: Path) -> None:
     [answer] = _evaluate(made, [{"data/c0299.json"}])
     assert time.monotonic() - started < 20
     assert _names(answer["jobs"]) == {"check"} and answer["data"]["tests"] == ["tools/check.sh"], answer
+
+
+def test_a_schema_that_names_a_file_runs_the_whole_matrix(tmp_path: Path) -> None:
+    """A schema that refers to a shared file reads it: the shared file's change runs whole, as
+    the schema's own change does."""
+    files = {"schemas/order.json": '{"$ref": "../shared/common.json"}\n', "shared/common.json": "{}\n",
+             "data/a.json": "{}\n", "tools/check.sh": "validate data/a.json\n"}
+    made = Repo(tmp_path, files, {"repository": REPOSITORY,
+                                  "data": {"paths": ["data/**"], "schemas": ["schemas/**"]},
+                                  "jobs": {"shared": {"paths": ["shared/**"]}, "check": {"paths": ["tools/**"]}}})
+    [answer] = _evaluate(made, [{"shared/common.json"}])
+    assert answer["jobs"]["whole"], answer["jobs"]
+    assert answer["jobs"]["reasons"] == ["data schema changed: schemas/order.json reads shared/common.json"]
+
+
+@needs_both
+def test_a_long_chain_of_data_that_reads_is_placed_once(tmp_path: Path) -> None:
+    """Each YAML file includes the one before it: each is placed once, not once per path to it."""
+    files = {f"data/c{at:02d}.yaml": f"include: c{at - 1:02d}.yaml\n" for at in range(1, 30)}
+    files.update({"data/c00.yaml": "a: 1\n", "tools/check.sh": "load data/c29.yaml\n"})
+    made = Repo(tmp_path, files, {"repository": REPOSITORY, "data": {"paths": ["data/**"]},
+                                  "jobs": {"check": {"paths": ["tools/**"]}, "data": {"paths": ["data/**"]}}})
+    started = time.monotonic()
+    [answer] = _evaluate(made, [{"data/c00.yaml"}])
+    assert time.monotonic() - started < 20
+    assert _names(answer["jobs"]) == {"check", "data"}, answer["jobs"]
+
+
+TS_SETUP = {"web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["**/*.ts"]}',
+            "web/test/setup.ts": 'import "./mocks";\nexport {};\n',
+            "web/test/mocks.ts": "export const m = 1;\n(globalThis as any).answer = 42;\n",
+            "web/types/api.ts": "export interface Api { a: number }\n",
+            "web/src/env.d.ts": 'declare const API: import("../types/api").Api;\n',
+            "web/a.spec.ts": 'import {m} from "./test/mocks";\nimport "./types/api";\nexport const s = m;\n',
+            "web/b.spec.ts": "export const s: number = API.a + (globalThis as any).answer;\n"}
+
+
+@needs_both
+@pytest.mark.parametrize("changed", ["web/test/mocks.ts", "web/types/api.ts"])
+def test_a_module_that_typescript_setup_imports_runs_every_spec(tmp_path: Path, changed: str) -> None:
+    """A module a `ts.whole` file imports, or a type a global declaration imports, reaches every
+    spec, as the setup file or the declaration does."""
+    made = Repo(tmp_path, TS_SETUP, {"repository": REPOSITORY,
+                                     "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json",
+                                            "whole": ["web/test/setup.ts"]},
+                                     "jobs": {"a": {"ts": ["web/a.spec.ts"]}, "b": {"ts": ["web/b.spec.ts"]}}})
+    [answer] = _evaluate(made, [{changed}])
+    assert answer["ts"]["whole"], answer["ts"]
+    assert _names(answer["jobs"]) == {"a", "b"}, answer["jobs"]
+
+
+@needs_both
+def test_a_file_named_like_a_source_does_not_read_it(tmp_path: Path) -> None:
+    """A `package.json` that names its own `src/index.ts` does not read another package's
+    `index.ts`: the import graph places a TypeScript source."""
+    files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+             "web/a/src/index.ts": "export const a = 1;\n",
+             "web/a/a.spec.ts": 'import {a} from "./src/index";\nexport const s = a;\n',
+             "web/b/src/index.ts": "export const b = 1;\n",
+             "web/b/b.spec.ts": 'import {b} from "./src/index";\nexport const s = b;\n',
+             "web/b/package.json": '{"name":"b","main":"src/index.ts"}\n'}
+    made = Repo(tmp_path, files, {"repository": REPOSITORY,
+                                  "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+                                  "jobs": {"a": {"ts": ["web/a/**"]}, "b": {"ts": ["web/b/**"]}}})
+    [answer] = _evaluate(made, [{"web/a/src/index.ts"}])
+    assert answer["ts"]["tests"] == ["web/a/a.spec.ts"] and _names(answer["jobs"]) == {"a"}, answer
+
+
+_BACKTEST = """
+import json, sys, tempfile
+from pathlib import Path
+import select_backtest, select_jobs, workflow_config
+config = workflow_config.load(runner_settings=False)
+root = Path.cwd().resolve()
+changed = {"server/leaf/testdata/v2.json"}
+answers = [select_jobs.Selection(root, config, changed).suite("go").json()]
+with tempfile.TemporaryDirectory() as folder:
+    checkout, inventory, links = select_backtest._snapshot(root, "HEAD", Path(folder).resolve())
+    answers.append(select_jobs.Selection(checkout, config, changed, inventory=inventory,
+                                         live_checkout=root, links=links).suite("go").json())
+print(json.dumps(answers))
+"""
+
+
+@needs_go
+def test_a_backtest_reads_a_link_as_the_live_selection_does(tmp_path: Path) -> None:
+    files = {**GO_FILES, "server/leaf/testdata/v2.json": "{}\n",
+             "server/leaf/leaf_test.go": 'package leaf\nconst Current = "testdata/current.json"\n'}
+    made = Repo(tmp_path, files, _TESTDATA)
+    (made.repo / "server/leaf/testdata/current.json").symlink_to("v2.json")
+    made.git("add", "-A")
+    made.git("commit", "--quiet", "-m", "Link")
+    done = made.python(_BACKTEST)
+    assert done.returncode == 0, done.stderr
+    live, backtest = json.loads(done.stdout)
+    assert live == backtest and "./leaf" in live["tests"], (live, backtest)
 
 
 # 2. A whole-suite request read from the wrong commit.

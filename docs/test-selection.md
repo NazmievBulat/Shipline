@@ -44,7 +44,8 @@ Use `ts.tests` to supply checkout-relative spec and test globs. Its default disc
 `*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or
 `.cjs` extensions. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
-dependency manifests and global source files cause whole runs.
+dependency manifests and global source files cause whole runs, and so does every module that
+setup, a `ts.whole` file or a global source imports, directly or in turn.
 
 Provide Node.js and the project's TypeScript compiler version in the trusted runner setup.
 Shipline finds the compiler from `tsc` on `PATH` or from the absolute `typescript.js` entry point
@@ -135,7 +136,9 @@ runs. `data.readers` maps a data glob to checkout-relative code and spec globs, 
 paths constructed at runtime. Shipline also scans every tracked file for the changed file's
 path or name, except `shipline.json` and documentation outside the data globs (`.md`,
 `.markdown`, `.rst`, `.adoc`, and a `README`, `LICENSE`, `NOTICE`, `CHANGELOG`, `AUTHORS` or
-`COPYING` without a suffix). A tracked symbolic link names its target. Each file is read once.
+`COPYING` without a suffix). A tracked symbolic link names its target. Each file is read once
+for the basenames of tracked files; a name it did not record, such as a deleted file's or one
+with a space, is searched for once more.
 
 Every file that names a changed data file, or that `data.readers` declares, is a reader, wherever
 it is and whether a data glob matches it or not: code, scripts, build files such as a `Makefile`
@@ -198,9 +201,12 @@ selector claims, such as a migration outside every module and root, runs the job
 is not data, and every reader that is not data, is also scanned for readers by name, as data
 is, and so are those readers in turn; the jobs they reach run as well. Examples are a CI script
 that runs a seed inside the Go module, and a Go test that runs a migration script. Those
-readers only add jobs; a reader that is CI configuration adds none and is not followed. A suite
-adds, in the same way, the tests its graph reaches through such readers, such as a test that
-reads a file another package embeds. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
+readers only add jobs; a reader that is CI configuration adds none and is not followed, and a
+reader that is a data schema runs the whole matrix. A Go or TypeScript source that its own
+graph holds is placed by that graph alone: a file that names its basename, such as a
+`package.json` naming `src/index.ts`, is not taken to read it. A suite adds, in the same way,
+the tests its graph reaches through such readers, such as a test that reads a file another
+package embeds, and runs whole for a schema among them. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
 runs that selector's jobs, as it runs its suite whole.
 

@@ -109,20 +109,24 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
                 yield "HIT", f"{name} included {kind} {test}"
 
 
-def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
-    """Read Git objects without running checkout filters, worktree hooks or symlinks."""
+def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str], dict[str, str]]:
+    """Read Git objects without running checkout filters, worktree hooks or symlinks. A link
+    is not made; its target is returned, since a link names its target."""
     checkout = folder / "tree"
     checkout.mkdir()
     objects = {}
     paths = set()
+    links: dict[str, str] = {}
     for entry in filter(None, git(root, "ls-tree", "-r", "-z", "--full-tree", commit).split("\0")):
         metadata, name = entry.split("\t", 1)
         mode, _, oid = metadata.split()
         if not relative(name):
             raise Unavailable("a historical filename cannot be represented safely")
         paths.add(name)
-        if mode in ("100644", "100755"):
+        if mode in ("100644", "100755", "120000"):
             objects[name] = oid
+        if mode == "120000":
+            links[name] = ""
     try:
         with tempfile.TemporaryFile(dir=folder) as blobs:
             subprocess.run(
@@ -136,6 +140,13 @@ def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
                 header = blobs.readline().split()
                 if len(header) != 3 or header[:2] != [oid.encode(), b"blob"] or not header[2].isdigit():
                     raise Unavailable("a historical blob is unavailable")
+                if name in links:
+                    size = int(header[2])
+                    pointer = blobs.read(size)
+                    if len(pointer) != size or blobs.read(1) != b"\n":
+                        raise Unavailable("a historical blob was incomplete")
+                    links[name] = os.fsdecode(pointer)
+                    continue
                 target = checkout / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as copied:
@@ -150,7 +161,7 @@ def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str]]:
                     raise Unavailable("a historical blob was incomplete")
     except (OSError, subprocess.SubprocessError):
         raise Unavailable("a historical tree could not be copied") from None
-    return checkout, paths
+    return checkout, paths, links
 
 
 def run(config: workflow_config.Config, pulls: list[tuple[int, str, str]], api=ci_proof.read,
@@ -176,9 +187,9 @@ def run(config: workflow_config.Config, pulls: list[tuple[int, str, str]], api=c
                 } - changed:
                     whole = "the merge diff does not establish all pull request paths"
             with tempfile.TemporaryDirectory(prefix="shipline-backtest-") as folder:
-                checkout, inventory = _snapshot(root, merged, Path(folder).resolve())
+                checkout, inventory, links = _snapshot(root, merged, Path(folder).resolve())
                 selection = Selection(checkout, config, changed, whole,
-                                      inventory=inventory, live_checkout=root)
+                                      inventory=inventory, live_checkout=root, links=links)
                 suites = {kind: selection.suite(kind) for kind in SELECTORS if getattr(config, kind)}
                 plan = selection.jobs() if config.jobs else None
                 counts = [

@@ -43,22 +43,31 @@ _TOKEN = re.compile(rb"[\w.-]+")
 
 
 class Names:
-    """Which tracked files name which file names. Each file is read once, however many files a
-    selection asks about: a name counts where it stands alone, between characters that cannot
-    be part of a file name, so an index of the words in each file answers every name."""
+    """Which tracked files name which file names. A name counts where it stands alone, between
+    characters that cannot be part of a file name, so one pass over each file records where
+    every tracked basename stands. Each file is read once; a name the pass did not record, such
+    as a deleted file's or one with a space, is searched for once, with the others asked
+    about at the same time."""
 
-    def __init__(self, root: Path, files: set[str]):
+    def __init__(self, root: Path, files: set[str], links: dict[str, str] | None = None):
         self.root = root
         self.files = sorted(path for path in files if path != FILE)
+        # A link's target, where the checkout holds no link, such as a backtest's snapshot.
+        self.links = links or {}
         self._index: dict[bytes, set[str]] | None = None
+        self._wanted = {name for path in self.files
+                        if _TOKEN.fullmatch(name := PurePosixPath(path).name.encode())}
+        self._searched: dict[str, set[str]] = {}
+        self._candidates: dict[tuple[str, ...], set[str]] = {}
 
     def _text(self, source: str) -> bytes | None:
+        if source in self.links:
+            return os.fsencode(self.links[source])
         path = self.root / source
         try:
             if path.is_symlink():
                 # A link names its target, as a reader names a file.
-                parent = PurePosixPath(source).parent.as_posix()
-                inside(self.root, parent)
+                inside(self.root, PurePosixPath(source).parent.as_posix())
                 return os.fsencode(os.readlink(path))
             if path.is_dir():
                 # A submodule's files are not this checkout's.
@@ -69,29 +78,43 @@ class Names:
                 return None
             raise Unavailable("a potential data reader could not be read") from None
 
+    def candidates(self, data: list[str]) -> set[str]:
+        """The files that can read: all but documentation outside the data globs."""
+        key = tuple(data)
+        if key not in self._candidates:
+            self._candidates[key] = {path for path in self.files
+                                     if not document(path) or matches(path, data)}
+        return self._candidates[key]
+
     def named(self, names: set[str]) -> dict[str, set[str]]:
         """The files that name each name."""
         if self._index is None:
             self._index = {}
             for source in self.files:
-                for word in set(_TOKEN.findall(self._text(source) or b"")):
+                text = self._text(source) or b""
+                for word in self._wanted.intersection(_TOKEN.findall(text)):
                     self._index.setdefault(word, set()).add(source)
+                del text
         found = {}
-        odd = set()
+        missing = set()
         for name in names:
-            if _TOKEN.fullmatch(name.encode()):
+            if name.encode() in self._wanted:
                 found[name] = set(self._index.get(name.encode(), ()))
+            elif name in self._searched:
+                found[name] = set(self._searched[name])
             else:
-                odd.add(name)
-        if odd:
-            # A name with a character outside the index, such as a space, is searched for.
+                missing.add(name)
+        if missing:
             pattern = re.compile(rb"(?<![\w.-])(?:" + b"|".join(
-                re.escape(name.encode()) for name in sorted(odd)) + rb")(?![\w.-])")
-            for name in odd:
-                found[name] = set()
+                re.escape(name.encode()) for name in sorted(missing, key=len, reverse=True))
+                + rb")(?![\w.-])")
+            for name in missing:
+                self._searched[name] = set()
             for source in self.files:
                 for match in pattern.finditer(self._text(source) or b""):
-                    found[match[0].decode()].add(source)
+                    self._searched[match[0].decode()].add(source)
+            for name in missing:
+                found[name] = set(self._searched[name])
         return found
 
 
@@ -126,8 +149,7 @@ def readers(root: Path, files: set[str], paths: set[str], config: dict,
     names = names or Names(root, files)
     # Documentation names files without reading them. Inside a data glob it is plain data that
     # passes a change on, such as a page of fixtures that embeds an image.
-    candidates = {path for path in files
-                  if path != FILE and (not document(path) or matches(path, data))}
+    candidates = names.candidates(data)
     edges: dict[str, set[str]] = {}
     frontier = set(paths)
     while frontier:

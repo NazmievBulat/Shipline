@@ -62,14 +62,16 @@ def job_parts(jobs: dict) -> list[JobPart]:
 class Selection:
     def __init__(self, root: Path, config: workflow_config.Config, changed: set[str],
                  whole: str | None = None, *, inventory: set[str] | None = None,
-                 live_checkout: Path | None = None):
+                 live_checkout: Path | None = None, links: dict[str, str] | None = None):
         self.root = root
         self.config = config
         self.changed = changed
         self.whole = whole
         self.inventory = inventory
         self.live_checkout = live_checkout or root
+        self.links = links
         self._namers: dict[str, set[str]] = {}
+        self._placed: dict[str, set[str] | str] = {}
 
     @cached_property
     def files(self) -> set[str]:
@@ -89,7 +91,7 @@ class Selection:
 
     @cached_property
     def names(self) -> select_data.Names:
-        return select_data.Names(self.root, self.files)
+        return select_data.Names(self.root, self.files, self.links)
 
     def data(self, path: str) -> bool:
         return bool(self.config.data) and bool(select_data.data_paths({path}, self.config.data))
@@ -103,25 +105,40 @@ class Selection:
     def data_readers(self) -> dict[str, set[str]]:
         return self.namers({path for path in self.changed if self.data(path)})
 
-    def loose(self, path: str) -> set[str]:
-        """Readers, found by name as for data, of a file that is not data, such as a script a
-        CI step runs or a seed that Go code loads. In the job matrix their jobs run besides the
-        file's own jobs."""
-        if self.data(path):
-            return set()
-        return self.namers({path})[path] - {path}
+    def held(self, path: str) -> bool:
+        """Whether the graph of the file's own language holds it, such as a Go source in the
+        module. That graph places it; a file naming its basename, such as a `package.json`
+        naming `index.ts`, does not read it."""
+        for kind in languages(path):
+            loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
+            if loaded and not isinstance(loaded, str) and path in (
+                    loaded if kind == "go" else loaded[0]).owners:
+                return True
+        return False
 
     def soft(self, path: str) -> set[str]:
         """The readers of a file that is not data, and their readers in turn, such as a script
-        that runs a migration and the test that runs the script. A reader that is CI
-        configuration is left out: it names every script it runs."""
-        found, pending = set(), [path]
-        while pending:
-            for reader in sorted(self.loose(pending.pop()) - found - {path}):
-                if not self.whole_for("data", reader):
+        that runs a migration and the test that runs the script. CI configuration is left out:
+        it names every script it runs. A schema is kept, and not followed: it runs whole."""
+        found, frontier = set(), {path}
+        while frontier:
+            level = self.namers({source for source in frontier
+                                 if not self.data(source) and not self.held(source)})
+            frontier = set()
+            for readers in level.values():
+                for reader in readers - found - {path}:
+                    if reader == workflow_config.FILE or under(reader, ".github/workflows"):
+                        continue
                     found.add(reader)
-                    pending.append(reader)
+                    if not self.whole_for("data", reader):
+                        frontier.add(reader)
         return found
+
+    def _soft_whole(self, path: str, readers: set[str]) -> str | None:
+        for reader in sorted(readers):
+            if reason := self.whole_for("data", reader):
+                return f"{reason} reads {path}"
+        return None
 
     @cached_property
     def go_graph(self) -> Graph | str:
@@ -138,6 +155,22 @@ class Selection:
         except Unavailable as error:
             return str(error)
 
+    @cached_property
+    def ts_setup(self) -> set[str]:
+        """TypeScript inputs every spec sees, such as global declarations and `ts.whole` files,
+        and every module they import in turn."""
+        loaded = self.ts_graph
+        if not self.config.ts or isinstance(loaded, str):
+            return set()
+        graph, setup = loaded
+        closure = setup | {path for path in graph.owners if select_ts.setup(path, self.config.ts)}
+        pending = list(closure)
+        while pending:
+            for imported in graph.imports.get(pending.pop(), set()) - closure:
+                closure.add(imported)
+                pending.append(imported)
+        return closure
+
     def built(self, source: str) -> bool:
         """Whether a Go or TypeScript graph holds the file, such as a Go or TypeScript source or
         a file a Go package embeds."""
@@ -145,7 +178,7 @@ class Selection:
             loaded = getattr(self.config, kind) and (self.go_graph if kind == "go" else self.ts_graph)
             if not loaded or isinstance(loaded, str):
                 continue
-            graph, setup = (loaded, set()) if kind == "go" else loaded
+            graph, setup = (loaded, set()) if kind == "go" else (loaded[0], self.ts_setup)
             if source in graph.owners or source in setup:
                 return True
         return False
@@ -208,7 +241,7 @@ class Selection:
             graph, setup = self.go_graph, set()
         else:
             loaded = self.ts_graph
-            graph, setup = (loaded, set()) if isinstance(loaded, str) else loaded
+            graph, setup = (loaded, set()) if isinstance(loaded, str) else (loaded[0], self.ts_setup)
         if isinstance(graph, str):
             return None, graph
         if sources & setup:
@@ -257,19 +290,21 @@ class Selection:
                 # The data selector returns reader paths. Count the distinct readers across
                 # configured data files, including files deleted in the proposed change.
                 data = select_data.data_paths(self.files | self.changed, config)
-                readers = {path: {reader for reader in found if not self.plain(reader)}
-                           for path, found in self.namers(data).items()}
-                total = len(set().union(*readers.values()))
+                found = {path: {reader for reader in namers if not self.plain(reader)}
+                         for path, namers in self.namers(data).items()}
+                total = len(set().union(*found.values()))
             if self.whole:
                 return Answer(set(), total, self.whole, True)
             if not self.changed:
                 return Answer(set(), total, "no changed files")
             tests = set()
+            # One scan finds the files naming every changed file.
+            self.namers(set(self.changed))
             for path in sorted(self.changed):
                 if reason := self.whole_for(kind, path):
                     return Answer(set(), total, reason, True)
                 if kind == "data":
-                    picks, reason = readers.get(path, set()), None
+                    picks, reason = found.get(path, set()), None
                     if not picks:
                         reason = f"unmapped data input: {path}"
                 else:
@@ -279,18 +314,27 @@ class Selection:
                     return Answer(set(), total, reason or f"unmapped {kind} input: {path}", True)
                 tests.update(picks)
                 if kind != "data":
-                    tests.update(self._soft_tests(kind, {path} | readers))
+                    soft = self._soft_tests(kind, {path} | readers)
+                    if isinstance(soft, str):
+                        return Answer(set(), total, soft, True)
+                    tests.update(soft)
             return Answer(tests, total, "selected by data readers" if kind == "data"
                           else f"selected by {kind} dependencies and data readers")
         except Unavailable as error:
             return Answer(set(), total, self.whole or str(error), True)
 
-    def _soft_tests(self, kind: str, sources: set[str]) -> set[str]:
+    def _soft_tests(self, kind: str, sources: set[str]) -> set[str] | str:
         """Tests the graph reaches through the readers of a changed file or of its readers
-        that name it, such as a test that reads a file a package embeds. They only add tests."""
+        that name it, such as a test that reads a file a package embeds. They only add tests;
+        a schema among them runs whole."""
         loaded = self.go_graph if kind == "go" else self.ts_graph
         graph = loaded if kind == "go" else loaded[0]
-        readers = set().union(*(self.soft(source) for source in sources if not self.data(source)))
+        readers = set()
+        for source in sorted(sources):
+            found = self.soft(source)
+            if reason := self._soft_whole(source, found):
+                return reason
+            readers |= found
         return graph.reached(readers & graph.owners.keys())
 
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
@@ -305,7 +349,7 @@ class Selection:
             else:
                 loaded = self.ts_graph
                 graph = loaded[0] if isinstance(loaded, tuple) else loaded
-                reached |= isinstance(loaded, tuple) and bool(sources & loaded[1])
+                reached |= isinstance(loaded, tuple) and bool(sources & self.ts_setup)
             # An unreadable graph cannot show that a file is outside it: as in its suite, any
             # change reaches every job of that selector.
             if reached or isinstance(graph, str) or bool(sources & graph.owners.keys()):
@@ -341,7 +385,7 @@ class Selection:
                     direct.add(part.name)
         return direct
 
-    def _own(self, parts: list[JobPart], kinds: set[str], path: str) -> set[str]:
+    def _own(self, parts: list[JobPart], kinds: set[str], path: str) -> set[str] | str:
         """The jobs a file that is not plain data reaches as a change of its own: its graph and
         `paths` jobs. A file outside the data globs that no selector claims, such as a migration
         a Go test reads, also reaches the jobs of the readers that name it. They only add jobs:
@@ -350,7 +394,10 @@ class Selection:
         direct = self._direct(parts, kinds, path, {path})
         if not direct:
             return direct
-        for reader in sorted(self.soft(path)):
+        readers = self.soft(path)
+        if reason := self._soft_whole(path, readers):
+            return reason
+        for reader in sorted(readers):
             direct |= self._direct(parts, kinds, reader, {reader})
         return direct
 
@@ -375,6 +422,8 @@ class Selection:
                 return f"{reason} reads {path}"
         direct = (self._direct(parts, kinds, path, {path} | readers) if self.data(path)
                   else self._own(parts, kinds, path))
+        if isinstance(direct, str):
+            return direct
         if not direct:
             return f"change reaches no configured job: {path}"
         # Each reader that is not plain data must reach a job of its own, as it would if it
@@ -384,13 +433,15 @@ class Selection:
                 continue
             if self.data(reader):
                 # Data that reads too, such as a manifest that includes the changed file, is
-                # placed by its own readers, as it is when it changes itself.
-                reached = self._place(parts, kinds, reader, self.namers({reader})[reader],
-                                      placing | {path})
-                if isinstance(reached, str):
-                    return reached
+                # placed by its own readers, as it is when it changes itself. Each is placed once.
+                if reader not in self._placed:
+                    self._placed[reader] = self._place(parts, kinds, reader, self.namers({reader})[reader],
+                                                       placing | {path})
+                reached = self._placed[reader]
             else:
                 reached = self._own(parts, kinds, reader)
+            if isinstance(reached, str):
+                return reached
             if not reached:
                 return f"change reaches no configured job: {reader} reads {path}"
             direct |= reached
