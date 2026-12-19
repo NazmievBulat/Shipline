@@ -552,7 +552,7 @@ def test_a_cloud_launcher_refused_for_its_limits_says_so_without_waiting(
     assert done.returncode == 1
     assert done.stderr.splitlines()[-1] == (
         "cloud-7 was not started: its scope does not hold its memory limits of 8 GB and 4 GB of "
-        "swap and CPU quota of 400% (memory.max missing, memory.swap.max missing, cpu.max missing missing)"
+        "swap and CPU quota of 400% (memory.max missing, memory.swap.max missing, cpu.max missing)"
     )
     assert workflow.calls("claude --effort") == []
     assert workflow.calls("sleep") == []

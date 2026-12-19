@@ -1206,7 +1206,7 @@ check_session_limits() {
 # What the session's scope runs first, before its command: the command runs only when the scope's
 # group holds the session's limits, and the note says either way. Called with the note, the
 # control group folder, the two memory limits in bytes, CPU percentage and the command.
-IN_SCOPE='group=$2$(sed -n "s/^0:://p" /proc/self/cgroup); { read -r memory <"$group/memory.max"; } 2>/dev/null || memory=missing; { read -r swap <"$group/memory.swap.max"; } 2>/dev/null || swap=missing; { read -r quota period <"$group/cpu.max"; } 2>/dev/null || quota=missing; if [[ $memory == "$3" && $swap == "$4" && $quota =~ ^[0-9]+$ && $period =~ ^[1-9][0-9]*$ ]] && ((10#$quota * 100 == $5 * 10#$period)); then echo "in place" >"$1"; exec bash -c "$6"; fi; echo "memory.max $memory, memory.swap.max $swap, cpu.max $quota ${period:-missing}" >"$1"; exit 1'
+IN_SCOPE='group=$2$(sed -n "s/^0:://p" /proc/self/cgroup); { read -r memory <"$group/memory.max"; } 2>/dev/null || memory=missing; { read -r swap <"$group/memory.swap.max"; } 2>/dev/null || swap=missing; { read -r quota period <"$group/cpu.max"; } 2>/dev/null || quota=missing; if [[ $memory == "$3" && $swap == "$4" && $quota =~ ^[0-9]+$ && $period =~ ^[1-9][0-9]*$ ]] && ((10#$quota * 100 == $5 * 10#$period)); then echo "in place" >"$1"; exec bash -c "$6"; fi; echo "memory.max $memory, memory.swap.max $swap, cpu.max $quota${period:+ $period}" >"$1"; exit 1'
 
 # The pane's own process: it only runs the scope's `systemd-run` as its child and ends with it.
 PANE_WAITS='"$@"; exit'

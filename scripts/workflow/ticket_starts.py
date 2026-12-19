@@ -1,7 +1,7 @@
 """The tick starts the next draft ticket by itself (AGENTS.md, "For the orchestrator session").
 
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
-    ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
+    ticket_starts.py pick <main> <snapshot> [program [codex-running]]
                                                start the next tickets when they may start
     ticket_starts.py machine-holds <main> [program [N]]
                                                why a start on the machine waits now, if it does
