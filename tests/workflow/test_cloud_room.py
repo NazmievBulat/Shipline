@@ -964,6 +964,44 @@ def test_a_pull_request_the_tick_merged_gets_no_reviewer_under_either_review_pro
         assert not (workflow.repo / ".local/workflow/cloud-7").exists()
 
 
+@pytest.mark.parametrize("state", ["OPEN", "MERGED"])
+@pytest.mark.parametrize("pick", ["pending", "released"])
+def test_review_program_codex_reviewer_meets_machine_admission_and_a_same_tick_merge(
+    workflow: Workflow, pick: str, state: str,
+) -> None:
+    """Under `review_program auto` with Claude tight, 7 has no screen work, so its reviewer is
+    Codex. The Codex count is 1 and no place is reserved. A pending machine pick for 8 holds that
+    place for reviews too, so 7 waits and no Codex reviewer starts; a released pick leaves it, so
+    one starts. Either way, a pull request the tick's own reading finds merged gets no reviewer
+    and no wait line, and a review routed to wait is not reported as a worker launch's
+    admission wait."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1, codex_workers=1, codex_review_reserve=0)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(), seven=95,
+                   seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat())
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "machine-pick-8").write_text("" if pick == "pending" else "released\n")
+    if state == "MERGED":
+        _, branch, head = (workflow.state / "pr" / "7").read_text().split()
+        (workflow.state / "pr-now").mkdir(exist_ok=True)
+        (workflow.state / "pr-now" / "7").write_text(f"MERGED {branch} {head}\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    starts = state == "OPEN" and pick == "released"
+    assert workflow.is_running("codex-7") == starts, done.stdout + done.stderr
+    assert workflow.is_running("review-7") == starts
+    assert not (notes / "cloud-7").exists()
+    assert ("7 waits" in done.stdout) == (state == "OPEN" and pick == "pending"), done.stdout
+    # A review's wait is no worker launch's admission wait for the wake.
+    assert not [path for path in notes.rglob("*") if path.is_file()
+                and "7 waits: the machine" in path.read_text(errors="replace")]
+
+
 @pytest.mark.parametrize(("review_program", "tight", "program", "manual"), [
     ("auto", False, "Claude (cloud)", False), ("auto", True, "Codex", False),
     ("claude", False, "Claude", False), ("claude", False, "Claude", True),
@@ -1352,6 +1390,8 @@ def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Wor
 
 
 def test_review_program_uses_reserved_places_before_worker_places(workflow: Workflow) -> None:
+    """Codex reviewers take the reserve and then any place within `codex_workers`; a worker
+    start leaves the reserve free of every running Codex session, reviews included."""
     workflow.add_pull_request(7, draft=False)
     workflow.add_pull_request(8)
     workflow.add_pull_request(9)
@@ -1361,30 +1401,18 @@ def test_review_program_uses_reserved_places_before_worker_places(workflow: Work
                                   "codex_review_reserve": 1, "codex_workers": 2}))
     defer = {"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "auto"}
     assert workflow.run("start", "review", "7", "codex", env=defer).returncode == 0
+    held = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
+    assert held.returncode == 75, held.stdout + held.stderr
+    assert "Codex review reserve (1 places of 2)" in held.stderr
+    second = workflow.run("start", "review", "10", "codex", env=defer)
+    assert second.returncode == 0, second.stdout + second.stderr
+    full = workflow.run("start", "worker", "9", "medium", "codex", env=defer)
+    assert full.returncode == 75, full.stdout + full.stderr
+    assert "Codex count full (2/2)" in full.stderr
+    assert workflow.run("stop", "review-7").returncode == 0
+    assert workflow.run("stop", "review-10").returncode == 0
     worker = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
     assert worker.returncode == 0, worker.stdout + worker.stderr
-    for args in (("worker", "9", "medium", "codex"), ("review", "10", "codex")):
-        held = workflow.run("start", *args, env=defer)
-        assert held.returncode == 75, held.stdout + held.stderr
-        assert "Codex count full (2/2)" in held.stderr
-    assert workflow.run("stop", "ticket-8").returncode == 0
-    overflow = workflow.run("start", "review", "10", "codex", env=defer)
-    assert overflow.returncode == 0, overflow.stdout + overflow.stderr
-
-
-@pytest.mark.parametrize(("workers", "reserve", "kept"), [(2, 2, 1), (2, 5, 1), (1, 2, 0), (3, 1, 1)])
-def test_review_reserve_always_leaves_a_codex_worker_place(
-    workflow: Workflow, workers: int, reserve: int, kept: int,
-) -> None:
-    workflow.add_pull_request(8)
-    config = workflow.repo / "shipline.json"
-    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
-                                  "codex_review_reserve": reserve, "codex_workers": workers}))
-
-    assert workflow.run("codex-worker-occupancy").stdout.strip() == str(kept)
-    started = workflow.run("start", "worker", "8", "medium", "codex",
-                           env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "auto"})
-    assert started.returncode == 0, started.stdout + started.stderr
 
 
 def test_review_program_does_not_start_a_codex_reviewer_on_a_draft(workflow: Workflow) -> None:
@@ -1441,8 +1469,8 @@ def test_review_program_claude_holds_a_review_of_an_open_pull_request(
 
     done = workflow.run_script("tick", env=env)
 
-    # A start deferred for memory fails the tick, as on main.
-    assert done.returncode == (0 if held == "tight" else 1), done.stdout + done.stderr
+    # A start deferred for memory waits for the next tick, as on main.
+    assert done.returncode == 0, done.stdout + done.stderr
     assert not workflow.is_running("review-7")
     assert ("7 waits" in done.stdout) == (held == "tight"), done.stdout
     reads = workflow.calls("gh pr view 7")
@@ -1864,70 +1892,10 @@ def _running_codex_worker(workflow: Workflow, number: int) -> None:
     (workflow.notes(number) / f"ticket-{number}.codex").touch()
 
 
-@pytest.mark.parametrize("review_program", ["claude", "auto"])
-@pytest.mark.parametrize("shadow", [False, True])
-def test_review_program_leaves_the_worker_program_codex_uncounted(
-    workflow: Workflow, review_program: str, shadow: bool,
+def test_review_program_holds_a_codex_build_for_the_reserve_whatever_the_worker_program(
+    workflow: Workflow,
 ) -> None:
-    """`codex_workers` and its reserve count the worker program auto's builds only."""
-    _running_codex_worker(workflow, 5)
-    workflow.add_pull_request(8)
-    env = {**_auto(workflow, codex_workers=1), "WORKFLOW_WORKER_PROGRAM": "codex"}
-    config = workflow.repo / "shipline.json"
-    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
-
-    done = workflow.run_script("tick", *(("--shadow",) if shadow else ()), env=env)
-
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "Codex" not in done.stdout + done.stderr
-    if shadow:
-        log = (workflow.repo / ".local/shipline/shadow.log").read_text()
-        assert "ticket-8 started" in log, log
-    else:
-        assert workflow.is_running("codex-8"), done.stdout + done.stderr
-
-
-def test_review_program_default_reserve_leaves_a_seventh_codex_build(workflow: Workflow) -> None:
-    for number in range(1, 7):
-        _running_codex_worker(workflow, number)
-    workflow.add_pull_request(8)
-    env = {**_automatic_review(workflow), "WORKFLOW_WORKER_PROGRAM": "codex"}
-
-    done = workflow.run_script("tick", env=env)
-
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert workflow.is_running("codex-8"), done.stdout + done.stderr
-
-
-@pytest.mark.parametrize(("default", "recorded", "held"), [
-    ("auto", None, True), ("codex", None, False), ("claude", None, False),
-    ("auto", "codex", False), ("codex", "auto", True), ("auto", "  auto\n", True),
-])
-def test_review_program_counts_a_codex_build_by_its_worker_program(
-    workflow: Workflow, default: str, recorded: str | None, held: bool,
-) -> None:
-    _running_codex_worker(workflow, 5)
-    workflow.add_pull_request(8)
-    config = workflow.repo / "shipline.json"
-    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
-                                  "codex_workers": 2, "codex_review_reserve": 1}))
-    if recorded is not None:
-        notes = workflow.repo / ".local/workflow"
-        notes.mkdir(parents=True, exist_ok=True)
-        (notes / "worker-program-8").write_text(recorded)
-
-    done = workflow.run("start", "worker", "8", "medium", "codex",
-                        env={"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": default})
-
-    if held:
-        assert done.returncode == 75, done.stdout + done.stderr
-        assert "Codex review reserve (1 places of 2)" in done.stderr
-    else:
-        assert done.returncode == 0, done.stdout + done.stderr
-        assert workflow.is_running("codex-8")
-
-
-def test_review_program_reads_the_default_worker_program_from_its_file(workflow: Workflow) -> None:
+    """Every Codex worker start leaves the reserve free, whatever its worker program."""
     _running_codex_worker(workflow, 5)
     workflow.add_pull_request(8)
     config = workflow.repo / "shipline.json"
@@ -1941,28 +1909,6 @@ def test_review_program_reads_the_default_worker_program_from_its_file(workflow:
 
     assert done.returncode == 75, done.stdout + done.stderr
     assert "Codex review reserve (1 places of 2)" in done.stderr
-
-
-def test_review_program_gives_a_codex_reviewer_its_reserve_beside_uncounted_builds(
-    workflow: Workflow,
-) -> None:
-    """Builds of the worker program codex may fill `codex_workers`; a review still takes a
-    reserved place."""
-    for number in (3, 4):
-        _running_codex_worker(workflow, number)
-    workflow.add_pull_request(7, draft=False)
-    env = {**_automatic_review(workflow, codex_workers=2, codex_review_reserve=1),
-           "WORKFLOW_WORKER_PROGRAM": "codex"}
-    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
-
-    done = workflow.run_script("tick", env=env)
-
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert workflow.is_running("codex-7"), done.stdout + done.stderr
-    workflow.add_pull_request(9, draft=False)
-    held = workflow.run("start", "review", "9", "codex", env={"WORKFLOW_DEFER_START": "1"})
-    assert held.returncode == 75, held.stdout + held.stderr
-    assert "Codex count full (3/2)" in held.stderr
 
 
 @pytest.mark.parametrize("left_by", ["same", "auto"])
@@ -2223,18 +2169,17 @@ def test_review_program_review_room_keeps_a_workers_first_life(
     assert state["ceiling"] == 2
 
 
-def test_review_program_codex_reviewer_waits_for_the_processors(workflow: Workflow) -> None:
-    """A Codex reviewer is a start on the machine like any other: it waits while the processors
-    are overloaded."""
+def test_review_program_codex_reviewer_does_not_go_by_load(workflow: Workflow) -> None:
+    """A Codex reviewer is a Codex start on the machine like any other: it follows the Codex
+    count and memory, not the load."""
     workflow.add_pull_request(7, draft=False)
     _automatic_review(workflow)
-    workflow.loadavg_file.write_text("1.00 6.01 1.00 1/100 1234\n")
+    workflow.loadavg_file.write_text("1.00 60.01 1.00 1/100 1234\n")
 
     done = workflow.run("start", "review", "7", "codex", env={"WORKFLOW_DEFER_START": "1"})
 
-    assert done.returncode == 75, done.stdout + done.stderr
-    assert "the processors are overloaded" in done.stderr
-    assert not workflow.is_running("codex-7")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
 
 
 def test_a_claude_review_starts_when_its_runs_cannot_be_kept(workflow: Workflow) -> None:
@@ -2291,19 +2236,24 @@ def test_review_program_review_room_keeps_one_launch_after_the_clock_is_set_back
 
 
 @pytest.mark.parametrize("review_program", ["claude", "auto"])
-def test_review_program_fails_the_tick_on_a_review_start_deferred_for_load_as_main_does(
+def test_review_program_defers_a_claude_review_start_held_for_load_as_main_does(
     workflow: Workflow, review_program: str,
 ) -> None:
-    """Only a start held by Codex's count or its start lock is no failure. A local Claude
-    reviewer deferred for the load fails the tick, as on `main`, whatever `review_program`."""
+    """A local Claude reviewer deferred for the load waits for the next tick and the tick
+    passes, as on `main`, whatever `review_program`."""
     workflow.add_pull_request(7, draft=False)
     config = workflow.repo / "shipline.json"
     config.write_text(json.dumps({**json.loads(config.read_text()),
-                                  "review_program": review_program}))
+                                  "review_program": review_program, "cloud_sessions": 1}))
     workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+    # Under `auto` the review is local Claude: screen work, Claude not tight, the cloud full.
+    workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    _full_cloud(workflow)
 
-    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude"})
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude",
+                                            "WORKFLOW_NOW": str(_NOW), "TZ": "UTC"})
 
     assert "load 9.00 over 5 minutes" in done.stdout + done.stderr, done.stdout + done.stderr
     assert not workflow.is_running("review-7")
-    assert done.returncode == 1, done.stdout + done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr

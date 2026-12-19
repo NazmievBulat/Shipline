@@ -131,6 +131,7 @@
     },
     "workflow": "shipline"
   },
+  "machine_starts_per_tick": 4,
   "machines": [
     {
       "name": "this machine"
@@ -197,6 +198,7 @@
       "whole_on_gate": true
     }
   },
+  "session_cpu_percent": 400,
   "session_prefix": "exampleapp",
   "share_limit": 1,
   "state_folder": ".local/shipline",

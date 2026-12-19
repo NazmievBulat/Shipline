@@ -500,16 +500,126 @@ if [[ -d $main/$SHIPLINE_STATE_FOLDER/cloud-events.pending ]]; then
   done < <(find "$main/$SHIPLINE_STATE_FOLDER/cloud-events.pending" -type f -print0 | sort -z)
 fi
 starts=$main/$SHIPLINE_STATE_FOLDER/ticket-starts.pending
-start_files=()
-start_lines=()
-if [[ -d $starts ]]; then
-  while IFS= read -r -d '' event; do
-    if lines=$(jq -er '.lines | map(strings) | select(length > 0) | join("; ")' "$event"); then
-      start_files+=("$event")
-      start_lines+=("$lines")
+read_start_notices() {
+  local event lines line expired lock mark retired cloud_ticket cloud_joined temporary index
+  local -a retained cloud_selected cloud_remaining
+  start_files=()
+  start_lines=()
+  if [[ -d $starts ]]; then
+    while IFS= read -r -d '' event; do
+      if lines=$(jq -er '.lines | map(strings) | select(length > 0) | join("\n")' "$event"); then
+        retained=()
+        expired=0
+        while IFS= read -r line; do
+          if [[ $line =~ ^([0-9]+)\ started\ elsewhere\ \(start\ in\ progress\)$ ]]; then
+            lock=$main/$SHIPLINE_STATE_FOLDER/start-${BASH_REMATCH[1]}.lock
+            # A competing start can end without leaving a start or wait that replaces its notice.
+            flock --shared --nonblock --conflict-exit-code 75 5 2>/dev/null 5<"$lock"
+            if (($? != 75)); then
+              expired=1
+              continue
+            fi
+          fi
+          retained+=("$line")
+          # Older picks queued a start notice before launching the reserved worker.
+          if [[ $line =~ ^started\ ([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+            mark=$main/$SHIPLINE_STATE_FOLDER/machine-pick-${BASH_REMATCH[1]}
+            retired=$main/$SHIPLINE_STATE_FOLDER/retired-machine-pick-${BASH_REMATCH[1]}
+            if [[ ( -f $mark && ! -s $mark ) || ( -f $retired && ! $event -nt $retired ) ]]; then
+              continue
+            fi
+          elif [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+            IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+            cloud_remaining=()
+            for cloud_ticket in "${cloud_selected[@]}"; do
+              cloud_ticket=${cloud_ticket# }
+              if [[ $cloud_ticket =~ ^([0-9]+)\ \(priority\ (blocker|high|medium|low)\)$ ]]; then
+                mark=$main/$SHIPLINE_STATE_FOLDER/cloud-pick-${BASH_REMATCH[1]}
+                retired=$main/$SHIPLINE_STATE_FOLDER/retired-cloud-pick-${BASH_REMATCH[1]}
+                # A manual completion supersedes this pick even while its own notice is pending.
+                if [[ -s $mark || ( -f $retired && ! $event -nt $retired ) ]]; then
+                  continue
+                fi
+              fi
+              cloud_remaining+=("$cloud_ticket")
+            done
+            ((${#cloud_remaining[@]})) || continue
+            if ((${#cloud_remaining[@]} != ${#cloud_selected[@]})); then
+              cloud_joined=$(printf '%s, ' "${cloud_remaining[@]}")
+              line="started ${#cloud_remaining[@]} in the cloud: ${cloud_joined%, }"
+            fi
+          fi
+          start_lines+=("$line")
+        done <<<"$lines"
+        if ((expired)) && [[ -z $shadow ]]; then
+          # Retire expired lines even if no check-in is due. Keep the event's original time
+          # when its remaining lines are compared with legacy selection cutoffs.
+          if (("${#retained[@]}" == 0)); then
+            rm -f -- "$event" || failed=1
+          elif temporary=$(mktemp "$starts/.pruned.XXXXXX"); then
+            if printf '%s\n' "${retained[@]}" | jq -Rn '{lines: [inputs]}' >"$temporary" &&
+                touch -r "$event" "$temporary"; then
+              mv -f -- "$temporary" "$event" || failed=1
+            fi
+            rm -f -- "$temporary" || failed=1
+          else
+            failed=1
+          fi
+        fi
+        (("${#retained[@]}" == 0)) || start_files+=("$event")
+      fi
+    done < <(find "$starts" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
+  fi
+  # A ticket's start, by the tick, in the cloud or elsewhere, replaces the waits queued for it
+  # before. A start still in progress replaces nothing: it may wait too. It is itself provisional:
+  # any later line for the ticket, a start or a wait, says what became of it and replaces it.
+  local -A started_later=() told_later=()
+  local -a kept_lines=()
+  for ((index = ${#start_lines[@]} - 1; index >= 0; index--)); do
+    line=${start_lines[index]}
+    if [[ $line =~ ^started\ [0-9]+\ in\ the\ cloud:\ (.+)$ ]]; then
+      IFS=, read -ra cloud_selected <<<"${BASH_REMATCH[1]}"
+      for cloud_ticket in "${cloud_selected[@]}"; do
+        if [[ ${cloud_ticket# } =~ ^([0-9]+)\ \(priority\  ]]; then
+          started_later[${BASH_REMATCH[1]}]=1
+          told_later[${BASH_REMATCH[1]}]=1
+        fi
+      done
+      kept_lines=("$line" "${kept_lines[@]}")
+      continue
     fi
-  done < <(find "$starts" -type f -name '*.json' ! -name '.*' -print0 | sort -z)
-fi
+    if [[ $line =~ ^([0-9]+)\ waits:\  && -n ${started_later[${BASH_REMATCH[1]}]:-} ]]; then
+      continue
+    fi
+    if [[ $line =~ ^([0-9]+)\ started\ elsewhere\ \(start\ in\ progress\)$ &&
+          -n ${told_later[${BASH_REMATCH[1]}]:-} ]]; then
+      continue
+    fi
+    if [[ $line =~ ^started\ ([0-9]+)($|\ \(priority\ ) ||
+          ( $line =~ ^([0-9]+)\ started\ elsewhere && $line != *'(start in progress)' ) ]]; then
+      started_later[${BASH_REMATCH[1]}]=1
+    fi
+    if [[ $line =~ ^started\ ([0-9]+)($|\ \(priority\ ) || $line =~ ^([0-9]+)\ (started\ elsewhere|waits:) ]]; then
+      told_later[${BASH_REMATCH[1]}]=1
+    fi
+    kept_lines=("$line" "${kept_lines[@]}")
+  done
+  start_lines=("${kept_lines[@]}")
+}
+
+finish_without_check_in() {
+  local event
+  if [[ -z $shadow ]]; then
+    for event in "$starts"/*.json; do
+      [[ -f $event ]] || continue
+      lock_phone || exit 1
+      read_start_notices
+      break
+    done
+  fi
+  exit "$failed"
+}
+
 decision_held=()
 decision_events=()
 decision_cursor=""
@@ -967,11 +1077,11 @@ if ((${#resent[@]} == 0)); then
     # Once attempted, LOOKED advances and failed delivery uses the usual retry pacing.
     :
   elif [[ -s $PENDING || -s $main_pending || -n $service_line || ${#handback_files[@]} -gt 0 || ${#cloud_files[@]} -gt 0 || ${#analysis_files[@]} -gt 0 || ${#lost_files[@]} -gt 0 || ${#stuck_files[@]} -gt 0 || ${#answer_files[@]} -gt 0 || ${#holding_lines[@]} -gt 0 || ${#review_round_files[@]} -gt 0 || $tmp_alert == true || -n $untold ]]; then
-    looked_before "$RETRY_SECONDS" || exit "$failed"
+    looked_before "$RETRY_SECONDS" || finish_without_check_in
   else
     night=$(night_in "$NOW")
-    ((night == 0 || ahead)) || exit "$failed"
-    looked_before "$LOOK_EVERY_SECONDS" "$night" || exit "$failed"
+    ((night == 0 || ahead)) || finish_without_check_in
+    looked_before "$LOOK_EVERY_SECONDS" "$night" || finish_without_check_in
     if [[ -n $shadow && $night == 0 && $(night_in "$real_from") != 0 ]]; then
       due="ends within $((real_from - NOW)) s: "
     fi
@@ -1143,6 +1253,7 @@ done
 if [[ -z $shadow ]]; then
   lock_phone || exit 1
 fi
+read_start_notices
 # A parallel wake may have delivered this stretch while this one waited for the lock.
 # Recheck running sessions, idle markers and waits before sending an earlier snapshot.
 read_idle_holding fresh
@@ -1222,7 +1333,7 @@ if ((${#resent[@]} == 0 && ${#handback_files[@]} == 0 && ${#cloud_files[@]} == 0
     exit "$failed"
   fi
   if [[ -r $TOLD && $(<"$TOLD") == "$seen" ]] &&
-      ((${#start_files[@]} == 0 && ${#metrics_files[@]} == 0 && ${#balance_files[@]} == 0 &&
+      ((${#start_lines[@]} == 0 && ${#metrics_files[@]} == 0 && ${#balance_files[@]} == 0 &&
         ${#fast_lane_files[@]} == 0 && ${#review_round_files[@]} == 0 &&
         ${#decision_events[@]} == 0 && ${#stalled_lines[@]} == 0)) && [[ -z $saved_line ]]; then
     log "  nothing changed since the last check-in; $name not told"
