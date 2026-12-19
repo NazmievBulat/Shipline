@@ -417,13 +417,13 @@ def test_unsent_status_has_three_single_enter_retries_and_is_named_once(
     codes = [workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 180 * n)}).returncode
              for n in range(3)]
     # The note the usage-reset test below writes for a spent budget.
-    assert retry.read_text() == _retry_note(notes.with_suffix(".typed"), 3, 0)
+    assert retry.read_text() == _retry_note(workflow, notes.with_suffix(".typed"), 3, 0)
     codes += [workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 180 * n)}).returncode
               for n in range(3, 7)]
 
     assert codes == [1, 1, 1, 0, 0, 0, 0]
     assert _keys(workflow, "ticket-7") == ["Enter"] * 3
-    assert retry.read_text() == _retry_note(notes.with_suffix(".typed"), 3, 1)
+    assert retry.read_text() == _retry_note(workflow, notes.with_suffix(".typed"), 3, 1)
     line = "stuck? ticket-7 (status message not taken; its text stays in the box)"
     assert _pending(workflow) == [line]
     assert [row for row in workflow.wake_log.read_text().splitlines()
@@ -515,11 +515,12 @@ def test_a_fast_answer_to_recovery_does_not_mark_its_new_wait_kept_alive(
     assert _keys(workflow, "ticket-7") == ["Enter", _STATUS, "Enter"]
 
 
-def _retry_note(typed: Path, tries: int, named: int) -> str:
+def _retry_note(workflow: Workflow, typed: Path, tries: int, named: int) -> str:
     """The tick's retry note of a status draft: its identity, Enters pressed, named stuck."""
+    # In the tick's environment: `%y` follows the time zone.
     identity = subprocess.run(
         ["bash", "-c", "stat -c '%i:%y' \"$1\" | cksum", "_", str(typed)],
-        capture_output=True, text=True, check=True, timeout=10,
+        env=workflow.env, capture_output=True, text=True, check=True, timeout=10,
     ).stdout.split()[0]
     return f"{identity} {tries} {named}\n"
 
@@ -546,20 +547,21 @@ def test_a_usage_reset_keeps_the_same_status_retry_bound(
     if exhausted:
         # The three Enters before the limit, as the tick notes them (see the test above).
         retry.parent.mkdir(parents=True, exist_ok=True)
-        retry.write_text(_retry_note(typed, 3, 0))
+        retry.write_text(_retry_note(workflow, typed, 3, 0))
     _written(notes.with_suffix(".idle"), now - 600)
     notes.with_suffix(".limit").write_text(f"{now}\n")
     workflow.screen(_status_limit_screen(rules), "ticket-7")
     _tick(workflow, now - 60)
     assert _keys(workflow, "ticket-7") == []
 
-    # A fresh budget would press Enter on the first tick after the reset.
+    # A fresh budget would press Enter on the first tick after the reset. The fresh case's
+    # last tick starts from the note that named it stuck.
     codes = [workflow.run_script("tick", env={"WORKFLOW_NOW": str(now + 180 * n)}).returncode
-             for n in range(1 if exhausted else 4)]
+             for n in range(1 if exhausted else 5)]
 
-    assert codes == ([0] if exhausted else [1, 1, 1, 0])
+    assert codes == ([0] if exhausted else [1, 1, 1, 0, 0])
     assert _keys(workflow, "ticket-7") == ([] if exhausted else ["Enter"] * 3)
-    assert retry.read_text() == _retry_note(typed, 3, 1)
+    assert retry.read_text() == _retry_note(workflow, typed, 3, 1)
     assert _pending(workflow) == [
         "stuck? ticket-7 (status message not taken; its text stays in the box)"
     ]
