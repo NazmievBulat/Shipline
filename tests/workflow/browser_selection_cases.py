@@ -1962,3 +1962,87 @@ def test_a_computed_call_on_a_local_name_for_the_page_runs_for_every_change(tmp_
         "});\n")})
 
     assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("line", [
+    'await page.goto("/?location=home");', 'expect(page.url()).toContain("location=home");',
+    'const s = "location.replace(";', 'const url = new URL(page.url());\n  url.pathname = "/";',
+    'const url = new URL(page.url());\n  url.search = "?a=1";\n  url.hash = "#x";',
+    'const filters = {search: ""};\n  filters.search = "abc";',
+    'const user = {location: "a"};\n  user.location = "c";',
+    'const addr = {location: "a b"};\n  addr.location.replace(" ", "");',
+])
+def test_a_query_word_a_url_object_or_test_data_is_no_navigation(tmp_path: Path, line: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {expect, test} from "@playwright/test";\n\n'
+        'test("home", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  {line}\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_cypress_text_replace_is_no_navigation(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/probe.cy.ts": (
+        'it("p", () => {\n  cy.visit("/about");\n'
+        '  cy.get("h1").invoke("text").invoke("replace", /\\s+/g, " ").should("eq", "About");\n});\n')})
+    answer = _select(root, "web/src/pages/Settings.tsx")
+
+    assert not answer["whole"] and "web/e2e/probe.cy.ts" not in answer["tests"], answer
+
+
+@pytest.mark.parametrize("call", [
+    'page.evaluate(() => { const l = window.location; l.replace("/settings"); })',
+    'page.evaluate(() => { open("/settings", "_self"); })',
+    'page.evaluate("open(\'/settings\', \'_self\')")',
+    'page.addInitScript("history.pushState({}, \'\', \'/settings\')")',
+    'page.evaluate((w) => { w.location = "/settings"; }, null)',
+])
+def test_a_location_alias_call_or_a_bare_open_runs_for_every_change(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_cypress_window_open_in_the_same_tab_runs_for_every_change(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/probe.cy.ts": (
+        'it("p", () => { cy.visit("/about"); cy.window().invoke("open", "/settings", "_self"); });\n')})
+    answer = _select(root, "web/src/pages/Settings.tsx")
+
+    assert answer["whole"] or "web/e2e/probe.cy.ts" in answer["tests"], answer
+
+
+@pytest.mark.parametrize("call", [
+    'page.evaluate((w) => { w["location"]["href"] = "/settings"; }, null)',
+    'page.evaluate(() => { window["location"] = "/settings"; })',
+])
+def test_a_location_set_by_keys_runs_for_every_change(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("call", [
+    "page.evaluate(`location.href = '/settings'`)",
+    "page.evaluate(`const to = ${JSON.stringify(\"x\")}; location.href = '/settings'`)",
+])
+def test_a_location_set_in_template_code_text_runs_for_every_change(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")

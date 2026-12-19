@@ -490,57 +490,55 @@ _ADDRESS_PARTS = frozenset({"href", "pathname", "search", "hash"})
 _LOCATION_CALLS = frozenset({"assign", "replace"})
 _HISTORY_CALLS = frozenset({"pushState", "replaceState"})
 _SAME_TAB = frozenset({"_self", "_top", "_parent"})
-# The same writes inside code kept as text: `page.evaluate("location.href = '/x'")`. Each `\s*`
-# stands between fixed words, so a match takes linear time.
+_GLOBALS = frozenset({"window", "document", "self", "top", "parent", "globalThis", "frames"})
+# Calls that run code given as text in the page: `page.evaluate("location.href = '/x'")`.
+_CODE_RUNNERS = frozenset({"evaluate", "evaluateHandle", "evaluateAll", "addInitScript", "$eval", "$$eval",
+                           "eval", "Function"})
+# The writes inside such code text. Each `\s*` stands between fixed words and `[^)]*` ends at the
+# first `)`, so a match takes linear time.
 _CODE_MOVES = re.compile(
     r"\blocation\s*(?:\.\s*(?:href|pathname|search|hash)\s*)?(?:=(?!=)|\+=|\|\|=|&&=|\?\?=)"
     r"|\blocation\s*\.\s*(?:assign|replace)\s*\(|\b(?:push|replace)State\s*\(|\bnavigation\s*\.\s*navigate\s*\("
-    r"|\.\s*(?:href|pathname)\s*=(?!=)")
+    r"|\.\s*href\s*=(?!=)|\bopen\s*\([^)]*['\"`]_(?:self|top|parent)['\"`]")
 
 
-def _moves_page(module: "Module", index: int, local: Callable[[int], bool]) -> bool:
-    """Whether the token at `index` starts a write to the page's address in spec-side code: a
-    `location` set (`location = x`, `window["location"] = x`), an address part of any object set
-    (`location.href = x`, `where.href = x` for `where = window.location`), `location.assign` or
-    `replace` called, a history push called (`history.pushState(...)`), the same named to a
-    command (`invoke("assign", "/x")`), `navigation.navigate(...)`, `window.open(x, "_self")`,
-    or any of these written as code text. `local` says whether a plain `location` is the
-    module's own name rather than the page's."""
+def _enclosing_call(module: "Module", index: int) -> int | None:
+    """The `(` of the call whose arguments hold the token at `index` directly, or None."""
     tokens = module.tokens
-    token = tokens[index]
-    count = len(tokens)
+    at = index - 1
+    while at >= 0:
+        token = tokens[at]
+        if (token.value if token.kind == "punct" else token.kind) in _CLOSERS and at in module.pair:
+            at = module.pair[at] - 1
+            continue
+        if _opens(token):
+            return at if _is(token, "(") else None
+        at -= 1
+    return None
 
-    def at(where: int, *values: str) -> bool:
-        return where < count and _is(tokens[where], *values)
 
-    keyed = index >= 1 and _is(tokens[index - 1], "[") and at(index + 1, "]") and _member_bracket(tokens, index - 1)
-    if token.kind in ("string", "tpl-str"):
-        if _CODE_MOVES.search(token.value):
-            return True
-        if token.value in _LOCATION_CALLS | _HISTORY_CALLS:
-            return index >= 2 and _is(tokens[index - 1], "(") and _named(tokens[index - 2], "invoke")
-        return keyed and (token.value == "location" or token.value in _ADDRESS_PARTS) and at(index + 2, *_ASSIGNING)
-    if token.kind != "name":
-        return False
-    dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
-    opening = _opening(tokens, index + 1)
-    if dotted and token.value in _HISTORY_CALLS:
-        return opening is not None
-    if dotted and token.value == "navigate":
-        return opening is not None and _named(tokens[index - 2], "navigation")
-    if dotted and token.value == "open" and opening is not None:
-        return any(tokens[where].kind == "string" and tokens[where].value in _SAME_TAB
-                   for start, end in module.arguments(opening) for where in range(start, end))
-    if dotted and token.value in _ADDRESS_PARTS:
-        return at(index + 1, *_ASSIGNING)
-    if token.value != "location" or not dotted and local(index):
-        return False
-    if at(index + 1, *_ASSIGNING):
-        return True
-    if at(index + 1, ".", "?.") and index + 2 < count and tokens[index + 2].value in _LOCATION_CALLS:
-        return tokens[index + 2].kind == "name" and _opening(tokens, index + 3) is not None
-    return at(index + 1, "[") and index + 3 < count and tokens[index + 2].value in _LOCATION_CALLS \
-        and at(index + 3, "]") and _opening(tokens, index + 4) is not None
+def _callee(tokens: list[Token], opening: int) -> str | None:
+    """The name called by the `(` at `opening`: `f` in `f(`, `x.f(`, `x.f?.(` or `x["f"](`."""
+    at = opening - 1
+    if at >= 0 and _is(tokens[at], "?."):
+        at -= 1
+    if at >= 2 and _is(tokens[at], "]") and tokens[at - 1].kind == "string" and _is(tokens[at - 2], "["):
+        return tokens[at - 1].value
+    return tokens[at].value if at >= 0 and tokens[at].kind == "name" else None
+
+
+def _first_string(module: "Module", opening: int) -> str | None:
+    spans = module.arguments(opening)
+    if not spans or spans[0][1] - spans[0][0] != 1 or module.tokens[spans[0][0]].kind != "string":
+        return None
+    return module.tokens[spans[0][0]].value
+
+
+def _same_tab(module: "Module", opening: int) -> bool:
+    """Whether a call's arguments name the current tab: `open("/x", "_self")`."""
+    tokens = module.tokens
+    return any(tokens[at].kind == "string" and tokens[at].value in _SAME_TAB
+               for start, end in module.arguments(opening) for at in range(start, end))
 
 
 def _destructured_from(module: "Module", index: int) -> int | None:
@@ -3573,9 +3571,7 @@ class _Runner:
                 holder, opening = _holder(tokens, index - 1), _opening(tokens, index + 1)
             else:
                 holder, opening = -1, None
-            if not module.in_statement(index) and index not in module.declared and _moves_page(
-                    module, index, lambda at: project.find(module, "location", project.scope_at(module, at, scope))
-                    is not None):
+            if not module.in_statement(index) and index not in module.declared and self.moves(module, index, scope):
                 self.unresolved.append(f"{module.path}:{token.line}: a page address set on the spec side "
                                        "cannot be followed")
             if token.kind == "name" and token.value in NAVIGATION and not dotted and not module.in_statement(index):
@@ -3649,6 +3645,109 @@ class _Runner:
                 name in module.bindings or self.unplaced(module, holder, scope)):
             self.unresolved.append(f"{module.path}:{tokens[index].line}: a call by a computed member of "
                                    f"{name} cannot be followed")
+
+    def moves(self, module: Module, index: int, scope: Scope) -> bool:
+        """Whether the token at `index` starts a write to the page's address in spec-side code:
+        `location` set on its own, on a global or on a parameter (`w.location = x`); a `location`
+        part set (`location.pathname = x`); an `href` set on anything (`where.href = x`, for
+        `where = window.location`); `location.assign` or `replace` called, on a `location` or a
+        local name for one; a history push called; `navigation.navigate(...)`; `open(x, "_self")`;
+        a Cypress `invoke` of the same (`its("location").invoke("assign", "/x")`); or any of
+        these in code text given to `evaluate` and its kin."""
+        tokens = module.tokens
+        token = tokens[index]
+        count = len(tokens)
+
+        def at(where: int, *values: str) -> bool:
+            return 0 <= where < count and _is(tokens[where], *values)
+
+        if token.kind == "string" and at(index - 1, "[") and at(index + 1, "]") and at(index + 2, *_ASSIGNING) \
+                and _member_bracket(tokens, index - 1):
+            # `w["location"]["href"] = x`, `window["location"] = x`.
+            return token.value == "href" or token.value == "location" and self.window(
+                module, _holder(tokens, index - 1), scope)
+        if token.kind in ("string", "tpl-str"):
+            start = index
+            if token.kind == "tpl-str":
+                # A template's text: the call holds the template, from its opening `` ` ``.
+                while start > 0 and tokens[start].kind != "tpl<":
+                    start = module.pair.get(start, start) - 1 if tokens[start].kind == "tpl}" else start - 1
+            opening = _enclosing_call(module, start)
+            if opening is None:
+                return False
+            callee = _callee(tokens, opening)
+            if callee in _CODE_RUNNERS or callee == "invoke" and _first_string(module, opening) == "eval":
+                return bool(_CODE_MOVES.search(token.value))
+            if callee != "invoke" or _first_string(module, opening) != token.value:
+                return False
+            if token.value in _HISTORY_CALLS:
+                return True
+            if token.value == "open":
+                return _same_tab(module, opening)
+            # `its("location").invoke("assign", "/x")`, not `invoke("text").invoke("replace", ...)`.
+            subject = opening - 2
+            if token.value not in _LOCATION_CALLS or not at(subject, ".") or not at(subject - 1, ")"):
+                return False
+            called = module.pair.get(subject - 1)
+            return called is not None and _callee(tokens, called) == "its" \
+                and _first_string(module, called) == "location"
+        if token.kind != "name":
+            return False
+        dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
+        holder = _holder(tokens, index - 1) if dotted else -1
+        opening = _opening(tokens, index + 1)
+        project = self.project
+        if dotted and token.value in _HISTORY_CALLS:
+            return opening is not None
+        if dotted and token.value == "navigate":
+            return opening is not None and holder >= 0 and _named(tokens[holder], "navigation")
+        if token.value == "open" and opening is not None and (dotted or project.find(
+                module, "open", project.scope_at(module, index, scope)) is None):
+            return _same_tab(module, opening)
+        if dotted and token.value == "href":
+            return at(index + 1, *_ASSIGNING)
+        if dotted and token.value in _ADDRESS_PARTS:
+            return at(index + 1, *_ASSIGNING) and holder >= 0 and _named(tokens[holder], "location")
+        if token.value in _LOCATION_CALLS and dotted and opening is not None and holder >= 0 \
+                and tokens[holder].kind == "name" and not (holder > 0 and _is(tokens[holder - 1], ".", "?.")):
+            # `l.replace("/x")` for `const l = window.location`.
+            found = project.find(module, tokens[holder].value, project.scope_at(module, holder, scope))
+            if found is not None and found[0] == "decl" and found[2].span is not None:
+                last = found[2].span[1] - 1
+                while last > found[2].span[0] and _is(tokens[last], ";", "!"):
+                    last -= 1
+                return found[1] is module and _named(tokens[last], "location")
+            return False
+        if token.value != "location":
+            return False
+        if dotted:
+            # `window.location`, `w.location` (a parameter); not `user.location` (test data).
+            if not self.window(module, holder, scope):
+                return False
+        elif project.find(module, "location", project.scope_at(module, index, scope)) is not None:
+            return False
+        if at(index + 1, *_ASSIGNING):
+            return True
+        if at(index + 1, ".", "?.") and index + 2 < count and tokens[index + 2].value in _LOCATION_CALLS:
+            return tokens[index + 2].kind == "name" and _opening(tokens, index + 3) is not None
+        return at(index + 1, "[") and index + 3 < count and tokens[index + 2].value in _LOCATION_CALLS \
+            and at(index + 3, "]") and _opening(tokens, index + 4) is not None
+
+    def window(self, module: Module, index: int, scope: Scope) -> bool:
+        """Whether the object ending at `index` may be the page's window or document: a global
+        (`window`), a parameter (`w` in `cy.window().then((w) => ...)`) or a bracketed value
+        (`(window as any)`); not a local value (`user` in `user.location`)."""
+        tokens = module.tokens
+        if index < 0:
+            return False
+        if _is(tokens[index], ")"):
+            return True
+        if tokens[index].kind != "name":
+            return False
+        if tokens[index].value in _GLOBALS:
+            return True
+        found = self.project.find(module, tokens[index].value, self.project.scope_at(module, index, scope))
+        return found is not None and found[0] in ("unknown", "expr")
 
     def unplaced(self, module: Module, index: int, scope: Scope) -> bool:
         """Whether the name at `index` is a parameter or a local value the reader cannot place

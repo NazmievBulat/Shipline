@@ -138,13 +138,17 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
   `.apply(...)`, `.bind(page)`, `(0, page.goto)(...)`, `const {goto} = page`. A type
   (`Parameters<Page["goto"]>`) and a `typeof page.goto` are not values;
 - a page address set from the spec side, inside `page.evaluate(...)` or
-  `cy.window().then(...)`: `location.href = "/x"` (or `+=`, `||=`), an address part set on
-  any object (`where.href = "/x"`, for `where = window.location`), `location.assign(...)`,
-  `history.pushState(...)`, `navigation.navigate(...)`, `window.open("/x", "_self")`; one
-  named to a Cypress command (`invoke("assign", "/x")`, `invoke("pushState", ...)`); or any
-  of these written as code text (`page.evaluate("location.href = '/x'")`). Reading the
-  address (`cy.location()`, `location.href === ...`), spying on a push
-  (`cy.spy(w.history, "pushState")`) and a local name `location` are not writes.
+  `cy.window().then(...)`: `location` set on its own, on a global or on a parameter
+  (`w.location = "/x"`); a part of it set (`location.pathname = "/x"`, also with `+=`, `||=`);
+  an `href` set on any object (`where.href = "/x"`, for `where = window.location`);
+  `location.assign(...)` or `replace(...)`, also on a local name for it; a history push
+  called; `navigation.navigate(...)`; `open("/x", "_self")`; the same given to a Cypress
+  `invoke` (`its("location").invoke("assign", "/x")`, `invoke("pushState", ...)`,
+  `invoke("open", "/x", "_self")`); or any of these in code text given to `evaluate`,
+  `addInitScript` or `eval` (`page.evaluate("location.href = '/x'")`). Reading the address
+  (`cy.location()`, `location.href === ...`), spying on a push
+  (`cy.spy(w.history, "pushState")`), a `URL` object's parts, a local `location` and test
+  data (`user.location = "x"`, a `?location=` query) are not writes.
 
 ## Where a spec can go
 
@@ -289,8 +293,10 @@ run time (`navigate(location.state.from)`, `window.location.href = next`) is not
 are addresses read from data files a module fetches (a JSON file it imports is read: every
 string in it that is an address counts as a link). Navigation inside `page.evaluate(...)` is
 not followed either: a spec that sets the address there runs for every change, as listed
-above. An address set by an array pattern (`[location.href] = ["/x"]`) is missed, and an
-address part set on an object that is not a location (`url.pathname = "/x"` on a `URL`) runs
+above. Rarer forms are missed: an array pattern (`[location.href] = ["/x"]`),
+`Object.assign(location, ...)`, a method of a location reached by a destructured or callback
+name (`const {location: l} = window; l.assign("/x")`), and `setAttribute("href", ...)` before a
+click. An `href` set on an object that is not a location (`url.href = "/x"` on a `URL`) runs
 its spec for every change. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. A part that starts an
