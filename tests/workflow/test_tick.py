@@ -1805,7 +1805,7 @@ def test_a_session_on_a_prompt_the_limit_at_work_or_a_bridge_gets_no_reply(
     else:
         notes.with_name("ticket-7.codex").touch()
 
-    workflow.run_script("tick", env={"WORKFLOW_NOW": str(_ASKED_AT + 900)})
+    workflow.run_script("tick", env={"WORKFLOW_NOW": str(_ASKED_AT + 900), "TZ": "UTC"})
 
     assert _replies(workflow) == []
     assert _answered(workflow) == []

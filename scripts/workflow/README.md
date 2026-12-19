@@ -319,13 +319,16 @@ installation folder, even if the checkout has a file of the same name.
 | `commands.server_tests_for_changes` | command | The command that selects server tests and returns whole, tests, total and reasons. | none |
 | `commands.test` | command | The repository test command run by bash from the checkout with the CI job's arguments. | none |
 | `conflict_review` | conflict | The resolver of a handed-off conflict: program is claude (default) or codex. With program alone, effort is high, Claude uses Opus, Codex uses its configured model, and there is no additional line cutoff. An explicit model selects that program’s model; a positive max_changed_lines limits both conflicting sides and the resolution. Edits stay within the conflicting hunks. Codex uses its worker bridge with Claude and Cursor on the panel; full-review fallbacks return to Claude. Without program, effort, model and max_changed_lines remain required. | none |
+| `data` | data-selection | Data path globs, schema globs and explicit reader globs. | none |
 | `dependency_watch` | dependency-watch | Snapshot dependency audits: prepare command lines, audits with run, format (bun-audit or pip-audit), optional cwd and lock_files, and minimum_severity (high by default). {root} is the snapshot path; commands run without a shell. Omitted means nothing to watch. | none |
+| `go` | go-selection | The Go module root and paths that run the whole Go suite. | none |
 | `hot_paths` | paths | GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority. | `[]` |
 | `hunts.area_settings` | area_settings | Settings added to or overriding shared settings for a configured hunt area. | `{}` |
 | `hunts.areas` | areas | Area names mapped to lists of screen paths; omitted means one hunt runs at a time, on every screen. | `{}` |
 | `hunts.plans` | name | The checkout path of hunt plans named in a hunt sentence. | none |
 | `hunts.settings` | settings | Environment settings for every hunt app; uppercase names and string values without newlines. | `{}` |
 | `install_folder` | name | The installation folder, resolved against the selected file; external configs use their parent when omitted. | none |
+| `jobs` | job-selection | CI job inputs and shard inputs for the selection matrix. | none |
 | `labels.audited` | name | The label that marks an audit. | `"audited"` |
 | `labels.priority.blocker` | name | The blocker priority label. | `"priority: blocker"` |
 | `labels.priority.high` | name | The high priority label. | `"priority: high"` |
@@ -358,6 +361,7 @@ installation folder, even if the checkout has a file of the same name.
 | `state_folder` | name | The folder of workflow notes in the main checkout and each worktree. | `".local/workflow"` |
 | `ticket_repository` | repository | An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old. | none |
 | `tight_percent` | percent | Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other. | `85` |
+| `ts` | ts-selection | TypeScript roots, tsconfig path, test globs and whole-suite setup paths. | none |
 | `weekly_tight_percent` | percent | Under the worker program auto, a program whose weekly window is above this per cent is tight, and new work goes to the other. | `92` |
 | `workflows.ci` | name | The CI workflow file under .github/workflows/. | `"ci.yml"` |
 | `workflows.ci_name` | name | The CI workflow run name used by the runner-minutes report. | `"CI"` |
@@ -428,6 +432,12 @@ without newlines or NUL. Their names and values are recorded at the top of `repo
 The settings are saved when the hunt starts. `shipline hunt-app start`, `fresh` and `restart`
 from its worktree use the saved values even if the installation config changes. Settings are
 passed only to the app command; the hunter and other sessions keep their own environment.
+
+## Test and job selection
+
+Use `shipline select go`, `shipline select ts` and `shipline select data` for built-in
+test selection. Use `shipline select jobs` for a CI matrix and its tree-bound skip evidence.
+See [test selection](../../docs/test-selection.md) for configuration and the historical backtest.
 
 ## Sampled shards
 

@@ -223,6 +223,7 @@ from merge_checks import (
     jobs,
     lender_replanning,
     lost_check,
+    matrix_unproven,
     note_lost,
     own_checks,
     proves_advisory_fix,
@@ -1145,6 +1146,10 @@ def fast_lane(
         local = _merge_tree(older, head)
         if local != tree:
             return None, "a local merge differs from the merge its CI tested"
+        if CONFIG.jobs:
+            current_tree = _merge_tree(base, head)
+            if matrix_unproven(ci[0], parts, current_tree or ""):
+                return None, "the current merge has no proof for the skipped CI jobs"
         if server_tests_selected(parts) or (
             "server_whole" in CONFIG.checks.prefix_only
             and (NOTES.server_tests, "none") not in _planner_notes(parts, CI_PLAN)

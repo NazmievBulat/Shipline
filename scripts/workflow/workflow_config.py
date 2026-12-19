@@ -509,7 +509,7 @@ class Commands:
     pre_train_checks: str | dict[str, Any] | None = option('command', None, 'The checks run before a pull request is admitted to the merge train.', example={'run': 'tools/shipline/pre-train-checks', 'form': 'exit', 'wait_exit': [75], 'wait_output': '^checks temporarily unavailable'}, shell=(39, 'COMMAND_PRE_TRAIN_CHECKS'), command_docs=('the merge gate, before a pull request joins the merge train, in its worktree', 'exits non-zero when a check failed; what it prints is shown', 'every pull request is admitted'), position=4)
     push_checkout: str | dict[str, Any] | None = option('command', None, 'The command that installs changed checkout files and explains a failed push hook.', example='tools/shipline/push-checkout', shell=(46, 'COMMAND_PUSH_CHECKOUT'), command_docs=("the merge gate, before each push and after one that failed: `install <checkout>`; `refusal <checkout>` with the push's whole output on standard input", "`install` installs what changed since its last install and exits non-zero with the reason when it failed, which is a wait; `refusal` prints the hook's failed step with its last lines", 'nothing is installed, and a failed push is refused with its last 10 lines'), position=11)
     push_checks: str | dict[str, Any] | None = option('command', None, "The checks run by the repository's pre-push hook.", example='tools/shipline/push-checks', shell=(47, 'COMMAND_PUSH_CHECKS'), command_docs=('The pre-push hook: the selected changes.', "The command's output and exit code.", 'No additional push checks run.'), position=12)
-    server_tests_for_changes: str | dict[str, Any] | None = option('command', None, 'The command that selects server tests and returns whole, tests, total and reasons.', example='tools/shipline/server-tests-for-changes', shell=(38, 'COMMAND_SERVER_TESTS_FOR_CHANGES'), command_docs=('the review panel in a conflict round, and sessions: `<base> [--files-from <file>]`', 'one JSON object, `{"whole": bool, "tests": [paths], "total": int, "reasons": [str]}`', 'the whole server suite: `{"whole": true, "tests": [], "total": 0, "reasons": ["no server test selection is configured"]}`'), position=3)
+    server_tests_for_changes: str | dict[str, Any] | None = option('command', None, 'The command that selects server tests and returns whole, tests, total and reasons.', example='shipline select go', shell=(38, 'COMMAND_SERVER_TESTS_FOR_CHANGES'), command_docs=('the review panel in a conflict round, and sessions: `<base> [--files-from <file>]`', 'one JSON object, `{"whole": bool, "tests": [paths], "total": int, "reasons": [str]}`', 'the whole server suite: `{"whole": true, "tests": [], "total": 0, "reasons": ["no server test selection is configured"]}`'), position=3)
     test: str | dict[str, Any] | None = option('command', None, "The repository test command run by bash from the checkout with the CI job's arguments.", example='tools/run-tests', command_docs=("CI's test job: the job's own arguments.", "The command's output and exit code.", 'The test job fails and asks for commands.test.'), position=0)
 
 
@@ -530,7 +530,7 @@ class Suite:
 @config_section
 class CloudPrePush:
     # In the order the file names them.
-    suites: tuple[Suite, ...] = option('suites', {}, 'Named cloud pre-push suites with select, run, workers and optional part and probe commands.', example={'server': {'select': 'tools/shipline/server-tests-for-changes', 'run': 'tools/shipline/server-tests --workers {workers}', 'workers': 4, 'part': '--shard {shard}/{shards}'}, 'browser': {'select': 'tools/shipline/browser-tests-for-changes --ci', 'run': 'tools/shipline/browser-tests --workers {workers}', 'workers': 2, 'probe': 'tools/shipline/browser-starts'}}, optional=True, convert=tuple, serialize=lambda config: {suite.name: {key: getattr(suite, key) for key in SUITE_KEYS if getattr(suite, key) is not None} for suite in config.suites}, position=0)
+    suites: tuple[Suite, ...] = option('suites', {}, 'Named cloud pre-push suites with select, run, workers and optional part and probe commands.', example={'server': {'select': 'shipline select go', 'run': 'tools/shipline/server-tests --workers {workers}', 'workers': 4, 'part': '--shard {shard}/{shards}'}, 'browser': {'select': 'shipline select ts', 'run': 'tools/shipline/browser-tests --workers {workers}', 'workers': 2, 'probe': 'tools/shipline/browser-starts'}}, optional=True, convert=tuple, serialize=lambda config: {suite.name: {key: getattr(suite, key) for key in SUITE_KEYS if getattr(suite, key) is not None} for suite in config.suites}, position=0)
 
 
 @config_section
@@ -576,6 +576,12 @@ class Config:
         example={'effort': 'medium', 'model': 'sonnet', 'max_changed_lines': 40, 'program': 'claude'},
         serialize=lambda config: _conflict_values(config), position=15,
     )
+    data: dict[str, Any] | None = option(
+        'data-selection', None, 'Data path globs, schema globs and explicit reader globs.',
+        example={'paths': ['data/scenarios/**'], 'schemas': ['data/schema.json'],
+                 'readers': {'data/scenarios/basic.json': ['web/specs/basic.spec.ts']}},
+        optional=True, position=35,
+    )
     dependency_watch: dict[str, Any] | None = option(
         'dependency-watch', None,
         'Snapshot dependency audits: prepare command lines, audits with run, format (bun-audit or pip-audit), optional cwd and lock_files, and minimum_severity (high by default). {root} is the snapshot path; commands run without a shell. Omitted means nothing to watch.',
@@ -585,9 +591,23 @@ class Config:
                  'minimum_severity': 'high'},
         optional=True, position=25,
     )
+    go: dict[str, Any] | None = option(
+        'go-selection', None, 'The Go module root and paths that run the whole Go suite.',
+        example={'module': 'server', 'whole': ['server/testhelpers/**']},
+        optional=True, position=36,
+    )
     hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
     hunts: Hunts = section(position=12)
     install_folder: Path | None = option('name', None, 'The installation folder, resolved against the selected file; external configs use their parent when omitted.', example='.', serialize=lambda config: config.given.get("install_folder"), position=24)
+    jobs: dict[str, Any] | None = option(
+        'job-selection', None, 'CI job inputs and shard inputs for the selection matrix.',
+        example={'CI: server tests': {'go': ['**'], 'service': 'example-app'},
+                 'CI: browser': {'shards': [{'ts': ['web/specs/account/**']},
+                                            {'ts': ['web/specs/catalog/**']}]},
+                 'CI: image': {'paths': ['image/**', 'server/**'], 'image': 'example-app'},
+                 'CI: deploy': {'jobs': ['CI: image'], 'paths': ['deploy/**']}},
+        optional=True, position=37,
+    )
     labels: Labels = section(position=7)
     machines: tuple[Machine, ...] = option('machines', [], 'Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine.', example=[{'name': 'this machine'}, {'name': 'runner-1', 'address': 'runner@runner-1.example'}], position=11)
     machine_starts_per_tick: int = option('count', 4, 'Codex workers one tick may select or launch on the machine, within its session count and free memory; 0 starts none. Local Claude keeps its load and memory pacing.', example=4, optional=True, shell=(57, 'MACHINE_STARTS_PER_TICK'), position=38)
@@ -612,6 +632,12 @@ class Config:
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
     tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
+    ts: dict[str, Any] | None = option(
+        'ts-selection', None, 'TypeScript roots, tsconfig path, test globs and whole-suite setup paths.',
+        example={'roots': ['web'], 'tsconfig': 'web/tsconfig.json',
+                 'tests': ['web/**/*.spec.ts'], 'whole': ['web/playwright.config.ts', 'web/fixtures/**']},
+        optional=True, position=38,
+    )
     weekly_tight_percent: int = option('percent', 92, 'Under the worker program auto, a program whose weekly window is above this per cent is tight, and new work goes to the other.', example=92, optional=True, position=34)
     workflows: Workflows = section(position=6)
     worktree_setup: str = option('name', 'scripts/setup-worktree', 'The command that prepares a new worktree, run only when present.', example='tools/prepare-worktree', shell=(3, 'WORKTREE_SETUP'), convert=lambda value: _relative(value, "worktree_setup"), position=2)
@@ -879,6 +905,9 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                        "settings": _settings, "area_settings": _area_settings,
                        "dependency-watch": _dependency_watch, "sampled-shards": _sampled_shards}
             merged[key] = readers[kind](given[key], name)
+        elif DECLARATIONS[name].kind in ("go-selection", "ts-selection", "data-selection",
+                                         "job-selection"):
+            merged[key] = _selection_config(name, given[key])
         elif DECLARATIONS[name].kind == "names":
             value = given[key]
             if not isinstance(value, list) or not all(
@@ -957,6 +986,88 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                 )
             merged[key] = value
     return merged
+
+
+def _selection_config(name: str, value: Any) -> dict[str, Any] | None:
+    from graphlib import CycleError, TopologicalSorter
+
+    def require(valid: bool, key: str, description: str) -> None:
+        if not valid:
+            raise ConfigError(f"{FILE}: {key} must be {description}")
+
+    def text(word: Any) -> bool:
+        return isinstance(word, str) and bool(word.strip()) and word.isprintable()
+
+    def path(word: Any) -> bool:
+        return (text(word) and not word.startswith(("/", "!")) and "\\" not in word
+                and ".." not in PurePosixPath(word).parts)
+
+    def items(words: Any, key: str, valid: Callable[[Any], bool] = path,
+              *, allow_empty: bool = False) -> None:
+        require(isinstance(words, list) and (allow_empty or bool(words)) and all(map(valid, words)),
+                key, "a list of valid inputs" if allow_empty else "a nonempty list of valid inputs")
+
+    def keys(entry: Any, key: str, allowed: set[str]) -> None:
+        require(isinstance(entry, dict) and entry.keys() <= allowed, key,
+                "an object with keys " + ", ".join(sorted(allowed)))
+
+    if value is None:
+        return None
+    if name == "go":
+        keys(value, name, {"module", "whole"})
+        require(path(value.get("module")), "go.module", "a checkout path")
+        value = {**value, "module": PurePosixPath(value["module"]).as_posix()}
+    elif name == "ts":
+        keys(value, name, {"roots", "tsconfig", "tests", "whole"})
+        items(value.get("roots"), "ts.roots")
+        require(path(value.get("tsconfig")), "ts.tsconfig", "a checkout path")
+        value = {**value, "roots": [PurePosixPath(root).as_posix() for root in value["roots"]],
+                 "tsconfig": PurePosixPath(value["tsconfig"]).as_posix()}
+        if "tests" in value:
+            items(value["tests"], "ts.tests")
+    elif name == "data":
+        keys(value, name, {"paths", "schemas", "readers"})
+        items(value.get("paths"), "data.paths")
+        if "schemas" in value:
+            items(value["schemas"], "data.schemas", allow_empty=True)
+        readers = value.get("readers", {})
+        require(isinstance(readers, dict), "data.readers", "an object of data globs to reader globs")
+        for pattern, globs in readers.items():
+            require(path(pattern), "data.readers", "an object with checkout globs")
+            items(globs, "data.readers")
+    else:
+        require(isinstance(value, dict), name, "an object of check names to job inputs")
+        input_keys = {"paths", "go", "ts", "jobs"}
+        graph = TopologicalSorter()
+        for job, entry in value.items():
+            require(text(job) and not re.search(r" \(\d+ of \d+\)$", job),
+                    name, "an object keyed by check names without shard suffixes")
+            where = f"jobs.{job}"
+            keys(entry, where, input_keys | {"shards", "image", "service"})
+            if "shards" in entry:
+                require(isinstance(entry["shards"], list) and bool(entry["shards"]),
+                        where + ".shards", "a nonempty list of shard inputs")
+            shards = entry.get("shards", [])
+            for detail in ("image", "service"):
+                if detail in entry:
+                    require(text(entry[detail]), f"{where}.{detail}", "a nonempty name")
+            require(bool(shards or entry.keys() & input_keys), where, "a job with inputs")
+            for shard in shards:
+                keys(shard, where + ".shards", input_keys)
+                require(bool(shard or entry.keys() & input_keys), where + ".shards", "a shard with inputs")
+            for inputs in (entry, *shards):
+                for key in inputs.keys() & input_keys:
+                    items(inputs[key], f"{where}.{key}",
+                          (lambda dependency: text(dependency) and dependency in value)
+                          if key == "jobs" else path)
+                graph.add(job, *inputs.get("jobs", []))
+        try:
+            tuple(graph.static_order())
+        except CycleError:
+            raise ConfigError(f"{FILE}: jobs must not depend on each other in a cycle") from None
+    if "whole" in value and name in ("go", "ts"):
+        items(value["whole"], name + ".whole", allow_empty=True)
+    return value
 
 
 def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
@@ -1568,8 +1679,8 @@ class ConfigFile:
     repository_source: str
 
 
-def _default_repository(main: Path) -> tuple[str | None, str]:
-    repository, source = _from_runner_settings(main), RUNNER_SETTINGS
+def _default_repository(main: Path, *, runner_settings: bool = True) -> tuple[str | None, str]:
+    repository, source = _from_runner_settings(main) if runner_settings else None, RUNNER_SETTINGS
     if repository is None:
         repository, source = _from_origin(main), "origin"
     if repository is not None and not _REPOSITORY.fullmatch(repository):
@@ -1577,7 +1688,7 @@ def _default_repository(main: Path) -> tuple[str | None, str]:
     return repository, source
 
 
-def read_config(main: Path) -> ConfigFile:
+def read_config(main: Path, *, runner_settings: bool = True) -> ConfigFile:
     """Select one file, never merge files. An explicit path must be readable even if missing.
 
     Parity shares this lookup but validates only its own section of the selected document.
@@ -1587,7 +1698,7 @@ def read_config(main: Path) -> ConfigFile:
     installed = bool(explicit)
     path = Path(os.path.abspath(Path(explicit).expanduser())) if explicit else main / FILE
     if not explicit:
-        repository, source = _default_repository(main)
+        repository, source = _default_repository(main, runner_settings=runner_settings)
         if repository is not None:
             base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             candidate = base.expanduser().absolute() / "shipline" / repository.replace("/", "-") / FILE
@@ -1623,20 +1734,28 @@ def read_config(main: Path) -> ConfigFile:
     return ConfigFile(path, given, folder, repository, source)
 
 
-def load(start: Path | None = None) -> Config:
+def load(start: Path | None = None, *, runner_settings: bool = True) -> Config:
     """The configuration of the repository `start` is in; without one, of the repository
     Shipline works on (`repository_checkout`)."""
     main = repository_checkout() if start is None else main_checkout(start)
-    document = read_config(main)
+    document = read_config(main, runner_settings=runner_settings)
     with _file_errors(document.path):
-        return _load(main, start, document)
+        return _load(main, start, document, runner_settings=runner_settings)
 
 
-def _load(main: Path, start: Path | None, document: ConfigFile) -> Config:
+def _load(main: Path, start: Path | None, document: ConfigFile, *, runner_settings: bool = True) -> Config:
     given = document.given
     values = _merged(DEFAULTS, given, "")
+    checks = _configured(Checks, values["checks"])
+    for job, entry in (values["jobs"] or {}).items():
+        if job in (checks.ci_plan, checks.ci_result):
+            raise ConfigError(f"{FILE}: jobs must leave the CI planner and result outside the matrix")
+        for inputs in (entry, *entry.get("shards", [])):
+            for kind in ("go", "ts"):
+                if kind in inputs and not values[kind]:
+                    raise ConfigError(f"{FILE}: jobs.{job}.{kind} requires the {kind} selector")
     groups = values["checks"]["prefix_only"]
-    if len(set(groups)) != len(groups) or set(groups) - set(_configured(Checks, values["checks"]).groups()):
+    if len(set(groups)) != len(groups) or set(groups) - checks.groups().keys():
         raise ConfigError(
             f"{FILE}: checks.prefix_only must name distinct groups: images, browser_whole, server_whole"
         )
@@ -1645,7 +1764,7 @@ def _load(main: Path, start: Path | None, document: ConfigFile) -> Config:
     if not repository:
         repository, source = document.default_repository, document.repository_source
         if repository is None:
-            repository, source = _default_repository(main)
+            repository, source = _default_repository(main, runner_settings=runner_settings)
     if len(set(values["labels"]["priority"].values())) != 4:
         raise ConfigError(f"{FILE}: labels.priority must name four different labels")
     if repository is not None and not _REPOSITORY.fullmatch(repository):

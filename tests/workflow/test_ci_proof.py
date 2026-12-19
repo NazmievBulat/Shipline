@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1312,3 +1313,406 @@ def test_a_note_of_a_time_that_cannot_be_now_is_not_taken(
     note = json.dumps({"batch_free": 1, "updated_at": updated_at})
 
     assert _lane(workflow, tmp_path / "home", note).stdout == "main_lane=false\n"
+
+
+@pytest.fixture
+def selection_repo(workflow: Workflow) -> Workflow:
+    from workflow_harness import install_shipline
+
+    install_shipline(workflow)
+    files = {
+        ".gitattributes": "web/** export-ignore\n",
+        "server/go.mod": "module example-app\n\ngo 1.22\n",
+        "server/shared/shared.go": "package shared\nconst Value = 1\n",
+        "server/leaf/leaf.go": 'package leaf\nimport "example-app/shared"\nvar Value = shared.Value\n',
+        "server/other/other.go": "package other\n",
+        "server/leaf/leaf_test.go": "package leaf\n",
+        "server/helpers/setup.txt": "setup",
+        "web/tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
+        "web/src/value.ts": "export const value = 1",
+        "web/src/reader.ts": 'export {value} from "@/value"; export const data = "one.json";',
+        "web/src/runtime.d.ts": "export declare const data: string;",
+        "web/src/runtime.js": 'export const data = "runtime";',
+        "web/src/implementation.ts": "export const value = 1;",
+        "web/src/implementation.js": "export const value = 2;",
+        "web/specs/reader.spec.ts": 'import "../src/reader";',
+        "web/specs/other.spec.ts": 'import "../src/runtime.js"; import "../src/implementation.js";',
+        "web/setup.ts": "export {};",
+        "data/one.json": "{}",
+        "data/two.json": "{}",
+        "data/unread.json": "{}",
+        "data/schema.json": "{}",
+        "image/Dockerfile": "FROM scratch",
+        "deploy/check.txt": "",
+        "unmapped.txt": "",
+    }
+    for name, source in files.items():
+        path = workflow.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    (workflow.repo / "shipline.json").write_text(json.dumps({
+        "repository": "example-org/example-app",
+        "go": {"module": "server", "whole": ["server/helpers/**"]},
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json", "whole": ["web/setup.ts"]},
+        "data": {
+            "paths": ["data/*.json"], "schemas": ["data/schema.json"],
+            "readers": {"data/two.json": ["web/specs/other.spec.ts"]},
+        },
+        "jobs": {
+            "CI: sweep": {"shards": [{"paths": ["data/one.json", "data/unread.json"]},
+                                    {"paths": ["data/two.json"]}]},
+            "CI: server tests": {"go": ["**"]},
+            "CI: browser": {"shards": [{"ts": ["web/specs/reader.spec.ts"]},
+                                      {"ts": ["web/specs/other.spec.ts"]}]},
+            "CI: image": {"paths": ["image/**"], "image": "example-app"},
+            "CI: deploy": {"paths": ["deploy/**"], "jobs": ["CI: image"]},
+        },
+        "commands": {"server_tests_for_changes": "shipline select go"},
+    }))
+    workflow.git("add", "-A")
+    workflow.git("commit", "--quiet", "-m", "Add selection fixture")
+    if not shutil.which("go", path=workflow.env["PATH"]):
+        workflow.fake("go", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json
+            from pathlib import Path
+            prefix = "example-app/"
+            for package in ("shared", "leaf", "other"):
+                spec = {"ImportPath": prefix + package, "Dir": str(Path.cwd() / package),
+                        "GoFiles": [package + ".go"]}
+                if package == "leaf":
+                    spec.update(Imports=[prefix + "shared"], TestGoFiles=["leaf_test.go"])
+                print(json.dumps(spec))
+            """))
+    if not shutil.which("tsc", path=workflow.env["PATH"]):
+        # The compiler integration runs when tsc is installed. On other runners the
+        # recorded graph still tests matching, propagation and matrix behavior.
+        compiler = workflow.root / "compiler.js"
+        compiler.touch()
+        workflow.env["SHIPLINE_TYPESCRIPT"] = str(compiler)
+        edges = {
+            "web/src/value.ts": [],
+            "web/src/reader.ts": ["web/src/value.ts"],
+            "web/specs/reader.spec.ts": ["web/src/reader.ts"],
+            "web/src/runtime.js": [],
+            "web/src/implementation.js": [],
+            "web/specs/other.spec.ts": ["web/src/runtime.js", "web/src/implementation.js"],
+        }
+        workflow.fake("node", "#!/bin/sh\ncat >/dev/null\ncat <<'GRAPH'\n"
+                      + json.dumps({"imports": edges, "setup": []}) + "\nGRAPH\n")
+    return workflow
+
+
+def _selection(workflow: Workflow, kind: str, changed: str, *, env=None, args=()) -> dict:
+    listing = workflow.root / "changed"
+    listing.write_text(changed + "\n")
+    done = workflow.shipline("select", kind, "HEAD", "--files-from", str(listing), *args, env=env)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_selection_go_leaf_shared_and_setup(selection_repo: Workflow) -> None:
+    assert _selection(selection_repo, "go", "server/leaf/leaf.go")["tests"] == ["./leaf"]
+    shared = _selection(selection_repo, "go", "server/shared/shared.go")
+    assert shared["tests"] == ["./leaf", "./shared"] and shared["total"] == 3
+    for path in ("server/helpers/setup.txt", "server/go.mod", "server/no-package.go"):
+        assert _selection(selection_repo, "go", path)["whole"]
+
+
+def test_selection_ts_aliases_and_data_readers(selection_repo: Workflow) -> None:
+    assert _selection(selection_repo, "ts", "web/src/value.ts")["tests"] == ["web/specs/reader.spec.ts"]
+    assert _selection(selection_repo, "ts", "web/setup.ts")["whole"]
+    assert _selection(selection_repo, "data", "data/one.json")["tests"] == ["web/src/reader.ts"]
+    assert _selection(selection_repo, "ts", "data/one.json")["tests"] == ["web/specs/reader.spec.ts"]
+    assert _selection(selection_repo, "ts", "data/two.json")["tests"] == ["web/specs/other.spec.ts"]
+    assert _selection(selection_repo, "ts", "data/schema.json")["whole"]
+    assert _selection(selection_repo, "ts", "web/src/runtime.js")["tests"] == ["web/specs/other.spec.ts"]
+    assert _selection(selection_repo, "ts", "web/src/implementation.js")["tests"] == [
+        "web/specs/other.spec.ts"
+    ]
+
+
+def test_selection_whole_for_main_manual_and_unmapped(selection_repo: Workflow) -> None:
+    for event, ref, path in [
+        ("push", "refs/heads/main", "web/src/value.ts"),
+        ("workflow_dispatch", "", "web/src/value.ts"),
+        ("pull_request", "", "unmapped.txt"),
+    ]:
+        result = _selection(selection_repo, "ts", path,
+                            env={"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
+        assert result["whole"] and result["reasons"]
+
+
+def test_selection_jobs_matrix(selection_repo: Workflow) -> None:
+    plan = _selection(selection_repo, "jobs", "data/one.json")
+    assert plan["matrix"] == {"include": [
+        {"job": "CI: sweep", "shard": 1, "shards": 2},
+        {"job": "CI: browser", "shard": 1, "shards": 2},
+    ]}
+    assert all(skip["reason"] for skip in plan["skipped"])
+    plan = _selection(selection_repo, "jobs", "image/Dockerfile")
+    assert plan["matrix"]["include"] == [
+        {"job": "CI: image", "image": "example-app"}, {"job": "CI: deploy"},
+    ]
+    assert _selection(selection_repo, "jobs", "unmapped.txt")["whole"]
+    assert _selection(selection_repo, "jobs", "data/unread.json")["whole"]
+
+
+def test_selection_gate_proves_omitted_shards_only_on_the_noted_tree(selection_repo: Workflow) -> None:
+    done = _python(selection_repo, textwrap.dedent("""\
+        import json
+        import merge_gate as g
+        from merge_checks import matrix_unproven
+        tree = "a" * 40
+        merge = "b" * 40
+        head = "c" * 40
+        template = {"status": "completed", "conclusion": "success"}
+        parts = [{"name": "CI: what to run", **template},
+                 {"name": "CI: sweep (1 of 2)", **template}]
+        plan = [{"title": "Merge tested", "message": merge}, {"title": "Files tested", "message": tree}]
+        g.job_notes = lambda job: plan + plan + [
+            {"title": "Shipline job skipped", "message": json.dumps({"name": name, "reason": "no matching inputs"})}
+            for name in ("CI: sweep (2 of 2)", "CI: server tests", "CI: browser (1 of 2)",
+                         "CI: browser (2 of 2)", "CI: image", "CI: deploy")
+        ]
+        g.api = lambda *args: {"tree": {"sha": tree}, "parents": [{"sha": "d" * 40}, {"sha": head}]}
+        run = {"event": "pull_request", "head_sha": head}
+        print(json.dumps([matrix_unproven(run, parts), matrix_unproven(run, parts, "e" * 40),
+                          sorted(p.passed_jobs(parts))]))
+        """))
+    assert done.returncode == 0, done.stderr
+    exact, other, passed = json.loads(done.stdout)
+    assert exact == [] and "CI: sweep (2 of 2)" in other
+    assert passed == ["CI: what to run"]
+
+
+@pytest.mark.parametrize("listed, excused", [
+    (["CI: sweep (2 of 2)", "CI: server tests", "CI: browser (1 of 2)", "CI: browser (2 of 2)",
+      "CI: image", "CI: deploy"], True),
+    (["CI: sweep (2 of 2)", "CI: sweep (2 of 2)", "CI: server tests", "CI: browser (1 of 2)",
+      "CI: browser (2 of 2)", "CI: image", "CI: deploy"], False),
+], ids=["each-once", "one-twice"])
+def test_selection_gate_reads_one_notice_listing_every_skip(
+    selection_repo: Workflow, listed: list[str], excused: bool
+) -> None:
+    done = _python(selection_repo, textwrap.dedent("""\
+        import json
+        import merge_gate as g
+        from merge_checks import matrix_unproven
+        tree, merge, head = "a" * 40, "b" * 40, "c" * 40
+        template = {"status": "completed", "conclusion": "success"}
+        parts = [{"name": "CI: what to run", **template}, {"name": "CI: sweep (1 of 2)", **template}]
+        listed = json.loads(sys.argv[2])
+        g.job_notes = lambda job: [
+            {"title": "Merge tested", "message": merge}, {"title": "Files tested", "message": tree},
+            {"title": "Shipline job skipped",
+             "message": json.dumps([{"name": name, "reason": "no matching inputs"} for name in listed])},
+        ]
+        g.api = lambda *args: {"tree": {"sha": tree}, "parents": [{"sha": "d" * 40}, {"sha": head}]}
+        print(json.dumps(matrix_unproven({"event": "pull_request", "head_sha": head}, parts)))
+        """), json.dumps(listed))
+    assert done.returncode == 0, done.stderr
+    unproven = json.loads(done.stdout)
+    assert unproven == ([] if excused else ["CI: sweep (2 of 2)"]), unproven
+
+
+def test_selection_backtest_prints_a_miss_first(selection_repo: Workflow) -> None:
+    base = selection_repo.git("rev-parse", "HEAD")
+    (selection_repo.repo / "image/Dockerfile").write_text("FROM scratch\n# build\n")
+    selection_repo.git("commit", "-am", "Adjust the image")
+    head = selection_repo.git("rev-parse", "HEAD")
+    done = _python(selection_repo, textwrap.dedent("""\
+        import select_backtest as backtest, workflow_config
+        base, head = sys.argv[2:]
+        def api(path, key=None):
+            if path.endswith('/commits/' + head + '/check-runs?filter=all&per_page=100'):
+                return [{"id": 9, "name": "CI: browser (2 of 2)", "conclusion": "failure",
+                         "check_suite": {"id": 7}}]
+            if path.endswith('/commits/' + base + '/check-runs?filter=all&per_page=100'):
+                # Main's parent passed: the merge caused the failure.
+                return [{"id": 8, "name": "CI: browser (2 of 2)", "conclusion": "success",
+                         "check_suite": {"id": 7}}]
+            if path.endswith('/check-suites/7'):
+                return {"head_branch": "main"}
+            if path.endswith('/check-runs/9/annotations?per_page=100'):
+                return [{"path": "web/specs/other.spec.ts", "annotation_level": "failure"}]
+            raise AssertionError(path)
+        sys.exit(backtest.run(workflow_config.current(), [(1, head, head)], api))
+        """), base, head)
+    assert done.returncode == 1, done.stderr
+    assert done.stdout.splitlines()[0].startswith("MISS")
+    assert "jobs 2 of 7" in done.stdout
+
+
+@pytest.mark.parametrize(("identified", "paths_only"), [(True, False), (False, False), (False, True)],
+                         ids=["identified", "unidentified", "unidentified-path-job"])
+def test_selection_backtest_eight_merges(
+    selection_repo: Workflow, identified: bool, paths_only: bool
+) -> None:
+    paths = ("server/leaf/leaf.go", "server/shared/shared.go", "web/src/value.ts", "data/one.json",
+             "data/two.json", "web/setup.ts", "image/Dockerfile", "data/schema.json")
+    before = selection_repo.git("rev-parse", "HEAD")
+    pulls = []
+    for number, name in enumerate(paths, 1):
+        changed = selection_repo.repo / name
+        changed.write_text(changed.read_text() + "\n")
+        selection_repo.git("commit", "--quiet", "-am", f"Change {number}")
+        commit = selection_repo.git("rev-parse", "HEAD")
+        pulls.append((number, commit, commit))
+
+    if paths_only:
+        config = selection_repo.repo / "shipline.json"
+        given = json.loads(config.read_text())
+        given["jobs"]["CI: server tests"] = {"paths": ["server/**"]}
+        config.write_text(json.dumps(given))
+
+    done = _python(selection_repo, """\
+        import json
+        import select_backtest as backtest
+        import workflow_config
+
+        pulls = json.loads(sys.argv[2])
+        def api(path, key=None):
+            if path.endswith(f"/commits/{pulls[0][1]}/check-runs?filter=all&per_page=100"):
+                return [{"name": "CI: server tests", "conclusion": "failure", "id": 2,
+                         "check_suite": {"id": 1}}]
+            if path.endswith(f"/commits/{sys.argv[4]}/check-runs?filter=all&per_page=100"):
+                # Main's parent passed: the first merge caused the failure.
+                return [{"name": "CI: server tests", "conclusion": "success", "id": 1,
+                         "check_suite": {"id": 1}}]
+            if "/commits/" in path:
+                return []
+            if path.endswith("/check-suites/1"):
+                return {"head_branch": "main"}
+            if path.endswith("/check-runs/2/annotations?per_page=100"):
+                if sys.argv[3] == "1":
+                    return [{"annotation_level": "failure", "path": "server/leaf/leaf_test.go"}]
+                return []
+            raise AssertionError(path)
+
+        sys.exit(backtest.run(workflow_config.current(), list(reversed(pulls)), api))
+        """, json.dumps(pulls), str(int(identified)), before)
+
+    if not identified:
+        assert done.returncode == 2, done.stderr + done.stdout
+        assert done.stdout.startswith("UNVERIFIED PR #1")
+        return
+    assert done.returncode == 0, done.stderr + done.stdout
+    assert "HIT PR #1" in done.stdout
+    assert "No misses found in 8 merged pull requests" in done.stdout
+    results = {int(line.split()[1][1:]): line for line in done.stdout.splitlines()
+               if line.startswith("PR #")}
+    assert len(results) == 8
+    assert "go 1 of 3" in results[1] and "jobs 1 of 7" in results[1]
+    assert "go 2 of 3" in results[2] and "jobs 1 of 7" in results[2]
+    assert "ts 1 of 2" in results[3] and "jobs 1 of 7" in results[3]
+    assert all("ts 1 of 2" in results[n] and "jobs 2 of 7" in results[n] for n in (4, 5))
+    assert "ts 2 of 2 (whole" in results[6] and "jobs 2 of 7" in results[6]
+    assert "jobs 2 of 7" in results[7] and "jobs 7 of 7 (whole" in results[8]
+    print(done.stdout, end="")
+
+
+def test_selection_jobs_writes_github_matrix_and_notices(selection_repo: Workflow) -> None:
+    selection_repo.git("checkout", "-b", "ticket/example")
+    (selection_repo.repo / "image/Dockerfile").write_text("FROM scratch\n# rebuild\n")
+    selection_repo.git("commit", "--quiet", "-am", "Change build inputs")
+    selection_repo.git("checkout", "main")
+    selection_repo.git("merge", "--quiet", "--no-ff", "ticket/example")
+    output = selection_repo.root / "step-output"
+    env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(output)}
+
+    done = selection_repo.shipline("select", "jobs", "HEAD^1", "--github", env=env)
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads(output.read_text().removeprefix("matrix="))["include"] == [
+        {"job": "CI: image", "image": "example-app"}, {"job": "CI: deploy"},
+    ]
+    notes = annotations(done.stdout)
+    assert {note["title"]: note["message"] for note in notes}["Files tested"] == selection_repo.git(
+        "rev-parse", "HEAD^{tree}"
+    )
+    # One notice lists every skipped row, so a large matrix stays inside GitHub's per-step
+    # annotation limits.
+    skips = [note for note in notes if note["title"] == "Shipline job skipped"]
+    assert len(skips) == 1 and len(json.loads(skips[0]["message"])) == 5, skips
+
+    output.unlink()
+    done = selection_repo.shipline("select", "jobs", "HEAD^2", "--github", env=env)
+    assert done.returncode == 0, done.stderr
+    assert len(json.loads(output.read_text().removeprefix("matrix="))["include"]) == 7
+    assert all(note["title"] != "Shipline job skipped" for note in annotations(done.stdout))
+
+    output.unlink()
+    done = _python(selection_repo, """\
+        import os
+        from pathlib import Path
+        from select_jobs import Selection, main
+
+        original = Selection.jobs
+        def changed_checkout(self):
+            answer = original(self)
+            Path("web/setup.ts").write_text("export const changed = true")
+            return answer
+        Selection.jobs = changed_checkout
+        os.environ.update(GITHUB_EVENT_NAME="pull_request", GITHUB_OUTPUT=sys.argv[2])
+        sys.exit(main(["jobs", "HEAD^1", "--github"]))
+        """, str(output))
+    assert done.returncode == 0, done.stderr
+    assert len(json.loads(output.read_text().removeprefix("matrix="))["include"]) == 7
+    assert all(note["title"] != "Shipline job skipped" for note in annotations(done.stdout))
+
+
+def test_selection_reads_json_without_loading_runner_shell_settings(selection_repo: Workflow) -> None:
+    settings = selection_repo.repo / ".github/runner/settings.sh"
+    settings.write_text("repository=invalid\n")
+
+    assert _selection(selection_repo, "ts", "web/src/value.ts")["tests"] == [
+        "web/specs/reader.spec.ts"
+    ]
+
+
+def test_selection_does_not_turn_a_test_path_into_a_runner_option(selection_repo: Workflow) -> None:
+    data_path = "data/one.json"
+    reader = "-example.spec.ts"
+    (selection_repo.repo / reader).write_text('export const scenario = "one.json";\n')
+    selection_repo.git("add", "--", reader)
+
+    result = _selection(selection_repo, "data", data_path)
+
+    assert result["whole"]
+    assert result["tests"] == []
+
+
+def test_selection_requires_a_compiler_outside_the_target_checkout(selection_repo: Workflow) -> None:
+    compiler = selection_repo.repo / "compiler.js"
+    compiler.write_text("module.exports = {};")
+
+    result = _selection(selection_repo, "ts", "web/src/value.ts",
+                        env={"SHIPLINE_TYPESCRIPT": str(compiler)})
+
+    assert result["whole"]
+    assert result["reasons"] == ["the TypeScript compiler is inside the checkout"]
+
+
+# The breaker's cases for the built-in selection and the builder's review cases. They live in
+# modules CI's shard list does not name, and run here, in this file's shard.
+from workflow import (  # noqa: E402
+    selection_break_134, selection_break_134_round2, selection_break_134_round3,
+    selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
+    selection_break_134_round6b, selection_break_134_round7, selection_break_134_round8,
+    selection_properties, selection_review, selection_review_round6, selection_review_round7,
+    selection_review_round8, selection_review_round9)
+
+go_repo = selection_break_134.go_repo
+reader_answers = selection_properties.reader_answers
+source_answers = selection_review_round6.source_answers
+# A test whose name an earlier module already took is collected under its module's name too.
+for _module in (
+        selection_break_134, selection_break_134_round2, selection_break_134_round3,
+        selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
+        selection_break_134_round6b, selection_break_134_round7, selection_break_134_round8,
+        selection_properties, selection_review, selection_review_round6, selection_review_round7,
+        selection_review_round8, selection_review_round9):
+    for _name, _value in vars(_module).items():
+        if _name.startswith("test_"):
+            globals()[_name if _name not in globals() else f"{_name}_{_module.__name__.rsplit('.', 1)[1]}"] = _value

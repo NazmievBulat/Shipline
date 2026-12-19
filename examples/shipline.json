@@ -26,13 +26,13 @@
   "cloud_pre_push": {
     "suites": {
       "server": {
-        "select": "tools/shipline/server-tests-for-changes",
+        "select": "shipline select go",
         "run": "tools/shipline/server-tests --workers {workers}",
         "workers": 4,
         "part": "--shard {shard}/{shards}"
       },
       "browser": {
-        "select": "tools/shipline/browser-tests-for-changes --ci",
+        "select": "shipline select ts",
         "run": "tools/shipline/browser-tests --workers {workers}",
         "workers": 2,
         "probe": "tools/shipline/browser-starts"
@@ -70,7 +70,7 @@
     },
     "push_checkout": "tools/shipline/push-checkout",
     "push_checks": "tools/shipline/push-checks",
-    "server_tests_for_changes": "tools/shipline/server-tests-for-changes",
+    "server_tests_for_changes": "shipline select go",
     "test": "tools/run-tests"
   },
   "conflict_review": {
@@ -78,6 +78,19 @@
     "model": "sonnet",
     "max_changed_lines": 40,
     "program": "claude"
+  },
+  "data": {
+    "paths": [
+      "data/scenarios/**"
+    ],
+    "schemas": [
+      "data/schema.json"
+    ],
+    "readers": {
+      "data/scenarios/basic.json": [
+        "web/specs/basic.spec.ts"
+      ]
+    }
   },
   "dependency_watch": {
     "prepare": [
@@ -94,6 +107,12 @@
       }
     ],
     "minimum_severity": "high"
+  },
+  "go": {
+    "module": "server",
+    "whole": [
+      "server/testhelpers/**"
+    ]
   },
   "hot_paths": [
     "src/example_app/models.py",
@@ -121,6 +140,43 @@
     }
   },
   "install_folder": ".",
+  "jobs": {
+    "CI: server tests": {
+      "go": [
+        "**"
+      ],
+      "service": "example-app"
+    },
+    "CI: browser": {
+      "shards": [
+        {
+          "ts": [
+            "web/specs/account/**"
+          ]
+        },
+        {
+          "ts": [
+            "web/specs/catalog/**"
+          ]
+        }
+      ]
+    },
+    "CI: image": {
+      "paths": [
+        "image/**",
+        "server/**"
+      ],
+      "image": "example-app"
+    },
+    "CI: deploy": {
+      "jobs": [
+        "CI: image"
+      ],
+      "paths": [
+        "deploy/**"
+      ]
+    }
+  },
   "labels": {
     "audited": "audited",
     "priority": {
@@ -203,6 +259,19 @@
   "state_folder": ".local/shipline",
   "ticket_repository": "example-org/example-tool",
   "tight_percent": 85,
+  "ts": {
+    "roots": [
+      "web"
+    ],
+    "tsconfig": "web/tsconfig.json",
+    "tests": [
+      "web/**/*.spec.ts"
+    ],
+    "whole": [
+      "web/playwright.config.ts",
+      "web/fixtures/**"
+    ]
+  },
   "weekly_tight_percent": 92,
   "workflows": {
     "ci": "build.yml",

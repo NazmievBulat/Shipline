@@ -108,6 +108,12 @@ def checks(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     from merge_gate import CI_PREFIX, CONFIG, _PART
 
+    expected = {}
+    if CONFIG.jobs:
+        from select_jobs import job_parts
+
+        for part in job_parts(CONFIG.jobs):
+            expected.setdefault(part.job, set()).add(part.name)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for job in parts:
         matched = _PART.fullmatch(job.get("name", ""))
@@ -116,6 +122,7 @@ def checks(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             or matched[1] in (
                 CONFIG.checks.server_tests, CONFIG.checks.web, CONFIG.checks.older_version,
             )
+            or matched[1] in expected
         ):
             matched = None
         grouped.setdefault(matched[1] if matched else job.get("name", ""), []).append(job)
@@ -135,12 +142,15 @@ def checks(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if matched
         )
         whole = dealt == [(len(group), number) for number in range(1, len(group) + 1)]
+        matrix_job = name in expected
+        if matrix_job:
+            whole = whole and {job["name"] for job in group} == expected[name]
         merged.append(
             {
                 **group[0],
                 "name": name,
                 "status": "completed"
-                if whole and all(job.get("status") == "completed" for job in group)
+                if (whole or matrix_job) and all(job.get("status") == "completed" for job in group)
                 else "in_progress",
                 "conclusion": failed[0]
                 if failed
@@ -151,9 +161,118 @@ def checks(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "labels": sorted(
                     set.intersection(*(set(job.get("labels") or []) for job in group))
                 ),
+                **({"matrix_parts": group} if matrix_job else {}),
             }
         )
     return merged
+
+
+def matrix_unproven(
+    run: dict[str, Any], parts: list[dict[str, Any]], tree: str | None = None
+) -> list[str]:
+    """Configured jobs needing proof. A planner's skip can only excuse an omitted job
+    or a skipped GitHub job in that PR run on the tree named by the planner."""
+    from merge_gate import API, CI_PLAN, CONFIG, NOTES, api, job_notes
+
+    if not CONFIG.jobs:
+        return []
+    from select_jobs import SKIP_NOTE, job_parts
+
+    expected = job_parts(CONFIG.jobs)
+    names = {part.name for part in expected}
+    sharded = {part.job for part in expected if part.shard is not None}
+    records: dict[str, list[dict[str, Any]]] = {}
+    for group in parts:
+        for part in group.get("matrix_parts", [group]):
+            records.setdefault(part["name"], []).append(part)
+    # A pull request that changes a job's shards runs the job by its own layout, which the
+    # gate's config on main does not name. Every row of one whole layout, each passed once,
+    # proves the job; a removed or renamed job still waits.
+    layouts: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for name, rows in records.items():
+        match = _PART.fullmatch(name)
+        layouts.setdefault(match[1] if match else name, {})[name] = rows
+    proven = set()
+    for job in {part.job for part in expected}:
+        rows = layouts.get(job, {})
+        counts = {int(match[3]) if (match := _PART.fullmatch(name)) else 0 for name in rows}
+        if len(counts) != 1:
+            continue
+        count = counts.pop()
+        # The count comes from a row's name: check the row count before naming every row.
+        if len(rows) != max(count, 1):
+            continue
+        whole = {job} if count == 0 else {f"{job} ({index} of {count})" for index in range(1, count + 1)}
+        if rows.keys() == whole and all(
+            len(row) == 1 and row[0].get("status") == "completed" and row[0].get("conclusion") == "success"
+            for row in rows.values()
+        ):
+            proven.add(job)
+    missing, unproven = [], []
+    for name in records.keys() - names:
+        if (match := _PART.fullmatch(name)) and match[1] in sharded and match[1] not in proven:
+            unproven.append(name)
+    for part in expected:
+        if part.job in proven:
+            continue
+        actual = records.get(part.name, [])
+        placeholder = records.get(part.job, []) if part.shard is not None else []
+        if len(actual) == 1 and actual[0].get("status") == "completed":
+            if actual[0].get("conclusion") == "success":
+                continue
+            if actual[0].get("conclusion") == "skipped":
+                missing.append(part.name)
+                continue
+        if not actual and (not placeholder or (
+            len(placeholder) == 1 and placeholder[0].get("status") == "completed"
+            and placeholder[0].get("conclusion") == "skipped"
+        )):
+            missing.append(part.name)
+        else:
+            unproven.append(part.name)
+    if not missing or run.get("event") != "pull_request":
+        return unproven + missing
+    planners = records.get(CI_PLAN, [])
+    if (len(planners) != 1 or planners[0].get("conclusion") != "success"
+            or planners[0].get("status") != "completed"):
+        return unproven + missing
+    notes = job_notes(planners[0])
+
+    def sha(title: str) -> str | None:
+        values = set()
+        for note in notes:
+            if note.get("title") != title:
+                continue
+            message = note.get("message")
+            if not isinstance(message, str) or not re.fullmatch(r"[0-9a-f]{40}", message.strip()):
+                return None
+            values.add(message.strip())
+        return values.pop() if len(values) == 1 else None
+
+    merge, noted_tree = sha(NOTES.merge_tested), sha(NOTES.files_tested)
+    if not merge or not noted_tree or (tree is not None and tree != noted_tree):
+        return unproven + missing
+    commit = api(f"{API}/git/commits/{merge}")
+    parents = commit.get("parents", [])
+    if (not run.get("head_sha") or len(parents) != 2 or parents[1].get("sha") != run["head_sha"]
+            or commit.get("tree", {}).get("sha") != noted_tree):
+        return unproven + missing
+    skipped: dict[str, int] = {}
+    for note in notes:
+        if note.get("title") != SKIP_NOTE:
+            continue
+        try:
+            claims = json.loads(note["message"])
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+        # The planner lists every skipped row in one notice; a single row is read as well.
+        for claim in claims if isinstance(claims, list) else [claims]:
+            if not isinstance(claim, dict):
+                continue
+            name, reason = claim.get("name"), claim.get("reason")
+            if isinstance(name, str) and isinstance(reason, str) and reason.strip():
+                skipped[name] = skipped.get(name, 0) + 1
+    return unproven + [name for name in missing if skipped.get(name) != 1]
 
 
 def verdict(
@@ -205,6 +324,8 @@ def verdict(
         or run.get("conclusion") != "success"
     ):
         return "pending", [plan]
+    if not images and plan == CI_RESULT and (unproven := matrix_unproven(run, parts)):
+        return "pending", unproven
     return "green", []
 
 

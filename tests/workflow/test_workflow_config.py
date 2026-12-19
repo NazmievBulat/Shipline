@@ -125,6 +125,10 @@ _DEFAULTS = {
     "hot_paths": [],
     "conflict_review": None,
     "dependency_watch": None,
+    "data": None,
+    "go": None,
+    "jobs": None,
+    "ts": None,
     "ticket_repository": None,
     "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
@@ -527,13 +531,14 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     example = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
 
     def keys(value: Any, prefix: str = "") -> set[str]:
-        # The repository names its hunt areas, suites and sampled jobs.
+        # The repository names its hunt areas, suites, sampled jobs, jobs and data readers.
         if (
             not isinstance(value, dict)
             or prefix in (
                 ".hunts.areas", ".hunts.settings", ".hunts.area_settings",
                 ".cloud_pre_push.suites", ".sampled_shards",
             )
+            or prefix in (".jobs", ".data.readers")
             or prefix.startswith(".commands.")
         ):
             return {prefix}
@@ -542,7 +547,10 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     # The conflict reviewer is one object, named whole or left out.
     named = {**_DEFAULTS,
              "conflict_review": {"effort": "", "model": "", "max_changed_lines": 0, "program": ""},
-             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"}}
+             "dependency_watch": {"prepare": [], "audits": [], "minimum_severity": "high"},
+             "data": {"paths": [], "schemas": [], "readers": {}},
+             "go": {"module": "", "whole": []},
+             "ts": {"roots": [], "tsconfig": "", "tests": [], "whole": []}}
     assert keys(example) == keys(named)
     assert example["hot_paths"]
     assert example["repository"].endswith("/example-app")
