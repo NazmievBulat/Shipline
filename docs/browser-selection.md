@@ -145,7 +145,9 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
   called; `navigation.navigate(...)`; `open("/x", "_self")`; the same given to a Cypress
   `invoke` (`its("location").invoke("assign", "/x")`, `invoke("pushState", ...)`,
   `invoke("open", "/x", "_self")`); or any of these in code text given to `evaluate`,
-  `addInitScript` or `eval` (`page.evaluate("location.href = '/x'")`). Reading the address
+  `addInitScript` or `eval` (`page.evaluate("location.href = '/x'")`, also inside an object
+  or template given to it, and any string of a module that gives such a call its code by a
+  name, `page.evaluate(code)`). Reading the address
   (`cy.location()`, `location.href === ...`), spying on a push
   (`cy.spy(w.history, "pushState")`), a `URL` object's parts, a local `location` and test
   data (`user.location = "x"`, a `?location=` query) are not writes.
@@ -295,8 +297,10 @@ string in it that is an address counts as a link). Navigation inside `page.evalu
 not followed either: a spec that sets the address there runs for every change, as listed
 above. Rarer forms are missed: an array pattern (`[location.href] = ["/x"]`),
 `Object.assign(location, ...)`, a method of a location reached by a destructured or callback
-name (`const {location: l} = window; l.assign("/x")`), and `setAttribute("href", ...)` before a
-click. An `href` set on an object that is not a location (`url.href = "/x"` on a `URL`) runs
+name or a parameter (`const {location: l} = window; l.assign("/x")`,
+`its("location").then((l) => l.assign("/x"))`), and `setAttribute("href", ...)` before a
+click. A `location` set on a parameter's data (`user.location = "x"` in a builder) runs its
+spec for every change. An `href` set on an object that is not a location (`url.href = "/x"` on a `URL`) runs
 its spec for every change. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. A part that starts an

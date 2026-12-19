@@ -2046,3 +2046,52 @@ def test_a_location_set_in_template_code_text_runs_for_every_change(tmp_path: Pa
         "});\n")})
 
     assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("call", [
+    'page.addInitScript({content: "location.href = \'/settings\'"})',
+    'page.evaluate(code)',
+    'page.evaluate(() => { const l = window.location; l.pathname = "/settings"; })',
+    'page.evaluate(() => { window.location["pathname"] = "/settings"; })',
+    'page.evaluate("const l = window.location; l.pathname = \'/settings\'")',
+])
+def test_code_text_held_apart_or_a_part_of_a_location_alias_runs_for_every_change(tmp_path: Path,
+                                                                                   call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'const code = "location.href = \'/settings\'";\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_local_name_for_a_data_location_is_no_navigation(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'const where = "location=home";\n'
+        'test("home", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        '  const data = {location: "a b"};\n'
+        '  const city = data.location;\n'
+        '  city.replace(" ", "-");\n'
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_spec_of_many_strings_is_read_in_linear_time(tmp_path: Path) -> None:
+    rows = ",\n".join(f'  "row {number}"' for number in range(40_000))
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        f"const rows = [\n{rows}\n];\n"
+        'test("home", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        '  await page.evaluate(() => rows.length);\n'
+        "});\n")})
+    started = time.monotonic()
+
+    assert "web/e2e/home.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
+    assert time.monotonic() - started < 20

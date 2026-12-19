@@ -499,22 +499,50 @@ _CODE_RUNNERS = frozenset({"evaluate", "evaluateHandle", "evaluateAll", "addInit
 _CODE_MOVES = re.compile(
     r"\blocation\s*(?:\.\s*(?:href|pathname|search|hash)\s*)?(?:=(?!=)|\+=|\|\|=|&&=|\?\?=)"
     r"|\blocation\s*\.\s*(?:assign|replace)\s*\(|\b(?:push|replace)State\s*\(|\bnavigation\s*\.\s*navigate\s*\("
-    r"|\.\s*href\s*=(?!=)|\bopen\s*\([^)]*['\"`]_(?:self|top|parent)['\"`]")
+    r"|\.\s*(?:href|pathname)\s*=(?!=)|\bopen\s*\([^)]*['\"`]_(?:self|top|parent)['\"`]")
 
 
-def _enclosing_call(module: "Module", index: int) -> int | None:
-    """The `(` of the call whose arguments hold the token at `index` directly, or None."""
-    tokens = module.tokens
-    at = index - 1
+def _parents(module: "Module") -> list[int]:
+    """For each token, the index of the innermost bracket that holds it, or -1: one pass, so
+    a module of many strings costs no more than its length."""
+    if module.parents is None:
+        parents, open_at = [], []
+        for at, token in enumerate(module.tokens):
+            kind = token.value if token.kind == "punct" else token.kind
+            if kind in _CLOSERS and open_at and module.pair.get(at) == open_at[-1]:
+                open_at.pop()
+            parents.append(open_at[-1] if open_at else -1)
+            if _opens(token) and at in module.pair:
+                open_at.append(at)
+        module.parents = parents
+    return module.parents
+
+
+def _enclosing_call(module: "Module", index: int, *, through: bool = False) -> int | None:
+    """The `(` of the call whose arguments hold the token at `index` directly, or None; with
+    `through`, also inside an object, array or template given to it
+    (`addInitScript({content: "..."})`)."""
+    parents = _parents(module)
+    at = parents[index]
     while at >= 0:
-        token = tokens[at]
-        if (token.value if token.kind == "punct" else token.kind) in _CLOSERS and at in module.pair:
-            at = module.pair[at] - 1
-            continue
-        if _opens(token):
-            return at if _is(token, "(") else None
-        at -= 1
+        if _is(module.tokens[at], "("):
+            return at
+        if not through:
+            return None
+        at = parents[at]
     return None
+
+
+def _runs_named_code(module: "Module") -> bool:
+    """Whether the module gives a code runner its code by a name (`page.evaluate(code)`), so
+    any string it holds may be that code."""
+    tokens = module.tokens
+    for at, token in enumerate(tokens):
+        if _is(token, "(") and _callee(tokens, at) in _CODE_RUNNERS:
+            spans = module.arguments(at)
+            if spans and spans[0][1] - spans[0][0] == 1 and tokens[spans[0][0]].kind == "name":
+                return True
+    return False
 
 
 def _callee(tokens: list[Token], opening: int) -> str | None:
@@ -643,6 +671,7 @@ class Module:
         self.statements: list[tuple[int, int]] = []
         self.deferred: dict[int, int] = {}
         self.pages: frozenset[str] | None = None
+        self.parents: list[int] | None = None
         self.navigators: frozenset[str] | None = None
         self.written: frozenset[str] | None = None
         self._functions()
@@ -3540,6 +3569,7 @@ class _Runner:
         self.unresolved: list[str] = []
         self.ran: set[tuple[str, int]] = set()
         self.calls = 0
+        self.coded: dict[str, bool] = {}
 
     def root(self, module: Module) -> None:
         key = (module.path, -1)
@@ -3663,21 +3693,24 @@ class _Runner:
 
         if token.kind == "string" and at(index - 1, "[") and at(index + 1, "]") and at(index + 2, *_ASSIGNING) \
                 and _member_bracket(tokens, index - 1):
-            # `w["location"]["href"] = x`, `window["location"] = x`.
-            return token.value == "href" or token.value == "location" and self.window(
-                module, _holder(tokens, index - 1), scope)
+            # `w["location"]["href"] = x`, `window["location"] = x`, `location["pathname"] = x`.
+            holder = _holder(tokens, index - 1)
+            return token.value == "href" or token.value == "location" and self.window(module, holder, scope) \
+                or token.value in _ADDRESS_PARTS and holder >= 0 and _named(tokens[holder], "location")
         if token.kind in ("string", "tpl-str"):
-            start = index
-            if token.kind == "tpl-str":
-                # A template's text: the call holds the template, from its opening `` ` ``.
-                while start > 0 and tokens[start].kind != "tpl<":
-                    start = module.pair.get(start, start) - 1 if tokens[start].kind == "tpl}" else start - 1
+            # A template's text: the call holds the template, from its opening `` ` ``.
+            start = _parents(module)[index] if token.kind == "tpl-str" else index
+            outer = _enclosing_call(module, start, through=True)
+            while outer is not None and not (_callee(tokens, outer) in _CODE_RUNNERS or _callee(
+                    tokens, outer) == "invoke" and _first_string(module, outer) == "eval"):
+                outer = _enclosing_call(module, outer, through=True)
+            if outer is not None or self.named_code(module):
+                if _CODE_MOVES.search(token.value):
+                    return True
             opening = _enclosing_call(module, start)
             if opening is None:
                 return False
             callee = _callee(tokens, opening)
-            if callee in _CODE_RUNNERS or callee == "invoke" and _first_string(module, opening) == "eval":
-                return bool(_CODE_MOVES.search(token.value))
             if callee != "invoke" or _first_string(module, opening) != token.value:
                 return False
             if token.value in _HISTORY_CALLS:
@@ -3707,17 +3740,11 @@ class _Runner:
         if dotted and token.value == "href":
             return at(index + 1, *_ASSIGNING)
         if dotted and token.value in _ADDRESS_PARTS:
-            return at(index + 1, *_ASSIGNING) and holder >= 0 and _named(tokens[holder], "location")
-        if token.value in _LOCATION_CALLS and dotted and opening is not None and holder >= 0 \
-                and tokens[holder].kind == "name" and not (holder > 0 and _is(tokens[holder - 1], ".", "?.")):
+            return at(index + 1, *_ASSIGNING) and holder >= 0 and (
+                _named(tokens[holder], "location") or self.location_alias(module, holder, scope))
+        if token.value in _LOCATION_CALLS and dotted and opening is not None:
             # `l.replace("/x")` for `const l = window.location`.
-            found = project.find(module, tokens[holder].value, project.scope_at(module, holder, scope))
-            if found is not None and found[0] == "decl" and found[2].span is not None:
-                last = found[2].span[1] - 1
-                while last > found[2].span[0] and _is(tokens[last], ";", "!"):
-                    last -= 1
-                return found[1] is module and _named(tokens[last], "location")
-            return False
+            return self.location_alias(module, holder, scope)
         if token.value != "location":
             return False
         if dotted:
@@ -3732,6 +3759,29 @@ class _Runner:
             return tokens[index + 2].kind == "name" and _opening(tokens, index + 3) is not None
         return at(index + 1, "[") and index + 3 < count and tokens[index + 2].value in _LOCATION_CALLS \
             and at(index + 3, "]") and _opening(tokens, index + 4) is not None
+
+    def location_alias(self, module: Module, index: int, scope: Scope) -> bool:
+        """Whether the plain name at `index` is declared as the page's location:
+        `const l = window.location` or `const l = location`, not `const city = data.location`."""
+        tokens = module.tokens
+        if index < 0 or tokens[index].kind != "name" or (index > 0 and _is(tokens[index - 1], ".", "?.")):
+            return False
+        project = self.project
+        found = project.find(module, tokens[index].value, project.scope_at(module, index, scope))
+        if found is None or found[0] != "decl" or found[1] is not module or found[2].span is None:
+            return False
+        first, last = found[2].span[0], found[2].span[1] - 1
+        while last > first and _is(tokens[last], ";", "!"):
+            last -= 1
+        if not _named(tokens[last], "location"):
+            return False
+        return last == first or last - 2 >= first and _is(tokens[last - 1], ".", "?.") \
+            and self.window(module, _holder(tokens, last - 1), scope)
+
+    def named_code(self, module: Module) -> bool:
+        if module.path not in self.coded:
+            self.coded[module.path] = _runs_named_code(module)
+        return self.coded[module.path]
 
     def window(self, module: Module, index: int, scope: Scope) -> bool:
         """Whether the object ending at `index` may be the page's window or document: a global
