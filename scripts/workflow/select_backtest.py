@@ -64,49 +64,86 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
     return None
 
 
+def _main_checks(config: workflow_config.Config, sha: str, api, branches: dict[int, str | None]):
+    """Each completed check on a main commit, with the branch its suite ran for."""
+    for check in api(f"{config.api}/commits/{sha}/check-runs?filter=all&per_page=100", "check_runs"):
+        suite = int(check["check_suite"]["id"])
+        if suite not in branches:
+            branches[suite] = api(f"{config.api}/check-suites/{suite}").get("head_branch")
+        # A check on a topic or scratch branch can share the same commit SHA.
+        if branches[suite] in ("main", None):
+            yield check, branches[suite]
+
+
+def _identified(config: workflow_config.Config, check: dict, selection: Selection, api):
+    notes = api(f"{config.api}/check-runs/{int(check['id'])}/annotations?per_page=100")
+    failure_notes = [note for note in notes if note.get("annotation_level") == "failure"
+                     or note.get("title") == "Shipline failing test"]
+    return failure_notes, {_test_evidence(note, selection) for note in failure_notes}
+
+
+def _parent(config: workflow_config.Config, base: str, selection: Selection, api,
+            branches: dict[int, str | None], name: str) -> tuple[str, set] | None:
+    """What main's parent showed for a check: ("success", set()), ("failure", the tests it
+    failed, None for a failure without a test identifier), or None for no result there."""
+    shown = None
+    for check, branch in _main_checks(config, base, api, branches):
+        if check.get("name") != name or not branch:
+            continue
+        if check.get("conclusion") in FAILED:
+            failed = _identified(config, check, selection, api)[1] or {None}
+            shown = ("failure", (shown[1] if shown and shown[0] == "failure" else set()) | failed)
+        elif check.get("conclusion") == "success" and shown is None:
+            shown = ("success", set())
+    return shown
+
+
 def _failures(config: workflow_config.Config, sha: str, selection: Selection,
-              suites: dict[str, Answer], plan: dict | None, api, branches: dict[int, str | None]):
+              suites: dict[str, Answer], plan: dict | None, api, branches: dict[int, str | None],
+              base: str | None = None):
     jobs = {}
     skipped = set()
     if plan is not None:
         jobs = {part.name: part for part in job_parts(config.jobs)}
         skipped = {part["name"] for part in plan["skipped"]}
-    checks = api(f"{config.api}/commits/{sha}/check-runs?filter=all&per_page=100", "check_runs")
-    for check in checks:
+    for check, branch in _main_checks(config, sha, api, branches):
         if check.get("conclusion") not in FAILED:
             continue
-        suite = int(check["check_suite"]["id"])
-        if suite not in branches:
-            branches[suite] = api(f"{config.api}/check-suites/{suite}").get("head_branch")
-        # A check on a topic or scratch branch can share the same commit SHA.
-        if branches[suite] not in ("main", None):
-            continue
         name = check["name"]
-        if not branches[suite]:
+        if not branch:
             yield "UNVERIFIED", f"{name} has no recorded main branch"
             continue
+        failure_notes, identified = _identified(config, check, selection, api)
+        # Only a change main's parent did not already show is this merge's own. A failure the
+        # parent showed came from before the merge; one the parent has no result for has no
+        # established cause, so it can never count as a hit.
+        parent = _parent(config, base, selection, api, branches, name) if base else ("success", set())
+        caused = identified
+        if parent and parent[0] == "failure" and None not in parent[1]:
+            caused = identified - parent[1]
+            if identified and None not in identified and not caused:
+                yield "EARLIER", f"{name} already failed on main's parent {base[:12]}"
+                continue
         if name in skipped:
             yield "MISS", f"{name} was omitted from the job matrix"
-        notes = api(f"{config.api}/check-runs/{int(check['id'])}/annotations?per_page=100")
-        failure_notes = [note for note in notes if note.get("annotation_level") == "failure"
-                         or note.get("title") == "Shipline failing test"]
-        identified = {_test_evidence(note, selection) for note in failure_notes}
-        if not identified or None in identified:
+        hit = "HIT" if parent and parent[0] == "success" else "UNVERIFIED"
+        why = "" if hit == "HIT" else f" (main's parent shows no passing {name})"
+        if not caused or None in caused:
             # The matrix identifies a build without a test ID. A test job can
             # narrow its files independently, including when it has path inputs.
             if (name in jobs and "image" in jobs[name].detail
                     and not (jobs[name].inputs.keys() & {"go", "ts"}) and not failure_notes):
                 if name not in skipped:
-                    yield "HIT", f"{name} was included in the job matrix"
+                    yield hit, f"{name} was included in the job matrix{why}"
             else:
                 yield "UNVERIFIED", f"{name} has failure evidence without a selected test identifier"
-        for kind, test in sorted(identified - {None}):
+        for kind, test in sorted(caused - {None}):
             if kind not in suites:
                 yield "UNVERIFIED", f"{name} names unconfigured selector {kind} for {test}"
             elif not (suites[kind].whole or test in suites[kind].tests):
                 yield "MISS", f"{name} needed {kind} {test}"
             elif name not in skipped:
-                yield "HIT", f"{name} included {kind} {test}"
+                yield hit, f"{name} included {kind} {test}{why}"
 
 
 def _snapshot(root: Path, commit: str, folder: Path) -> tuple[Path, set[str], dict[str, str]]:
@@ -202,13 +239,14 @@ def run(config: workflow_config.Config, pulls: list[tuple[int, str, str]], api=c
                                   + (f" (whole, {plan['reasons'][0]})" if plan["whole"] else ""))
                 report.append(f"PR #{number} {base[:12]}..{merged[:12]} (head {head[:12]}) "
                               + ", ".join(counts))
-                for outcome, reason in _failures(config, merged, selection, suites, plan, api, branches):
+                for outcome, reason in _failures(config, merged, selection, suites, plan, api, branches,
+                                                 base):
                     evidence.add((outcome, number, reason))
         except Unavailable as error:
             evidence.add(("UNVERIFIED", number, str(error)))
         except (ci_proof.Unreadable, KeyError, ValueError, TypeError, AttributeError, IndexError):
             evidence.add(("UNVERIFIED", number, "GitHub history or check evidence could not be read"))
-    priority = {"MISS": 0, "UNVERIFIED": 1, "HIT": 2}
+    priority = {"MISS": 0, "UNVERIFIED": 1, "HIT": 2, "EARLIER": 3}
     for outcome, number, reason in sorted(evidence, key=lambda item: (priority[item[0]], *item[1:])):
         # JSON encoding keeps even unusual GitHub names or paths on one line.
         print(f"{outcome} PR #{number} {json.dumps(reason, ensure_ascii=True)}")

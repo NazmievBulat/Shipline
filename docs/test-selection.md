@@ -42,10 +42,14 @@ rule for jobs that need different build constraints, or use path inputs for thos
 Set `ts.roots` to the source and test directories and `ts.tsconfig` to the project config.
 Use `ts.tests` to supply checkout-relative spec and test globs. Its default discovers
 `*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or
-`.cjs` extensions. Put test runner
+`.cjs` extensions. A test that `ts.tests` or a job's `ts` input names outside `ts.roots` is
+in no graph, so it makes the suite or the matrix whole: add its folder to `ts.roots`. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs, and so does every module that
-setup, a `ts.whole` file or a global source imports, directly or in turn.
+setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
+file names by its path, such as a test config's `globalSetup`. A package manifest or lockfile
+outside the roots, such as a workspace package's `package.json`, is an input of every file
+the graph holds below it, since it decides which file an import of that package runs.
 
 Provide Node.js and the project's TypeScript compiler version in the trusted runner setup.
 Shipline finds the compiler from `tsc` on `PATH` or from the absolute `typescript.js` entry point
@@ -205,8 +209,11 @@ readers only add jobs; a reader that is CI configuration adds none and is not fo
 reader that is a data schema runs the whole matrix. A Go or TypeScript source that a graph
 holds is read wherever a file that imports it is read: a script that bundles an entry point
 or checks a package reads every module the entry point or package imports. That language's
-own configuration, such as a `package.json` naming `src/index.ts`, is not taken to read the
-source; the graph reads it already. A suite adds, in the same way,
+own manifest, such as a `package.json` naming `src/index.ts` or a `go.mod`, names the source
+without reading it: only the jobs whose `paths` match the manifest run for it. Shared setup
+that names a source, such as a `ts.whole` test config naming its global setup module or a
+`go.whole` file naming a Go file, reads it: the source runs what the setup runs, in the
+matrix and in that setup's suite. A suite adds, in the same way,
 the tests its graph reaches through such readers, such as a test that reads a file another
 package embeds, and runs whole for a schema among them. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
@@ -311,8 +318,11 @@ titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts"}`. For Go use the same package
 argument returned in `tests`. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
-selected by path. Check results identify the main commit they ran on, so the backtest
-includes all failures on the replayed main commits.
+selected by path. Check results identify the main commit they ran on. A failure counts
+against a merge only when main's parent did not show it: a test the same check already failed
+on the parent is printed as `EARLIER` and charged to no merge. A failure whose check has no
+passing result on the parent has no established cause, so a selection that ran it is
+`UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 
 Misses print first. Exit status `1` means at least one miss, `2` means the history or
 some failure evidence could not be verified, and `0` means no known failure was missed.

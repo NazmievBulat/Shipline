@@ -1,0 +1,300 @@
+"""Selection cases from the builder's review of round six, as properties where a kind allows.
+
+Kind 1, a reader dropped, again: a file that names a source and is shared setup, such as a
+`ts.whole` test config naming a global setup module, was left out as "the language's own
+configuration". Kind 6, new: a file a graph's module resolution reads but does not list, such
+as a workspace package's `package.json` outside `ts.roots`, steered a spec without being one
+of its inputs. Kind 7, new: a configured test outside the selector's tree was dropped from the
+selection and the total. Kind 8, new: the backtest charged a failure to the merge it was seen
+on, whatever main's parent showed.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from workflow.selection_break_134 import Repo
+from workflow.selection_properties import _evaluate, _names
+
+needs_both = pytest.mark.skipif(not (shutil.which("go") and shutil.which("tsc") and shutil.which("node")),
+                                reason="Go and TypeScript are not both installed")
+REPOSITORY = "example-org/example-app"
+
+
+# Kind 1: every kind of file that names a source keeps, for that source, what it keeps when it
+# changes itself.
+
+# Each kind: where the reader sits, how it names the source, and the config that makes it what
+# it is. `{rel}` is the source's path from the reader's folder; `{name}` its file name.
+SOURCE_READERS = {
+    "ts-whole-config": ("web/config/r{i}.config.ts", 'export default {{globalSetup: "{rel}"}};\n',
+                        {"ts_whole": True}),
+    "ts-whole-json": ("web/config/r{i}.json", '{{"setupFiles": ["{rel}"]}}\n', {"ts_whole": True}),
+    "mock": ("web/src/__mocks__/r{i}.ts", 'export const real = "{name}";\n', {}),
+    "go-whole": ("server/testenv/r{i}.yml", "setup: {rel}\n", {"go_whole": True}),
+    "script": ("tools/r{i}.sh", "run {rel}\n", {}),
+    "yaml": ("deploy/r{i}.yml", "entry: {rel}\n", {}),
+    # The language's own manifests: they name a source without reading its content, so only
+    # the jobs whose paths name them must run.
+    "package-json": ("web/r{i}/package.json", '{{"scripts": {{"seed": "node {rel}"}}}}\n',
+                     {"manifest": True}),
+    "go-mod": ("server/r{i}/go.mod", "// {rel}\nmodule example-app/r{i}\n\ngo 1.21\n",
+               {"manifest": True}),
+}
+SOURCE_KINDS = ("ts", "go")
+SOURCE_CASES = [(index, reader, source) for index, (reader, source) in enumerate(
+    (reader, source) for reader in sorted(SOURCE_READERS) for source in SOURCE_KINDS)]
+
+
+def _source_case(index: int, reader: str, source: str) -> tuple[str, str, str, dict]:
+    where, text, traits = SOURCE_READERS[reader]
+    path = (f"web/src/s{index:02d}.ts" if source == "ts" else f"server/p{index:02d}/p.go")
+    reader_path = where.format(i=f"{index:02d}")
+    rel = Path(*[".."] * len(Path(reader_path).parent.parts), path).as_posix()
+    return path, reader_path, text.format(rel=rel, name=Path(path).name, i=f"{index:02d}"), traits
+
+
+@pytest.fixture(scope="module")
+def source_answers(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """One repository per case, so a whole answer that one reader causes hides no other."""
+    answers = {}
+    for case in SOURCE_CASES:
+        index, _, _ = case
+        source, reader, text, traits = _source_case(*case)
+        files = {
+            "web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+            "web/src/other.ts": "export const other = 1;\n",
+            "web/specs/other.spec.ts": 'import {other} from "../src/other";\nexport const seen = other;\n',
+            "server/go.mod": "module example-app\n\ngo 1.21\n",
+            "server/other/other.go": "package other\nconst V = 1\n",
+            "server/other/other_test.go": 'package other\nimport "testing"\nfunc TestV(t *testing.T) {}\n',
+            reader: text,
+        }
+        if source.endswith(".ts"):
+            files[source] = "export const value = 1;\n"
+            files[f"web/specs/s{index:02d}.spec.ts"] = (
+                f'import {{value}} from "../src/s{index:02d}";\nexport const seen = value;\n')
+        else:
+            files[source] = f"package p{index:02d}\nconst V = 1\n"
+            files[str(Path(source).parent / "p_test.go")] = (
+                f'package p{index:02d}\nimport "testing"\nfunc TestV(t *testing.T) {{}}\n')
+        ts = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
+        go = {"module": "server"}
+        if traits.get("ts_whole"):
+            ts["whole"] = [reader]
+        if traits.get("go_whole"):
+            go["whole"] = [reader]
+        made = Repo(tmp_path_factory.mktemp(f"source{index:02d}"), files, {
+            "repository": REPOSITORY, "go": go, "ts": ts,
+            "jobs": {
+                "CI: browser": {"shards": [{"ts": ["web/specs/other.spec.ts"]},
+                                          {"ts": [f"web/specs/s{index:02d}.spec.ts"]}]},
+                "CI: go": {"shards": [{"go": ["./other"]}, {"go": [f"./p{index:02d}"]}]},
+                "CI: own": {"paths": [reader]},
+            },
+        })
+        source_answer, reader_answer = _evaluate(made, [{source}, {reader}])
+        answers[case] = (source_answer, reader_answer)
+    return answers
+
+
+def _keeps(source: dict, reader: dict, *, matrix: bool) -> bool:
+    if source["whole"]:
+        return True
+    if reader["whole"]:
+        return False
+    return _names(source) >= _names(reader) if matrix else set(source["tests"]) >= set(reader["tests"])
+
+
+@needs_both
+@pytest.mark.parametrize("case", SOURCE_CASES, ids=[f"{reader}-{source}" for _, reader, source in SOURCE_CASES])
+def test_a_file_naming_a_source_keeps_what_it_keeps_when_it_changes_itself(source_answers: dict,
+                                                                           case: tuple) -> None:
+    """A `ts.whole` config naming its global setup module, a mock or a `go.whole` file naming a
+    source: changing the source keeps every job and test the file keeps when it changes itself,
+    or runs whole. A language manifest naming a source keeps the jobs whose paths name it."""
+    _, reader_kind, _ = case
+    source, reader = source_answers[case]
+    if SOURCE_READERS[reader_kind][2].get("manifest"):
+        assert source["jobs"]["whole"] or "CI: own" in _names(source["jobs"]), source["jobs"]
+        return
+    assert _keeps(source["jobs"], reader["jobs"], matrix=True), (source["jobs"], reader["jobs"])
+    for kind in ("go", "ts"):
+        # A suite runs whole for a change it cannot place; only setup is kept that way.
+        if reader[kind]["whole"] and "shared setup" not in reader[kind]["reasons"][0]:
+            continue
+        assert _keeps(source[kind], reader[kind], matrix=False), (kind, source[kind], reader[kind])
+
+
+@needs_both
+def test_the_source_reader_property_is_not_vacuous(source_answers: dict) -> None:
+    narrow = [case for case, (source, _) in source_answers.items() if not source["jobs"]["whole"]]
+    assert len(narrow) >= len(SOURCE_CASES) // 3, len(narrow)
+
+
+# Kind 6: a file the module resolution reads but the graph does not list.
+
+_MANIFEST_FILES = {
+    "web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+    "web/src/value.ts": "export const value = 1;\n",
+    "web/specs/value.spec.ts": 'import {value} from "../src/value";\nexport const seen = value;\n',
+    "packages/lib/package.json": '{"name": "lib", "main": "a.ts", "types": "a.ts"}\n',
+    "packages/lib/a.ts": "export const v = 1;\n",
+    "packages/lib/b.ts": "export const v = 2;\n",
+    "packages/group/deep/package.json": '{"name": "deep", "main": "src/a.ts", "types": "src/a.ts"}\n',
+    "packages/group/deep/src/a.ts": "export const d = 1;\n",
+    "packages/group/package.json": '{"name": "group", "private": true}\n',
+    "web/specs/lib.spec.ts": 'import {v} from "../../packages/lib";\nexport const seen = v;\n',
+    "web/specs/deep.spec.ts": 'import {d} from "../../packages/group/deep";\nexport const seen = d;\n',
+    "web/vendor/thing/package.json": '{"name": "thing", "main": "index.ts", "types": "index.ts"}\n',
+    "web/vendor/thing/index.ts": "export const t = 1;\n",
+    "web/specs/thing.spec.ts": 'import {t} from "../vendor/thing";\nexport const seen = t;\n',
+}
+_SPECS = {"web/specs/value.spec.ts": 1, "web/specs/lib.spec.ts": 2, "web/specs/deep.spec.ts": 3,
+          "web/specs/thing.spec.ts": 4}
+
+
+@needs_both
+def test_every_manifest_above_a_source_the_graph_holds_reaches_the_specs_of_that_source(tmp_path: Path) -> None:
+    """A spec imports a workspace package outside `ts.roots`; that package's `package.json`
+    decides which file the import runs. Every tracked manifest in a folder above a file the
+    graph holds, changed alone, runs whole or every browser shard of a spec importing a file
+    below it, even when a `paths` job also covers the manifest."""
+    made = Repo(tmp_path, _MANIFEST_FILES, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {
+            "CI: browser": {"shards": [{"ts": [spec]} for spec in _SPECS]},
+            "CI: packages": {"paths": ["packages/**"]},
+        },
+    })
+    imports = {"packages/lib/package.json": {"web/specs/lib.spec.ts"},
+               "packages/group/deep/package.json": {"web/specs/deep.spec.ts"},
+               "packages/group/package.json": {"web/specs/deep.spec.ts"},
+               "web/vendor/thing/package.json": {"web/specs/thing.spec.ts"}}
+    answers = _evaluate(made, [{manifest} for manifest in imports])
+    for (manifest, specs), answer in zip(imports.items(), answers, strict=True):
+        plan = answer["jobs"]
+        assert plan["whole"] or {f"CI: browser ({_SPECS[spec]} of 4)" for spec in specs} <= _names(plan), (
+            manifest, plan)
+        assert answer["ts"]["whole"] or specs <= set(answer["ts"]["tests"]), (manifest, answer["ts"])
+    # A source below a manifest still narrows.
+    narrow, = _evaluate(made, [{"packages/lib/b.ts"}])
+    assert not narrow["jobs"]["whole"], narrow["jobs"]
+
+
+# Kind 7: a configured test outside the selector's tree.
+
+@needs_both
+@pytest.mark.parametrize("where", ["ts.tests", "job"])
+def test_a_configured_test_outside_the_roots_is_never_dropped(tmp_path: Path, where: str) -> None:
+    files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+             "web/src/value.ts": "export const value = 1;\n",
+             "web/specs/value.spec.ts": 'import {value} from "../src/value";\nexport const seen = value;\n',
+             "e2e/value.spec.ts": 'import {value} from "../web/src/value";\nexport const seen = value;\n'}
+    ts = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
+    if where == "ts.tests":
+        ts["tests"] = ["web/**/*.spec.ts", "e2e/**/*.spec.ts"]
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY, "ts": ts,
+        "jobs": {"CI: browser": {"ts": ["web/specs/**"]}, "CI: e2e": {"ts": ["e2e/**"]}},
+    })
+    answer, = _evaluate(made, [{"web/src/value.ts"}])
+    assert answer["jobs"]["whole"] or "CI: e2e" in _names(answer["jobs"]), answer["jobs"]
+    if where == "ts.tests":
+        assert answer["ts"]["whole"] or "e2e/value.spec.ts" in answer["ts"]["tests"], answer["ts"]
+
+
+# Kind 8: the backtest charges a failure only to the change main's parent shows caused it.
+
+_BACKTEST = """\
+    import json, sys
+    import select_backtest as backtest, workflow_config
+    pulls, results = json.loads(sys.argv[2]), json.loads(sys.argv[3])
+    def api(path, key=None):
+        for at, (sha, conclusion, test) in enumerate(results):
+            if path.endswith(f"/commits/{sha}/check-runs?filter=all&per_page=100"):
+                return [{"id": 10 + at, "name": "CI: server tests", "conclusion": conclusion,
+                         "check_suite": {"id": 7}}]
+            if path.endswith(f"/check-runs/{10 + at}/annotations?per_page=100"):
+                return [{"path": test, "annotation_level": "failure"}] if test else []
+        if "/check-runs?filter=all" in path:
+            return []
+        if path.endswith("/check-suites/7"):
+            return {"head_branch": "main"}
+        raise AssertionError(path)
+    config = workflow_config.load(runner_settings=False)
+    sys.exit(backtest.run(config, pulls, api, root=config.main))
+    """
+
+_GO = {
+    "server/go.mod": "module example-app\n\ngo 1.21\n",
+    "server/leaf/leaf.go": "package leaf\nconst V = 1\n",
+    "server/leaf/leaf_test.go": 'package leaf\nimport "testing"\nfunc TestV(t *testing.T) {}\n',
+    "server/other/other.go": "package other\nconst V = 1\n",
+    "server/other/other_test.go": 'package other\nimport "testing"\nfunc TestV(t *testing.T) {}\n',
+}
+
+
+def _history(tmp_path: Path) -> tuple[Repo, list[str]]:
+    made = Repo(tmp_path, _GO, {"repository": REPOSITORY, "go": {"module": "server"},
+                                "jobs": {"CI: server tests": {"go": ["**"]}}})
+    commits = [made.git("rev-parse", "HEAD")]
+    commits.append(made.commit({"server/leaf/leaf.go": "package leaf\nconst V = 2\n"}, "Leaf"))
+    commits.append(made.commit({"server/other/other.go": "package other\nconst V = 2\n"}, "Other"))
+    return made, commits
+
+
+def _backtest(made: Repo, commits: list[str], results: list[tuple[str, str, str | None]]):
+    pulls = [[number, sha, sha] for number, sha in enumerate(commits[1:], 1)]
+    done = made.python(textwrap.dedent(_BACKTEST), json.dumps(pulls), json.dumps(results))
+    return done.returncode, done.stdout
+
+
+LEAF_TEST = "server/leaf/leaf_test.go"
+
+
+@needs_both
+@pytest.mark.parametrize(("parent", "expected"), [
+    # Main's parent passed: the first merge caused the failure, and its selection ran ./leaf.
+    ("success", 0),
+    # Main's parent shows no result for the check: the cause is not established.
+    (None, 2),
+    # Main's parent already failed the same test: no merge in the window caused it.
+    ("failure", 0),
+])
+def test_the_backtest_charges_a_failure_only_to_a_merge_that_caused_it(
+        tmp_path: Path, parent: str | None, expected: int) -> None:
+    made, commits = _history(tmp_path)
+    results = [(commits[1], "failure", LEAF_TEST), (commits[2], "failure", LEAF_TEST)]
+    if parent:
+        results.append((commits[0], parent, LEAF_TEST if parent == "failure" else None))
+    code, out = _backtest(made, commits, results)
+    # The second merge changed `./other` alone, but main's parent, the first merge, already
+    # failed the same test: it is never a miss of the second change.
+    assert "MISS PR #2" not in out, out
+    assert code == expected, out
+    if parent == "success":
+        assert "HIT PR #1" in out, out
+    else:
+        assert "HIT PR #1" not in out, out
+    assert "EARLIER PR #2" in out, out
+    assert ("EARLIER PR #1" in out) == (parent == "failure"), out
+
+
+@needs_both
+def test_a_new_failure_on_a_red_main_is_still_charged_to_the_merge(tmp_path: Path) -> None:
+    """Main's parent failed another test: the merge's own new failure is still its own."""
+    made, commits = _history(tmp_path)
+    results = [(commits[1], "failure", "server/other/other_test.go"), (commits[2], "failure", LEAF_TEST),
+               (commits[0], "success", None)]
+    code, out = _backtest(made, commits, results)
+    # Merge 1 changed ./leaf and failed ./other: a miss. Merge 2 changed ./other and failed
+    # ./leaf, which its parent did not fail: a miss too.
+    assert code == 1, out
+    assert out.startswith("MISS PR #1") and "MISS PR #2" in out, out

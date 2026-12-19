@@ -132,35 +132,48 @@ class Selection:
         return found - {path}
 
     def _manifest(self, source: str, reader: str) -> bool:
-        """Whether a reader of a source is its language's own configuration, such as a
-        `package.json` naming `src/index.ts`. The graph already reads it."""
-        return any(select_go.setup(reader, self.config.go) if kind == "go"
-                   else select_ts.setup(reader, self.config.ts) for kind, _ in self._graphs(source))
+        """Whether a reader of a source is its language's own manifest, such as a `package.json`
+        naming `src/index.ts`. It names the source without reading its content, so only the jobs
+        whose paths name it run. Shared setup that names a source, such as a `ts.whole` test
+        config naming its global setup module, reads it, and is placed in full."""
+        return any(select_go.manifest(reader) if kind == "go" else select_ts.manifest(reader, self.config.ts)
+                   for kind, _ in self._graphs(source))
 
-    def soft(self, path: str) -> set[str]:
+    def soft(self, path: str) -> tuple[set[str], set[str]]:
         """The readers of a file that is not data, and their readers in turn, such as a script
         that runs a migration and the test that runs the script. A source a graph holds is read
         as well wherever a file that imports it is, such as by a script that bundles an entry
         point. CI configuration is left out: it names every script it runs. A schema is kept,
-        and not followed: it runs whole."""
+        and not followed: it runs whole.
+
+        Returns the readers, and those of them that are only a manifest naming a source, which
+        only their `paths` jobs place."""
         start = {path} | self.dependents(path)
-        found, frontier = set(), set(start)
+        found, manifests, frontier = set(), set(), set(start)
         while frontier:
             level = self.namers({source for source in frontier if not self.data(source)})
             frontier = set()
             for source, readers in sorted(level.items()):
-                for reader in readers - found - start:
-                    if reader == workflow_config.FILE or under(reader, ".github/workflows") \
-                            or self._manifest(source, reader):
+                for reader in readers - start:
+                    if reader == workflow_config.FILE or under(reader, ".github/workflows"):
+                        continue
+                    if self._manifest(source, reader):
+                        if reader not in found:
+                            manifests.add(reader)
+                    else:
+                        manifests.discard(reader)
+                    if reader in found:
                         continue
                     found.add(reader)
                     if not self.whole_for("data", reader):
                         frontier.add(reader)
-        return found
+        return found, manifests
 
-    def _soft_whole(self, path: str, readers: set[str]) -> str | None:
+    def _soft_whole(self, path: str, readers: set[str], kind: str = "data") -> str | None:
+        """A reader that runs whole when it changes itself, such as a schema or, in a suite,
+        that suite's shared setup, runs whole when the file it reads changes."""
         for reader in sorted(readers):
-            if reason := self.whole_for("data", reader):
+            if reason := self.whole_for(kind, reader):
                 return f"{reason} reads {path}"
         return None
 
@@ -355,10 +368,10 @@ class Selection:
         graph = loaded if kind == "go" else loaded[0]
         readers = set()
         for source in sorted(sources):
-            found = self.soft(source)
-            if reason := self._soft_whole(source, found):
+            found, manifests = self.soft(source)
+            if reason := self._soft_whole(source, found - manifests, kind):
                 return reason
-            readers |= found
+            readers |= found - manifests
         return graph.reached(readers & graph.owners.keys())
 
     def _job_impacts(self, path: str, sources: set[str], kinds: set[str]) -> dict:
@@ -418,11 +431,14 @@ class Selection:
         direct = self._direct(parts, kinds, path, {path})
         if not direct:
             return direct
-        readers = self.soft(path)
+        readers, manifests = self.soft(path)
         if reason := self._soft_whole(path, readers):
             return reason
         for reader in sorted(readers):
-            direct |= self._direct(parts, kinds, reader, {reader})
+            if reader in manifests:
+                direct |= {part.name for part in parts if matches(reader, part.inputs.get("paths", []))}
+            else:
+                direct |= self._direct(parts, kinds, reader, {reader})
         return direct
 
     def _place(self, parts: list[JobPart], kinds: set[str], path: str,
@@ -495,6 +511,11 @@ class Selection:
             self.files
             if self.whole:
                 return full(self.whole)
+            # A test a job names outside the roots is in no graph, so no change would reach it.
+            for part in parts:
+                if self.config.ts and (outside := select_ts.stray(self.config.ts, self.files,
+                                                                 part.inputs.get("ts", []))):
+                    raise Unavailable(f"{part.name} runs a TypeScript test outside ts.roots: {outside[0]}")
             # One scan finds the files naming every changed file and every reader of one.
             self.namers(self.changed | {reader for readers in self.data_readers.values()
                                         for reader in readers if not self.data(reader)})

@@ -21,16 +21,33 @@ def tests(config: dict, files: set[str]) -> set[str]:
     return {path for path in files if roots(path, config) and matches(path, config.get("tests", _TESTS))}
 
 
+def stray(config: dict, files: set[str], globs: list[str] | None = None) -> list[str]:
+    """Tests outside every root that the config names: `ts.tests`, or a job's `ts` globs. The
+    graph never holds them, so a selection would drop them."""
+    if globs is None:
+        if "tests" not in config:
+            return []
+        globs = config["tests"]
+    return sorted(path for path in files if not roots(path, config) and matches(path, globs)
+                  and matches(path, config.get("tests", _TESTS)))
+
+
+def manifest(path: str, config: dict) -> bool:
+    """The project's own configuration: the tsconfig, and a package manifest or lockfile in a
+    root or in a folder above one. It names sources without reading their content."""
+    return path == config["tsconfig"] or (
+        Path(path).name in _MANIFESTS and (roots(path, config) or any(
+            under(folder, Path(path).parent.as_posix()) for folder in config["roots"]
+        ))
+    )
+
+
 def setup(path: str, config: dict) -> bool:
     # A Jest or Vitest manual mock in `__mocks__` replaces a module, or a package, for every
     # spec that mocks it, without an import the graph can see.
     if "__mocks__" in Path(path).parts and roots(path, config):
         return True
-    return path == config["tsconfig"] or matches(path, config.get("whole", [])) or (
-        Path(path).name in _MANIFESTS and (roots(path, config) or any(
-            under(folder, Path(path).parent.as_posix()) for folder in config["roots"]
-        ))
-    )
+    return manifest(path, config) or matches(path, config.get("whole", []))
 
 
 def _trusted(path: Path, checkouts: tuple[Path, ...], tool: str) -> Path:
@@ -57,6 +74,8 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
     for folder in config["roots"]:
         if not inside(root, folder).is_dir():
             raise Unavailable("a TypeScript root is missing")
+    if outside := stray(config, files):
+        raise Unavailable(f"a TypeScript test is outside ts.roots: {outside[0]}")
     selected = tests(config, files)
     checkouts = (root, *(checkout.resolve() for checkout in checkouts))
     entry = compiler(checkouts)
@@ -75,6 +94,16 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
         setup = set(answer["setup"])
     except (KeyError, AttributeError, TypeError, ValueError):
         raise Unavailable("the TypeScript compiler did not return an import graph") from None
+    # Module resolution reads the package manifests above a file, such as a workspace
+    # package's `main` or `exports`, without listing them: each file the graph holds reads
+    # every tracked manifest in a folder above it.
+    manifests = {path for path in files if Path(path).name in _MANIFESTS}
+    for path in [*imports]:
+        for folder in Path(path).parents:
+            for name in _MANIFESTS:
+                if (found := (folder / name).as_posix()) in manifests:
+                    imports[path].add(found)
+                    imports.setdefault(found, set())
     return Graph({path: {path} for path in imports}, imports, {path: path for path in selected}), setup
 
 

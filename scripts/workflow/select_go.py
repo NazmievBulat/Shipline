@@ -16,9 +16,13 @@ _FILES = (
 )
 
 
+def manifest(path: str) -> bool:
+    """The module's own configuration. It names sources without reading their content."""
+    return Path(path).name in {"go.mod", "go.sum", "go.work", "go.work.sum"}
+
+
 def setup(path: str, config: dict) -> bool:
-    return (Path(path).name in {"go.mod", "go.sum", "go.work", "go.work.sum"}
-            or matches(path, config.get("whole", [])))
+    return manifest(path) or matches(path, config.get("whole", []))
 
 
 def package_matches(package: str, globs: list[str]) -> bool:

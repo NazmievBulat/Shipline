@@ -1528,6 +1528,10 @@ def test_selection_backtest_prints_a_miss_first(selection_repo: Workflow) -> Non
             if path.endswith('/commits/' + head + '/check-runs?filter=all&per_page=100'):
                 return [{"id": 9, "name": "CI: browser (2 of 2)", "conclusion": "failure",
                          "check_suite": {"id": 7}}]
+            if path.endswith('/commits/' + base + '/check-runs?filter=all&per_page=100'):
+                # Main's parent passed: the merge caused the failure.
+                return [{"id": 8, "name": "CI: browser (2 of 2)", "conclusion": "success",
+                         "check_suite": {"id": 7}}]
             if path.endswith('/check-suites/7'):
                 return {"head_branch": "main"}
             if path.endswith('/check-runs/9/annotations?per_page=100'):
@@ -1547,6 +1551,7 @@ def test_selection_backtest_eight_merges(
 ) -> None:
     paths = ("server/leaf/leaf.go", "server/shared/shared.go", "web/src/value.ts", "data/one.json",
              "data/two.json", "web/setup.ts", "image/Dockerfile", "data/schema.json")
+    before = selection_repo.git("rev-parse", "HEAD")
     pulls = []
     for number, name in enumerate(paths, 1):
         changed = selection_repo.repo / name
@@ -1571,6 +1576,10 @@ def test_selection_backtest_eight_merges(
             if path.endswith(f"/commits/{pulls[0][1]}/check-runs?filter=all&per_page=100"):
                 return [{"name": "CI: server tests", "conclusion": "failure", "id": 2,
                          "check_suite": {"id": 1}}]
+            if path.endswith(f"/commits/{sys.argv[4]}/check-runs?filter=all&per_page=100"):
+                # Main's parent passed: the first merge caused the failure.
+                return [{"name": "CI: server tests", "conclusion": "success", "id": 1,
+                         "check_suite": {"id": 1}}]
             if "/commits/" in path:
                 return []
             if path.endswith("/check-suites/1"):
@@ -1582,7 +1591,7 @@ def test_selection_backtest_eight_merges(
             raise AssertionError(path)
 
         sys.exit(backtest.run(workflow_config.current(), list(reversed(pulls)), api))
-        """, json.dumps(pulls), str(int(identified)))
+        """, json.dumps(pulls), str(int(identified)), before)
 
     if not identified:
         assert done.returncode == 2, done.stderr + done.stdout
@@ -1689,11 +1698,14 @@ def test_selection_requires_a_compiler_outside_the_target_checkout(selection_rep
 # modules CI's shard list does not name, and run here, in this file's shard.
 from workflow import (  # noqa: E402
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
-    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review)
+    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review,
+    selection_review_round6)
 
 go_repo = selection_break_134.go_repo
 reader_answers = selection_properties.reader_answers
+source_answers = selection_review_round6.source_answers
 globals().update({name: value for module in (
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
-    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review)
+    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review,
+    selection_review_round6)
                   for name, value in vars(module).items() if name.startswith("test_")})
