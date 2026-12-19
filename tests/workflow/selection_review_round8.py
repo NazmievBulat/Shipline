@@ -1,11 +1,12 @@
-"""Property-style tests for round eight's three kinds of mistake.
+"""Property-style tests for round eight's kinds of mistake.
 
-- Kind 9: a configured setup file the graph does not read. A `ts.whole` script runs before
-  every test wherever it sits, so a module it imports, directly or in turn, runs the suite and
-  the matrix whole, whether the script is inside `ts.roots` or not.
+- Kind 9: a configured setup file the graph does not read. A `ts.whole` script, or a script a
+  `ts.whole` file names, runs before every test wherever it sits, so a module it imports,
+  directly or in turn, runs the suite and the matrix whole, whether the script is inside
+  `ts.roots` or not.
 - Kind 8, the failure's identity: a failure on main's parent is the merge's own unless the
   parent showed the very same note. A Go test file names a package, and two notes in one
-  package, or one file, are two failures.
+  package, or one file, are two failures; a note naming only a package matches none.
 - Kind 8, evidence that is none: GitHub's own note on every failed job ("Process completed
   with exit code N.") repeats the check's conclusion and changes no outcome.
 
@@ -224,12 +225,20 @@ def _github(code: int) -> dict:
             "message": f"Process completed with exit code {code}."}
 
 
+# GitHub's runner notes on a failed step, for a shell step and a container action, with
+# Windows' negative exit codes too.
+GITHUB_NOTES = [*(_github(code) for code in (1, 2, 127, 255, -1073741819)),
+                *({"path": ".github", "annotation_level": "failure", "title": "",
+                   "message": f"Docker run failed with exit code {code}"} for code in (1, 125))]
+
+
 @needs_go
 def test_github_s_exit_code_note_never_changes_an_outcome(tmp_path: Path) -> None:
-    """Five scenarios, each with and without GitHub's note for four exit codes: a hit (the
+    """Five scenarios, with and without GitHub's own notes: a hit (the
     parent passed, the merge changed and failed `./leaf`), a miss (the merge changed `./other`
     and failed `./leaf`), an earlier failure, a failure naming no test (unverified, exit 2) and
-    a failure the parent has no result for (a miss: a test left out is still one). Each gives the same exit code and the
+    a failure the parent has no result for (a miss: a test left out is still one), each with
+    each of GitHub's runner notes. Each gives the same exit code and the
     same first line with the note as without it."""
     made, commits = _history(tmp_path)
     leaf = [dict(NOTE)]
@@ -244,7 +253,7 @@ def test_github_s_exit_code_note_never_changes_an_outcome(tmp_path: Path) -> Non
     wrong = []
     for name, (pull, parent, (sha, notes)) in scenarios.items():
         cases = [[*parent, (sha, "failure", notes)]]
-        cases += [[*parent, (sha, "failure", [*notes, _github(code)])] for code in (1, 2, 127, 255)]
+        cases += [[*parent, (sha, "failure", [*notes, note])] for note in GITHUB_NOTES]
         found = _backtests(made, [pull], cases)
         if found[0][0] != wanted[name]:
             wrong.append((name, "without the note", found[0][0], found[0][1].splitlines()[:1]))
@@ -276,3 +285,90 @@ def test_any_other_failure_note_still_counts_as_evidence(tmp_path: Path, note: d
         assert code == 0 and "HIT PR #1" in out, out
     else:
         assert code == 2 and out.startswith("UNVERIFIED PR #1"), out
+
+
+def _package_note(**extra) -> dict:
+    """The selector's own note in the documented form: a package and nothing finer, at the
+    path GitHub gives a note without a file."""
+    return {"path": ".github", "start_line": 1, "end_line": 1, "annotation_level": "failure",
+            "title": "Shipline failing test", "message": json.dumps({"selector": "go", "test": "./leaf", **extra})}
+
+
+@needs_go
+def test_a_note_naming_only_a_package_is_never_earlier(tmp_path: Path) -> None:
+    """A Go note naming only the package is the same note for every failure in it, so it never
+    matches the parent's, in one or two attempts: the merge's failure is its own, a miss. With
+    the test's name, or at its test file, the same note is `EARLIER`, and another name is not."""
+    made, commits = _history(tmp_path)
+    named = _package_note(name="TestV")
+    at_file = {**_package_note(), "path": "server/leaf/leaf_test.go", "start_line": 3, "end_line": 3}
+    pairs = [("package-only", _package_note(), _package_note(), False),
+             ("named", named, named, True),
+             ("another-name", named, _package_note(name="TestW"), False),
+             ("at-file", at_file, at_file, True),
+             ("another-file", at_file, {**at_file, "path": "server/leaf/extra_test.go"}, False)]
+    cases, expected = [], []
+    for label, before, after, earlier in pairs:
+        for attempts in (1, 2):
+            cases.append([*[(commits[1], "failure", [before])] * attempts, (commits[2], "failure", [after])])
+            expected.append((label, attempts, earlier))
+    found = _backtests(made, [[2, commits[2], commits[2]]], cases)
+    wrong = [(label, attempts, code, out.splitlines()[:1])
+             for (label, attempts, earlier), (code, out) in zip(expected, found)
+             if not ((code == 0 and out.startswith("EARLIER PR #2")) if earlier
+                     else (code == 1 and out.startswith("MISS PR #2")))]
+    assert not wrong, wrong
+
+
+# 4. Kind 9: a script a `ts.whole` file names, wherever it is.
+
+NAMED_PLACES = ["web/src/test/setup.ts", "web/test/setup.ts", "test/setup.ts"]
+CONFIGS = {
+    "jest": ("web/jest.config.ts", 'export default {{setupFilesAfterEnv: ["<rootDir>/{relative}"]}};\n'),
+    "vitest": ("web/vitest.config.ts", 'export default {{test: {{setupFiles: ["./{relative}"]}}}};\n'),
+    "json": ("web/jest.config.json", '{{"setupFiles": ["<rootDir>/{relative}"]}}\n'),
+}
+
+
+def _named_repo(tmp_path: Path, place: str, config: str, chain: str, target: str) -> Repo:
+    made = _setup_repo(tmp_path, place, chain, target, False)
+    path, text = CONFIGS[config]
+    relative = Path(*[".."] * (len(Path(path).parent.parts)), place).as_posix()
+    settings = json.loads((made.repo / "shipline.json").read_text())
+    settings["ts"]["whole"] = [path]
+    made.commit({path: text.format(relative=relative), "shipline.json": json.dumps(settings)})
+    return made
+
+
+@needs_ts
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("chain", CHAINS)
+@pytest.mark.parametrize("config", sorted(CONFIGS))
+@pytest.mark.parametrize("place", NAMED_PLACES)
+def test_a_module_a_script_a_whole_file_names_imports_runs_everything(
+        tmp_path: Path, place: str, config: str, chain: str, target: str) -> None:
+    """A `ts.whole` runner config names its setup script by path; the script imports the
+    module, directly or in turn. A change to the module runs the suite whole and every unit
+    shard, wherever the script is."""
+    made = _named_repo(tmp_path, place, config, chain, target)
+    base = made.git("rev-parse", "HEAD")
+    made.commit({target: "export const other = 2;\n"})
+    suite = made.answer("ts", base)
+    assert suite["whole"], suite
+    plan = made.answer("jobs", base)
+    assert plan["whole"] or {f"CI: unit ({shard} of 3)" for shard in (1, 2, 3)} <= _names(plan), plan
+
+
+@needs_ts
+@pytest.mark.parametrize("place", NAMED_PLACES)
+def test_a_whole_file_naming_its_setup_keeps_the_rest_narrow(tmp_path: Path, place: str) -> None:
+    """The control: reading the script the config names, wherever it is, keeps a module it
+    does not import narrow. (A config naming a test or module itself makes that file setup,
+    as round six chose.)"""
+    made = _named_repo(tmp_path, place, "jest", "direct", "web/src/other.ts")
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/plain.ts": "export const plain = 2;\n"})
+    suite = made.answer("ts", base)
+    assert not suite["whole"] and suite["tests"] == ["web/src/plain.test.ts"], suite
+    plan = made.answer("jobs", base)
+    assert not plan["whole"] and _names(plan) == {"CI: unit (2 of 3)"}, plan

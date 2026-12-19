@@ -108,6 +108,37 @@ def whole_scripts(config: dict, files: set[str]) -> frozenset[str]:
                      and _SCRIPT.fullmatch(PurePosixPath(path).name.lower()))
 
 
+_TOKEN = re.compile(rb"[\w.-]+")
+
+
+def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]) -> frozenset[str]:
+    """The scripts a `ts.whole` file names by their file name, such as a test config's
+    `setupFiles` or Cypress's `supportFile`, wherever they are. They run before the tests as
+    the config does. Tests and specs it names, such as by a `testMatch`, are left out."""
+    whole = config.get("whole", [])
+    if not whole:
+        return frozenset()
+    scripts: dict[bytes, set[str]] = {}
+    for path in files:
+        name = PurePosixPath(path).name
+        if _SCRIPT.fullmatch(name.lower()) and not _MARKED.fullmatch(name.lower()) and path not in specs:
+            scripts.setdefault(name.encode(), set()).add(path)
+    found = set()
+    for path in sorted(files):
+        if not matches(path, whole):
+            continue
+        location = inside(root, path)
+        if location.is_dir():
+            continue
+        try:
+            words = set(_TOKEN.findall(location.read_bytes()))
+        except OSError:
+            raise Unavailable("a ts.whole file could not be read") from None
+        for word in words & scripts.keys():
+            found |= scripts[word]
+    return frozenset(path for path in found if not looks_like_test(path, config))
+
+
 def _trusted(path: Path, checkouts: tuple[Path, ...], tool: str) -> Path:
     resolved = path.resolve()
     if any(resolved.is_relative_to(checkout) for checkout in checkouts):
@@ -139,9 +170,10 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
         raise Unavailable(f"a TypeScript test is outside ts.roots: {outside[0]}")
     selected = tests(config, files)
     # A `ts.whole` script runs before the tests wherever it is, such as a Vitest setup file
-    # beside the roots or Cypress's support file, so the modules it imports are setup too: it
-    # is read like a job's spec.
-    specs = frozenset(specs) | whole_scripts(config, files)
+    # beside the roots or Cypress's support file, and so does a script a `ts.whole` file names,
+    # so the modules either imports are setup too: each is read like a job's spec.
+    named = named_setup(root, config, files, frozenset(specs))
+    specs = frozenset(specs) | whole_scripts(config, files) | named
     checkouts = (root, *(checkout.resolve() for checkout in checkouts))
     entry = compiler(checkouts)
     node = shutil.which("node")
@@ -157,7 +189,7 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
         if "error" in answer:
             raise Unavailable(answer["error"])
         imports = {path: set(dependencies) for path, dependencies in answer["imports"].items()}
-        setup = set(answer["setup"])
+        setup = set(answer["setup"]) | named
     except (KeyError, AttributeError, TypeError, ValueError):
         raise Unavailable("the TypeScript compiler did not return an import graph") from None
     # Module resolution reads the package manifests above a file, such as a workspace

@@ -66,7 +66,9 @@ dependency manifests and global source files cause whole runs, and so does every
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
 file names by its path, such as a test config's `globalSetup`. A `ts.whole` script is read
 wherever it is, inside the roots or not, such as a Vitest setup file beside them or a Cypress
-support file; if one cannot be read, the selection runs whole. A package manifest or lockfile
+support file, and so is a script a `ts.whole` file names by its file name, such as the
+`setupFiles` of a test config, other than a test or spec. If one cannot be read, the selection
+runs whole. A package manifest or lockfile
 outside the roots, such as a workspace package's `package.json`, is an input of every file
 the graph holds below it, since it decides which file an import of that package runs.
 
@@ -78,6 +80,8 @@ re-exports, literal dynamic imports, `require` and `require.resolve`, and the mo
 a Jest or Vitest loader such as `vi.mock`, `vi.importActual` or `jest.requireActual`, also
 when it names its module with `import()`. A manual mock in a `__mocks__` folder under the
 roots replaces a module for every spec that mocks it, so a change to one runs the suite whole.
+Put a `__mocks__` folder outside the roots, such as Jest's mocks beside `node_modules`, in
+`ts.whole`, so the modules its mocks import count as setup.
 
 A relative import of a tracked raster image, font, media, `.txt` or `.csv` file is an edge to
 that file, also when a declaration file such as `a.module.css.d.ts` types it. A relative import of a stylesheet (`.css`, `.scss`, `.sass`, `.less`) is an edge
@@ -338,8 +342,10 @@ The command audits failing check runs recorded on main's merge commits. It inclu
 failed attempts that later passed on retry. A failing annotation naming a TypeScript
 spec or a package's Go test file identifies the test. CI can alternatively add an annotation
 titled `Shipline failing test` with a JSON message such as
-`{"selector":"ts","test":"web/specs/catalog.spec.ts"}`. For Go use the same package
-argument returned in `tests`. The exact check name identifies an omitted matrix row or
+`{"selector":"ts","test":"web/specs/catalog.spec.ts","name":"lists items"}`. For Go use the
+same package argument returned in `tests`, and put the failing test's name in `name`: a Go
+note that names only a package, at no test file, is the same for every failure in it, so it
+never counts as a failure main's parent already showed. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a failure the same check already
@@ -349,8 +355,9 @@ message. Another test file of the same Go package, another line or another messa
 failure. Every attempt
 on main, or in a suite with no recorded branch, must have failed and shown that note: one
 the parent passed on a re-run, that another attempt failed without naming, or that a
-cancelled attempt left open is still the merge's. Checks on other branches are not main's. GitHub's own note on a failed job, "Process completed
-with exit code N." at `.github`, names no test and is not counted. A failure whose check has no passing result
+cancelled attempt left open is still the merge's. Checks on other branches are not main's. GitHub's own note on a failed step, "Process completed
+with exit code N." or "Docker run failed with exit code N" at `.github`, names no test and is
+not counted. A failure whose check has no passing result
 on the parent has no established cause, so a selection that ran it is
 `UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 

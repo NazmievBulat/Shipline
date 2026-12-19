@@ -151,7 +151,7 @@ for attempts in ATTEMPTS:
             if named is None:
                 return [{"annotation_level": "failure", "message": "exit status 1"}]
             return [{"title": "Shipline failing test", "annotation_level": "failure",
-                     "message": json.dumps({"selector": "go", "test": test})} for test in named]
+                     "message": json.dumps({"selector": "go", "test": test, "name": "TestV"})} for test in named]
         if path.endswith("/check-suites/7"):
             return {"head_branch": "main"}
         if path.endswith("/check-suites/8"):

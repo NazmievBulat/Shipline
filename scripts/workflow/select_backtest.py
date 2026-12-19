@@ -42,7 +42,18 @@ def recent(root: Path, config: workflow_config.Config, count: int, api=ci_proof.
 _NOTE_FIELDS = ("path", "start_line", "end_line", "start_column", "end_column", "title", "message")
 # GitHub Actions' own note on every job whose step failed. It repeats the check's conclusion and
 # names no test, so it is no evidence of which test failed.
-_EXIT_NOTE = re.compile(r"Process completed with exit code \d+\.")
+_EXIT_NOTE = re.compile(r"Process completed with exit code -?\d+\.|Docker run failed with exit code -?\d+\.?")
+
+
+class _Unmatched(str):
+    """A failure's identity that matches no other, not even an equal one: a note that cannot
+    tell one failure of its test from another."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __hash__(self) -> int:
+        return id(self)
 
 
 def _github_exit(note: dict) -> bool:
@@ -58,9 +69,16 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str, str] | N
         try:
             fields = json.loads(note["message"])
             kind, test = fields["selector"], fields["test"]
-            return (kind, test, identity) if kind in SELECTORS and isinstance(test, str) else None
+            if not (kind in SELECTORS and isinstance(test, str)):
+                return None
         except (TypeError, KeyError, ValueError, RecursionError):
             return None
+        # A Go test is a package, so a note naming only the package, at no test file, is the
+        # same note for every failure in it: it can never match the parent's.
+        if (kind == "go" and fields.keys() <= {"selector", "test"}
+                and not str(note.get("path") or "").endswith("_test.go")):
+            identity = _Unmatched()
+        return kind, test, identity
     path = note.get("path")
     if not isinstance(path, str):
         return None
