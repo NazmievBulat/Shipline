@@ -2412,7 +2412,8 @@ def test_a_pick_rerouted_to_screen_work_releases_its_codex_place(workflow: Workf
     done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
 
     assert done.returncode == 0, done.stderr
-    assert "processors are overloaded" in done.stderr
+    # Gone to local Claude, it waits on Claude's pacing, which the load holds.
+    assert "21 waits: memory or load is over the ceilings" in done.stdout
     assert _labelled(workflow) == ["21", "22"]
 
 

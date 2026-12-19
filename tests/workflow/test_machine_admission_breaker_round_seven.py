@@ -97,7 +97,8 @@ def test_a_pick_rerouted_to_claude_releases_its_codex_place(workflow: Workflow) 
     tick = workflow.run_script("tick", env=tick_env(23))
 
     assert tick.returncode == 0, tick.stderr
-    assert "processors are overloaded" in tick.stderr
+    # Gone to local Claude, the pick waits on Claude's pacing, which the load holds.
+    assert "21 waits: memory or load is over the ceilings" in tick.stdout
     assert not workflow.is_running("ticket-21")
     assert not workflow.is_running("codex-21")
     assert workflow.run("room", "codex").returncode == 0
