@@ -1593,3 +1593,86 @@ def test_a_file_held_by_a_route_no_spec_reaches_says_so(tmp_path: Path) -> None:
 
     answer = _select(root, "web/src/pages/Admin.tsx")
     assert answer["reasons"] == ["web/src/pages/Admin.tsx: held by route /admin, which no spec reaches; 0 specs"]
+
+
+@pytest.mark.parametrize("link", [
+    'const {pathname} = useLocation();\n  return <Link to={`${pathname}/edit`}>edit</Link>;',
+    'const match = useRouteMatch();\n  return <Link to={`${match.url}/edit`}>edit</Link>;',
+    'const navigate = useNavigate();\n  const location = useLocation();\n'
+    '  return <button onClick={() => navigate(location.pathname + "/edit")}>edit</button>;',
+], ids=["pathname", "match-url", "navigate"])
+def test_a_link_under_an_unknown_path_reaches_routes_of_any_depth(tmp_path: Path, link: str) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace(
+        '{path: "/about", element: <About />},', '{path: "/about", element: <About />},\n'
+        '  {path: "/projects/:id", element: <Project />},\n  {path: "/projects/:id/edit", element: <Edit />},').replace(
+        'import {About} from "./pages/About";', 'import {About} from "./pages/About";\n'
+        'import {Project} from "./pages/Project";\nimport {Edit} from "./pages/Edit";')
+    root = _app(tmp_path, {
+        "web/src/router.tsx": router,
+        "web/src/pages/Project.tsx": 'import {Link, useLocation, useNavigate, useRouteMatch} from "react-router-dom";\n'
+                                     f'export function Project() {{\n  {link}\n}}\n',
+        "web/src/pages/Edit.tsx": "export function Edit() { return null; }\n",
+        "web/e2e/project.spec.ts": 'import {test} from "@playwright/test";\n'
+                                   'test("p", async ({page}) => { await page.goto("/projects/1"); });\n',
+    })
+
+    assert "web/e2e/project.spec.ts" in _picked(root, "web/src/pages/Edit.tsx")
+
+
+def test_a_fallback_namespace_named_outside_the_sources_is_read(tmp_path: Path) -> None:
+    config = {**CONFIG, "texts": {**CONFIG["texts"], "default": "common"}}
+    root = _app(tmp_path, {
+        "web/src/locales/en/common.json": '{"save": "Save"}\n',
+        "web/i18n.config.js": 'module.exports = {fallbackNS: "common"};\n',
+        "web/src/i18n.ts": 'import i18n from "i18next";\nimport config from "../i18n.config.js";\n'
+                           'import home from "./locales/en/home.json";\nimport results from "./locales/en/results.json";\n'
+                           'i18n.init({...config, resources: {en: {home, results}}});\nexport default i18n;\n',
+    })
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/locales/en/common.json", config=config)
+
+
+def test_many_deleted_modules_are_looked_up_at_the_base_in_one_pass(tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    modules = {f"web/src/widgets/W{at}.tsx": f"export function W{at}() {{ return null; }}\n" for at in range(30)}
+    imports = "".join(f'import {{W{at}}} from "../widgets/W{at}";\n' for at in range(30))
+    root = _app(tmp_path, {**modules, "web/src/pages/About.tsx": imports + "export function About() { return null; }\n"})
+    base = _committed(root)
+    for name in modules:
+        (root / name).unlink()
+    (root / "web/src/pages/About.tsx").write_text("export function About() { return null; }\n")
+    reads = []
+    run = subprocess.run
+
+    def counted(command, *args, **kwargs):
+        if command[:2] == ["git", "cat-file"] or "grep" in command:
+            reads.append(command)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(select_browser.subprocess, "run", counted)
+    answer = _select(root, *modules, "web/src/pages/About.tsx", base=base)
+    assert not answer["whole"], answer
+    assert "web/src/widgets/W7.tsx: deleted, and loaded by web/src/pages/About.tsx, which changed too; 0 specs" \
+        in answer["reasons"]
+    assert len(reads) == 1
+
+
+def test_many_changed_text_files_scan_the_modules_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    extra = {f"web/src/locales/{language}/{name}.json": "{}\n" for language in ("de", "fr", "es", "it")
+             for name in ("home", "results")}
+    root = _app(tmp_path, extra)
+    scans = []
+    dependencies = select_browser.Project.dependencies
+
+    def counted(self, path: str):
+        scans.append(path)
+        return dependencies(self, path)
+
+    picked_before = _picked(root, *extra)
+    monkeypatch.setattr(select_browser.Project, "dependencies", counted)
+    assert _picked(root, *extra) == picked_before
+    once = len(scans)
+    scans.clear()
+    assert _picked(root, *list(extra)[:1]) == ["web/e2e/home.spec.ts"]
+    # Eight changed text files cost what one does.
+    assert once <= len(scans)

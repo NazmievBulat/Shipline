@@ -67,11 +67,11 @@ Address patterns use `:name` for one segment, `:name?` for an optional one, `$na
 `[name]` likewise, and `*`, `**`, `$`, `:name*` or `[...name]` for the rest of the address.
 Path globs follow the rules of `hot_paths`.
 
-The server command is run in the checkout as `<command> <base> --files-from <file>`, its program
-read from the main checkout as every configured command's is (a pull request never supplies
-it), the file
-listing the changed server files, and answers the same JSON shape. Its `tests` must be spec
-files; `whole: true`, a failure, an answer that takes over 120 seconds, or anything else that
+The server command is run in the checkout as `<command> <base> --files-from <file>`. Its
+program, the first word with a folder in it, is read from the main checkout as every configured
+command's is, so a pull request does not supply it; a command such as `npm run server-specs`
+runs what the checkout's own files say. The file lists the changed server files, and the
+command answers in the same JSON shape. Its `tests` must be spec files; `whole: true`, a failure, an answer that takes over 120 seconds, or anything else that
 cannot be read runs the whole suite.
 
 ## Where a spec starts
@@ -187,8 +187,10 @@ load it:
   or a namespace whose texts nest its own (`"Welcome to $t(common:app)"`), even when one global
   module imports every text file. The namespaces a set-up call lists
   (`i18n.init({ns: ["home", "results"]})`) are loaded, not used, and do not count. A change to a
-  namespace the application names as its `fallbackNS` counts every module using any namespace
-  (a `fallbackNS` that is not a string or a list of strings counts for every namespace). A spec whose closure is open (an import Shipline cannot place) is selected
+  namespace the application names as its `fallbackNS`, in any tracked code file (a set-up
+  options file beside the sources included), counts every module using any namespace (a
+  `fallbackNS` that is not a string or a list of strings counts for every namespace). A spec
+  whose closure is open (an import Shipline cannot place) is selected
   too, as it is for a changed module. A namespace no module uses runs the whole suite.
 - A server file selects what the server command names, or else the whole suite.
 - A text file that a module imports itself selects that module's specs too, and a spec that
@@ -264,7 +266,9 @@ run time (`navigate(location.state.from)`, `window.location.href = next`) is not
 are addresses read from data files a module fetches (a JSON file it imports is read: every
 string in it that is an address counts as a link), nor navigation inside `page.evaluate(...)`. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
-`` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. Relative links are read
+`` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. A part that starts an
+address (`` `${baseURL}/settings` ``, `` `${pathname}/edit` ``, `location.pathname + "/edit"`)
+stands for an origin or any path, so it reaches every route that ends that way. Relative links are read
 only in the places named above. A router whose routes are built by a function or spread from
 another module is read in part: the routes it cannot read are left to the route that holds
 them, or else to the catch-all, and a spec that opens an address only the catch-all matches

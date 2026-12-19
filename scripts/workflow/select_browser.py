@@ -1094,10 +1094,14 @@ def addresses(shape: Shape) -> list[list[str]]:
         # link is the fragment alone, which keeps the page's path.
         return [*(addresses((text,)) if text else []), _segments(fragment.group(1))]
     if text.startswith("\0") and not origin:
-        # A leading part may be an origin or one segment.
+        # A leading part may be an origin or any path: `${baseURL}/x`, `${pathname}/edit`.
         rest = text[1:]
-        return [_segments(rest), _segments(text)] if rest.startswith("/") or not rest else [_segments(text)]
+        return [[MANY, *_segments(rest)]] if rest.startswith("/") or not rest else [_segments(text)]
     return [_segments(text)]
+
+
+# An address segment standing for any number of segments: a leading unknown part.
+MANY = "\0\0**"
 
 
 # A link relative to the route that renders it, kept apart from addresses as `(RELATIVE, text)`.
@@ -1296,12 +1300,18 @@ def _matches(path: list[str], parts: tuple[tuple[str, str], ...]) -> bool:
 
     def fits(at: int, part: int) -> bool:
         if part == len(parts):
-            return at == len(path)
+            return at == len(path) or (at == len(path) - 1 and path[at] == MANY)
         if (at, part) in failed:
             return False
         kind, text = parts[part]
         if kind == "splat":
             return True
+        if at < len(path) and path[at] == MANY:
+            # Any number of the pattern's parts, none included.
+            if fits(at + 1, part) or fits(at, part + 1):
+                return True
+            failed.add((at, part))
+            return False
         if (kind == "optional" and fits(at, part + 1)) or (
                 at < len(path) and _fits(path[at], kind, text) and fits(at + 1, part + 1)):
             return True
@@ -2522,6 +2532,11 @@ class Selector:
         self._router_links: frozenset = frozenset()
         self._global: dict[str, str] | None = None
         self._nested: dict[str, set[str]] | None = None
+        self._text_files: re.Pattern | None = None
+        self._text_users: dict[tuple[frozenset[str], bool], frozenset[str]] = {}
+        self._importers: dict[str, set[str]] | None = None
+        self._app_code: list[str] | None = None
+        self._deleted_loaders: dict[str, set[str]] | None = None
         self._fallback: tuple[set[str] | None] | tuple[()] = ()
         self._tooling: dict[str, str] | None = None
         self.loose: frozenset[str] = frozenset()
@@ -2970,9 +2985,10 @@ class Selector:
         texts = self.config.get("texts")
         if not texts:
             return None
-        before, after = texts["files"].split("{namespace}", 1)
-        expression = re.compile(_glob(before).pattern + "([^/]+)" + _glob(after).pattern, re.DOTALL)
-        match = expression.fullmatch(path)
+        if self._text_files is None:
+            before, after = texts["files"].split("{namespace}", 1)
+            self._text_files = re.compile(_glob(before).pattern + "([^/]+)" + _glob(after).pattern, re.DOTALL)
+        match = self._text_files.fullmatch(path)
         return match.group(1) if match else None
 
     def answer(self, changed: set[str], whole: str | None = None) -> dict:
@@ -3180,30 +3196,51 @@ class Selector:
     def _loaded_before(self, path: str) -> list[str]:
         """The changed modules, pages and stylesheets whose text at the change base named the
         deleted `path` as an import does: its name, or its folder's for an `index` module, ending
-        a quoted path (`"./Old"`, `'../pages/Old.tsx'`, `"./widgets/index"`)."""
-        stem = PurePosixPath(path).stem.split(".")[0]
-        if stem == "index":
-            stem = PurePosixPath(path).parent.name
-        named = "[\"'`/]" + re.sub(r"([.[\]()*+?{}|^$\\])", r"\\\1", stem) + "(\\.[A-Za-z0-9]+)*(/index(\\.[A-Za-z0-9]+)*)?[\"'`]"
+        a quoted path (`"./Old"`, `'../pages/Old.tsx'`, `"./widgets/index"`). Every deleted
+        file is looked up in one pass."""
+        if self._deleted_loaders is None:
+            self._deleted_loaders = self._named_at_base(sorted(item for item in self.changed if item not in self.files))
+        return sorted(self._deleted_loaders.get(_import_stem(path), set()) - {path})
+
+    def _named_at_base(self, deleted: list[str]) -> dict[str, set[str]]:
+        """For each import stem of the deleted files, the changed files that named it at the base:
+        their base texts are read once and matched in time linear in their length."""
+        stems = {_import_stem(path) for path in deleted}
         candidates = sorted(item for item in self.changed if item in self.files
                             and item.endswith(CODE + _PAGES + _STYLES + _OPAQUE)
                             and not _globbed(item, self.config.get("ignore") or []))
+        found: dict[str, set[str]] = {}
+        if not stems or not candidates:
+            return found
         repository, base = self.history
-        found: list[str] = []
-        for at in range(0, len(candidates), 200):
-            try:
-                done = subprocess.run(
-                    ["git", "--literal-pathspecs", "grep", "-l", "-E", "-I", "-e", named, base, "--",
-                     *candidates[at:at + 200]],
-                    cwd=repository, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=GIT_SECONDS, check=False)
-            except (OSError, subprocess.TimeoutExpired, UnicodeError):
-                raise Unavailable("git is unavailable or did not finish") from None
-            if done.returncode not in (0, 1):
-                raise Unavailable(f"git grep exited {done.returncode}")
-            prefix = base + ":"
-            found += [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
-        return sorted(set(found) - {path})
+        try:
+            done = subprocess.run(
+                ["git", "cat-file", "--batch"], cwd=repository, stdin=None, capture_output=True,
+                input="".join(f"{base}:{item}\n" for item in candidates).encode(),
+                timeout=GIT_SECONDS, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Unavailable("git is unavailable or did not finish") from None
+        if done.returncode:
+            raise Unavailable(f"git cat-file exited {done.returncode}")
+        output = done.stdout
+        at = 0
+        for item in candidates:
+            line_end = output.find(b"\n", at)
+            if line_end < 0:
+                raise Unavailable("git cat-file answered in part")
+            header = output[at:line_end].split()
+            at = line_end + 1
+            if len(header) != 3 or not header[2].isdigit():
+                continue  # Missing at the base: a file the change added.
+            size = int(header[2])
+            text = output[at:at + size]
+            at += size + 1
+            if header[1] != b"blob" or b"\0" in text[:8000]:
+                continue  # A binary file names no import.
+            for match in _QUOTED_IMPORT.finditer(text.decode("utf-8", "replace")):
+                if match.group(1) in stems:
+                    found.setdefault(match.group(1), set()).add(item)
+        return found
 
     def _nesting(self) -> dict[str, set[str]]:
         """For each namespace, the namespaces whose texts nest one of its own (`$t(common:app)`)."""
@@ -3228,9 +3265,13 @@ class Selector:
         found: set[str] = set()
         unread = False
         for module in sorted(self.files):
-            if module.endswith(CODE) and self.project.app(module):
+            # Wherever the set-up's options are kept: a configuration file beside the sources
+            # (`i18n.config.js`) is spread into `init` or read by a framework.
+            if module.endswith(CODE) and "node_modules" not in PurePosixPath(module).parts \
+                    and "fallbackNS" in (self.project.read(module) or ""):
                 code = self.project.module(module)
                 if not isinstance(code, Module):
+                    unread = True
                     continue
                 tokens = code.tokens
                 for at, token in enumerate(tokens):
@@ -3249,6 +3290,27 @@ class Selector:
         self._fallback = (None if unread else found,)
         return self._fallback[0]
 
+    @property
+    def app_code(self) -> list[str]:
+        if self._app_code is None:
+            self._app_code = [module for module in sorted(self.files)
+                              if module.endswith(CODE) and self.project.app(module)]
+        return self._app_code
+
+    @property
+    def text_importers(self) -> dict[str, set[str]]:
+        """For each text file, the application modules that import it themselves: not a module
+        that gathers several namespaces' files, as a global set-up module does."""
+        if self._importers is None:
+            self._importers = {}
+            for module in self.app_code:
+                loaded = self.project.dependencies(module)[0]
+                texts = [item for item in loaded if self.text_namespace(item) is not None]
+                if len({self.text_namespace(item) for item in texts}) == 1:
+                    for item in texts:
+                        self._importers.setdefault(item, set()).add(module)
+        return self._importers
+
     def _texts(self, path: str, namespace: str) -> tuple[set[str] | None, str]:
         project = self.project
         nesting = self._nesting()
@@ -3260,19 +3322,12 @@ class Selector:
                 pending.append(outer)
         fallbacks = self._fallbacks()
         falls_back = fallbacks is None or bool(fallbacks & namespaces)
-        users = set()
-        for module in sorted(self.files):
-            if module.endswith(CODE) and project.app(module):
-                used = project.namespaces(module)
-                if used is None or used & namespaces or (falls_back and used):
-                    users.add(module)
-        for module in sorted(self.files):
-            # A module that imports the text file itself uses it, unless it gathers several
-            # namespaces' files, as a global set-up module does.
-            if module.endswith(CODE) and project.app(module) and module not in users:
-                loaded = project.dependencies(module)[0]
-                if path in loaded and len({self.text_namespace(item) for item in loaded} - {None}) == 1:
-                    users.add(module)
+        key = (frozenset(namespaces), falls_back)
+        if key not in self._text_users:
+            self._text_users[key] = frozenset(
+                module for module in self.app_code
+                if (used := project.namespaces(module)) is None or used & namespaces or (falls_back and used))
+        users = set(self._text_users[key]) | self.text_importers.get(path, set())
         importers = {spec for spec in self.specs if path in self.reach(spec).own}
         if not users and not importers:
             return None, f"{path}: no module uses the namespace {namespace}"
@@ -3511,6 +3566,17 @@ def _json_strings(text: str | None) -> set[str]:
         elif isinstance(value, dict):
             pending += value.values()
     return found
+
+
+def _import_stem(path: str) -> str:
+    """The name an import of a module ends with: its own, or its folder's for an `index` module."""
+    stem = PurePosixPath(path).stem.split(".")[0]
+    return PurePosixPath(path).parent.name if stem == "index" else stem
+
+
+# A quoted path's last name, with its extensions and an `/index` after it: `"./Old"`,
+# `'../Old.tsx'`, `"./widgets/index"`. The name holds no quote, slash, dot or line break.
+_QUOTED_IMPORT = re.compile(r"""["'`/]([^"'`/.\n]+)(?:\.[A-Za-z0-9]+)*(?:/index(?:\.[A-Za-z0-9]+)*)?["'`]""")
 
 
 def _set_up_option(module: Module, at: int) -> bool:
