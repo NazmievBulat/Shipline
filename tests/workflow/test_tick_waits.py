@@ -413,12 +413,16 @@ def test_unsent_status_has_three_single_enter_retries_and_is_named_once(
     (workflow.state / "input-ticket-7").write_text(_STATUS)
     (workflow.state / "swallow-enter-ticket-7").write_text("100")
 
+    retry = workflow.repo / ".local/workflow/ticket-7.status-retry"
     codes = [workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 180 * n)}).returncode
-             for n in range(7)]
+             for n in range(3)]
+    # The note the usage-reset test below writes for a spent budget.
+    assert retry.read_text() == _retry_note(notes.with_suffix(".typed"), 3, 0)
+    codes += [workflow.run_script("tick", env={"WORKFLOW_NOW": str(_NOW + 180 * n)}).returncode
+              for n in range(3, 7)]
 
     assert codes == [1, 1, 1, 0, 0, 0, 0]
     assert _keys(workflow, "ticket-7") == ["Enter"] * 3
-    retry = workflow.repo / ".local/workflow/ticket-7.status-retry"
     assert retry.read_text() == _retry_note(notes.with_suffix(".typed"), 3, 1)
     line = "stuck? ticket-7 (status message not taken; its text stays in the box)"
     assert _pending(workflow) == [line]
