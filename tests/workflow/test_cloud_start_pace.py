@@ -2789,6 +2789,36 @@ def test_a_rerouted_pick_waits_for_a_labelled_local_claude_draft(workflow: Workf
     assert "21 waits: a session started in the last 5 minutes" in done.stdout
 
 
+def test_a_rerouted_pick_is_not_started_once_the_pull_requests_cannot_be_listed(
+    workflow: Workflow,
+) -> None:
+    """The pass after the tick's other starts asks for the pull requests again before a start,
+    as the loop does: a listing that fails by then starts no rerouted pick."""
+    _backend(workflow, 21, "scripts/example-21.py")
+    moment = _start_now()
+    _pick(workflow, moment, "codex")
+    _ticket(workflow, 21, "web", labels=("workflow",))
+    _ticket(workflow, 30, "web/other.html", labels=("workflow",))
+    # The listing fails from the moment 30's session is made.
+    usual = workflow.bin / "tmux"
+    (workflow.state / "tmux-usual").write_text(usual.read_text())
+    (workflow.state / "tmux-usual").chmod(0o755)
+    workflow.fake(
+        "tmux",
+        '#!/bin/bash\ncase " $* " in *" new-session "*" -s ticket-30 "*) '
+        'touch "@STATE@/fail-gh-list" ;; esac\nexec "@STATE@/tmux-usual" "$@"\n',
+    )
+
+    _room_since(workflow, moment + 360, 25)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "codex", "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert workflow.is_running("ticket-30")
+    assert not workflow.is_running("ticket-21")
+    assert "cannot list the pull requests; the next tick tries again" in done.stderr
+    assert "21 waits" not in done.stdout
+
+
 def test_a_shadow_tick_starts_one_rerouted_pick_as_local_claude_as_the_tick_does(
     workflow: Workflow,
 ) -> None:

@@ -2469,6 +2469,7 @@ while read -r number draft base; do
     echo "cannot list the pull requests; the next tick tries again" >&2
     # The wake below still tells the orchestrator whom this tick resent.
     tick_failed
+    rerouted_claude=()
     break
   fi
   grep -qxF "$number $draft $base" <<<"$now" || continue
@@ -2592,6 +2593,13 @@ hold_later_starts
 rerouting=0
 for entry in "${rerouted_claude[@]}"; do
   read -r number pacing <<<"$entry"
+  # Asked again, as in the loop: the other starts may have taken minutes.
+  if ! now=$(list_pull_requests); then
+    echo "cannot list the pull requests; the next tick tries again" >&2
+    tick_failed
+    break
+  fi
+  grep -qE "^$number true " <<<"$now" || continue
   ! memory_held "$number" || continue
   ! claude_held "$number" || continue
   paced_if_picked "$number" ${pacing:+"$pacing"} || continue
