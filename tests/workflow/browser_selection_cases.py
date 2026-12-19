@@ -223,6 +223,38 @@ def test_a_server_change_is_whole_without_a_command_and_adds_the_command_specs_w
     assert answer["whole"] and answer["reasons"] == ["server/results/handler.go: the server command failed"]
 
 
+def test_a_server_file_the_application_imports_keeps_its_specs_beside_the_command_s(tmp_path: Path) -> None:
+    # A shared package under server.paths that a screen imports: the command adds specs, it does
+    # not take away the specs whose routes hold the file.
+    root = _app(tmp_path, {
+        "shared/format.ts": "export function format(value: number) { return value.toFixed(2); }\n",
+        "shared/server.ts": "export const port = 8080;\n",
+        "web/src/pages/Results.tsx": (
+            'import {Chart} from "../components/Chart";\n'
+            'import {format} from "../../../shared/format";\n\n'
+            "export function Component() {\n"
+            "  return <section title={format(1)}><Chart ratio={0.75} /></section>;\n"
+            "}\n"),
+    })
+    command = tmp_path / "server-specs"
+    command.write_text("#!/bin/sh\necho '{\"whole\": false, \"tests\": [\"web/e2e/settings.spec.ts\"]}'\n")
+    command.chmod(0o755)
+    config = {**CONFIG, "server": {"paths": ["shared/**"], "command": str(command)}}
+
+    answer = _select(root, "shared/format.ts", config=config, base="base-commit")
+    assert not answer["whole"], answer
+    assert answer["tests"] == ["web/e2e/helper.spec.ts", "web/e2e/home.spec.ts", "web/e2e/results.spec.ts",
+                               "web/e2e/settings.spec.ts"]
+    assert answer["reasons"] == [
+        "shared/format.ts: server change, by the server command; 1 spec",
+        "shared/format.ts: held by route /results/:id; 3 specs",
+    ]
+
+    # A server file no screen imports is the command's alone.
+    answer = _select(root, "shared/server.ts", config=config, base="base-commit")
+    assert answer["tests"] == ["web/e2e/settings.spec.ts"], answer
+
+
 def test_the_reasons_name_what_held_each_change(tmp_path: Path) -> None:
     root = _app(tmp_path)
 

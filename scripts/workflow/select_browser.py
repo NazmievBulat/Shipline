@@ -3048,6 +3048,14 @@ class Selector:
                     return full(reason)
                 selected |= picks
                 reasons.append(reason)
+                # The command adds specs; the specs whose routes hold a server file the
+                # application imports (a shared package) still run.
+                for path in servers:
+                    held = {spec for spec in self.specs if path in self.reach(spec).held}
+                    if held:
+                        selected |= held
+                        reasons.append(f"{path}: {self._held_by(path)}; {len(held)} spec"
+                                       + ("" if len(held) == 1 else "s"))
             if counted:
                 for spec in self.specs:
                     everything = self.reach(spec).everything
@@ -3086,10 +3094,7 @@ class Selector:
                 unknown_reason = unknown_reason or reach.unknown[0]
         held = [spec for spec in picks if path in self.reach(spec).held]
         if held:
-            labels = self.holders(path)
-            if any(path in self.reach(spec).own for spec in self.specs):
-                labels.append("the specs that import it")
-            text = "held by " + ", ".join(labels) if labels else "held by the specs"
+            text = self._held_by(path)
             if unknown_reason:
                 text += f", and may be loaded where an import is unknown ({unknown_reason})"
             return picks, text
@@ -3102,6 +3107,13 @@ class Selector:
             return found, reason
         text = f"may be loaded where an import is unknown ({unknown_reason})"
         return picks | found, text + (f"; {reason}" if found else "")
+
+    def _held_by(self, path: str) -> str:
+        """The reason for a file some spec's reach holds: the routes, pages or shell that hold it."""
+        labels = self.holders(path)
+        if any(path in self.reach(spec).own for spec in self.specs):
+            labels.append("the specs that import it")
+        return "held by " + ", ".join(labels) if labels else "held by the specs"
 
     def _unheld(self, path: str, inside: bool) -> tuple[set[str] | None, str]:
         """The answer for a file no spec's reach holds."""
