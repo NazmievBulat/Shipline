@@ -1710,13 +1710,47 @@ def test_many_changed_text_files_scan_the_modules_once(tmp_path: Path, monkeypat
     assert once <= len(scans)
 
 
-@pytest.mark.parametrize("call", ['page["goto"]("/settings")', "page?.['goto']('/settings')", 'cy["visit"]("/settings")'])
-def test_a_goto_by_bracket_access_is_a_start(tmp_path: Path, call: str) -> None:
+@pytest.mark.parametrize("call", [
+    'page["goto"]("/settings")', "page?.['goto']('/settings')", 'cy["visit"]("/settings")',
+    'page.goto?.("/settings")', 'page["goto"]?.("/settings")', 'helpers["visit"](page, "/settings")',
+    'helpers.visit?.(page, "/settings")', 'helpers?.["visit"]?.(page, "/settings")',
+])
+def test_a_goto_by_bracket_access_or_an_optional_call_is_a_start(tmp_path: Path, call: str) -> None:
     root = _app(tmp_path, {"web/e2e/home.spec.ts": (
-        'import {test} from "@playwright/test";\n\n'
+        'import {test} from "@playwright/test";\n'
+        'import * as helpers from "./helpers";\n\n'
         'test("home, then settings", async ({page}) => {\n'
         '  await page.goto("/");\n'
         f"  await {call};\n"
         "});\n")})
 
     assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_server_file_the_application_may_load_by_an_unknown_import_keeps_those_specs(tmp_path: Path) -> None:
+    # A server path that is also under the sources is answered as an application file too: a
+    # screen with a computed import may load it, whatever the command says.
+    root = _app(tmp_path, {
+        "shared/types.ts": "export const kinds = 1;\n",
+        "web/src/pages/Settings.tsx": (
+            "export async function load(name: string) { return import(name); }\n"
+            'export function Component() { return <a href="/profile">x</a>; }\n'),
+    })
+    command = tmp_path / "server-specs"
+    command.write_text("#!/bin/sh\necho '{\"whole\": false, \"tests\": []}'\n")
+    command.chmod(0o755)
+    config = {**CONFIG, "sources": [*CONFIG["sources"], "shared"]}
+    expected = _select(root, "shared/types.ts", config=config)["tests"]
+    assert "web/e2e/settings.spec.ts" in expected
+
+    config["server"] = {"paths": ["shared/**"], "command": str(command)}
+    answer = _select(root, "shared/types.ts", config=config, base="base-commit")
+    assert not answer["whole"], answer
+    assert answer["tests"] == expected
+
+    # Code under the sources that no screen loads runs the whole suite, server path or not.
+    del config["server"]
+    (root / "web/src/pages/Settings.tsx").write_text('export function Component() { return <a href="/profile">x</a>; }\n')
+    assert _select(root, "shared/types.ts", config=config)["whole"]
+    config["server"] = {"paths": ["shared/**"], "command": str(command)}
+    assert _select(root, "shared/types.ts", config=config, base="base-commit")["whole"]

@@ -445,6 +445,15 @@ def _is(token: Token, *values: str) -> bool:
     return token.kind == "punct" and token.value in values
 
 
+def _opening(tokens: list[Token], index: int) -> int | None:
+    """The `(` of a call whose arguments open at `index`: `f(...)`, or `f?.(...)`."""
+    if index < len(tokens) and _is(tokens[index], "("):
+        return index
+    if index + 1 < len(tokens) and _is(tokens[index], "?.") and _is(tokens[index + 1], "("):
+        return index + 1
+    return None
+
+
 def _named(token: Token, *values: str) -> bool:
     return token.kind == "name" and token.value in values
 
@@ -3048,14 +3057,21 @@ class Selector:
                     return full(reason)
                 selected |= picks
                 reasons.append(reason)
-                # The command adds specs; the specs whose routes hold a server file the
-                # application imports (a shared package) still run.
+                # The command adds specs; a server file the application imports (a shared
+                # package) still selects as an application file does. One under the sources or
+                # specs gets the whole answer an application file gets; one outside them, the
+                # specs whose routes hold it.
                 for path in servers:
-                    held = {spec for spec in self.specs if path in self.reach(spec).held}
+                    if self.project.app(path) or self.project.spec_side(path):
+                        held, reason = self._held(path)
+                        if held is None:
+                            return full(reason)
+                    else:
+                        held = {spec for spec in self.specs if path in self.reach(spec).held}
+                        reason = self._held_by(path) if held else ""
                     if held:
                         selected |= held
-                        reasons.append(f"{path}: {self._held_by(path)}; {len(held)} spec"
-                                       + ("" if len(held) == 1 else "s"))
+                        reasons.append(f"{path}: {reason}; {len(held)} spec" + ("" if len(held) == 1 else "s"))
             if counted:
                 for spec in self.specs:
                     everything = self.reach(spec).everything
@@ -3421,11 +3437,11 @@ class _Runner:
             token = tokens[index]
             if token.kind == "string" and token.value in NAVIGATION and 2 <= index and index + 2 < end \
                     and _is(tokens[index - 1], "[") and _is(tokens[index + 1], "]") \
-                    and _is(tokens[index + 2], "(") and not module.in_statement(index):
+                    and _opening(tokens, index + 2) is not None and not module.in_statement(index):
                 # `page["goto"]("/x")`: a navigation by bracket access.
                 target = index - 3 if _is(tokens[index - 2], "?.") else index - 2
                 if not self.local(module, target, scope):
-                    self.navigate(module, index + 2, token.line, scope, index)
+                    self.navigate(module, _opening(tokens, index + 2), token.line, scope, index)
                 index += 1
                 continue
             if token.kind != "name" or module.in_statement(index) or index in module.declared:
@@ -3446,9 +3462,10 @@ class _Runner:
                     and token.value not in CYPRESS_COMMANDS and token.value in project.commands():
                 # `cy.get("body").openSettings()`: a custom command on a subject.
                 self.cypress(module, index, scope, depth)
-            elif dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
+            elif dotted and token.value in NAVIGATION and _opening(tokens, index + 1) is not None \
                     and not self.local(module, index - 2, scope):
-                self.navigate(module, index + 1, token.line, scope, index)
+                # `page.goto("/x")`, or `page.goto?.("/x")`.
+                self.navigate(module, _opening(tokens, index + 1), token.line, scope, index)
             elif not dotted and not (following is not None and _is(following, ":") and
                                      _is(tokens[index - 1], "{", ",")):
                 self.packaged(module, index, scope)
@@ -3537,6 +3554,13 @@ class _Runner:
             # `helpers.open(...)` through `import * as helpers`.
             found = project.export(found[1].path, tokens[following + 1].value)
             following += 2
+        elif found is not None and found[0] == "namespace":
+            # `helpers["open"](...)` or `helpers?.["open"](...)`.
+            bracket = following + 1 if following < len(tokens) and _is(tokens[following], "?.") else following
+            if bracket + 2 < len(tokens) and _is(tokens[bracket], "[") and tokens[bracket + 1].kind == "string" \
+                    and _is(tokens[bracket + 2], "]"):
+                found = project.export(found[1].path, tokens[bracket + 1].value)
+                following = bracket + 3
         if found is None or found[0] != "decl":
             return
         target, declaration, where = found[1], found[2], found[3]
@@ -3544,13 +3568,13 @@ class _Runner:
             return
         thing = project.declared(target, declaration, where, 0)
         if following < len(tokens) and _is(tokens[following], ".", "?.") and following + 2 < len(tokens) and \
-                tokens[following + 1].kind == "name" and _is(tokens[following + 2], "("):
+                tokens[following + 1].kind == "name" and _opening(tokens, following + 2) is not None:
             member = project.member(thing, tokens[following + 1].value, 0)
             if member is not None and member[0] == "function":
-                self.call(member, module, following + 2, here, depth)
+                self.call(member, module, _opening(tokens, following + 2), here, depth)
                 return
-        if thing is not None and thing[0] == "function" and following < len(tokens) and _is(tokens[following], "("):
-            self.call(thing, module, following, here, depth)
+        if thing is not None and thing[0] == "function" and _opening(tokens, following) is not None:
+            self.call(thing, module, _opening(tokens, following), here, depth)
             return
         start = declaration.span[0]
         key = (target.path, start)
