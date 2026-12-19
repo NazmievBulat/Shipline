@@ -79,6 +79,8 @@ _REPOSITORY = re.compile(r"(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+")
 # `.lock`, joined by single `/`; nothing `git ls-remote` reads as a pattern, and not a full ref.
 _WORD = r"(?!refs/)[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\.lock)(?<!\.)"
 _SCRATCH_PREFIX = re.compile(rf"(?!.*\.\.){_WORD}(?:/{_WORD})*[-/]")
+# A sampled check keeps its actual shard number without looking like a whole-job part.
+SAMPLED_SHARD_SUFFIX = re.compile(r" \(sampled shard [0-9]+ of [0-9]+\)\Z")
 # What `ssh` reads as a destination and nothing else: `user@host`, a name or an address, never a
 # word that starts with a dash, which it would read as one of its own options.
 _ADDRESS = re.compile(r"(?!-)[A-Za-z0-9_.@:\[\]-]+")
@@ -550,6 +552,12 @@ class MergeTrain:
     queued_limit_minutes: int = option('minutes', 20, 'Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check.', position=0)
 
 
+@dataclass(frozen=True)
+class ShardSampling:
+    pull_request: int = 1
+    whole_on_gate: bool = True
+
+
 @config_section
 class Config:
     annotations: Annotations = section(position=5)
@@ -560,7 +568,7 @@ class Config:
     cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
     codex_workers: int = option('count', 8, 'Codex sessions on the machine at once, including reviews; worker starts leave codex_review_reserve places free.', example=8, optional=True, shell=(54, 'CODEX_WORKERS'), position=29)
-    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept free by worker starts for reviews; at or above codex_workers no new Codex worker starts.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=36)
+    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept free by worker starts for reviews; at or above codex_workers no new Codex worker starts.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=37)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
         'conflict', None,
@@ -582,7 +590,7 @@ class Config:
     install_folder: Path | None = option('name', None, 'The installation folder, resolved against the selected file; external configs use their parent when omitted.', example='.', serialize=lambda config: config.given.get("install_folder"), position=24)
     labels: Labels = section(position=7)
     machines: tuple[Machine, ...] = option('machines', [], 'Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine.', example=[{'name': 'this machine'}, {'name': 'runner-1', 'address': 'runner@runner-1.example'}], position=11)
-    machine_starts_per_tick: int = option('count', 4, 'Codex workers one tick may select or launch on the machine, within its session count and free memory; 0 starts none. Local Claude keeps its load and memory pacing.', example=4, optional=True, shell=(57, 'MACHINE_STARTS_PER_TICK'), position=37)
+    machine_starts_per_tick: int = option('count', 4, 'Codex workers one tick may select or launch on the machine, within its session count and free memory; 0 starts none. Local Claude keeps its load and memory pacing.', example=4, optional=True, shell=(57, 'MACHINE_STARTS_PER_TICK'), position=38)
     merge: Merge = section(position=9)
     merge_fast_lane: bool = option('switch', True, 'Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off.', example=True, position=30)
     merge_train: MergeTrain = section(position=17)
@@ -592,8 +600,14 @@ class Config:
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
     runner: Runner = section(position=8)
+    sampled_shards: dict[str, ShardSampling] = option(
+        'sampled-shards', {},
+        'Sharded jobs by base check name, with pull_request (shards to run, default 1) and whole_on_gate (default true).',
+        example={'CI: sweeps': {'pull_request': 1, 'whole_on_gate': True}},
+        optional=True, position=36,
+    )
     session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
-    session_cpu_percent: int = option('cpu-percent', 400, 'CPU quota for every machine session, as a percentage of one processor; 400 allows four processors. A whole number from 1 to 10000.', example=400, optional=True, shell=(56, 'SESSION_CPU_PERCENT'), position=38)
+    session_cpu_percent: int = option('cpu-percent', 400, 'CPU quota for every machine session, as a percentage of one processor; 400 allows four processors. A whole number from 1 to 10000.', example=400, optional=True, shell=(56, 'SESSION_CPU_PERCENT'), position=39)
     share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
     tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
@@ -856,14 +870,14 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
         elif DECLARATIONS[name].kind == "command" and isinstance(given[key], dict):
             merged[key] = _command_entry(given[key], key)
         elif DECLARATIONS[name].kind in ("paths", "conflict", "machines", "areas", "suites", "settings",
-                                         "area_settings", "dependency-watch"):
+                                         "area_settings", "dependency-watch", "sampled-shards"):
             kind = DECLARATIONS[name].kind
             readers = {"paths": _hot_paths, "conflict": _conflict_review,
                        "machines": lambda value, _: _machines(value),
                        "areas": lambda value, _: _areas(value),
                        "suites": lambda value, _: _suites(value),
                        "settings": _settings, "area_settings": _area_settings,
-                       "dependency-watch": _dependency_watch}
+                       "dependency-watch": _dependency_watch, "sampled-shards": _sampled_shards}
             merged[key] = readers[kind](given[key], name)
         elif DECLARATIONS[name].kind == "names":
             value = given[key]
@@ -943,6 +957,32 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                 )
             merged[key] = value
     return merged
+
+
+def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{FILE}: {name} must be an object")
+    settings = {}
+    for job, given in value.items():
+        if (not job or job != job.strip() or not job.isprintable()
+                or re.search(r" \([0-9]+ of [0-9]+\)\Z", job)
+                or SAMPLED_SHARD_SUFFIX.search(job)):
+            raise ConfigError(f"{FILE}: {name} must use a base job name without a shard suffix")
+        where = f"{name}.{job}"
+        if not isinstance(given, dict):
+            raise ConfigError(f"{FILE}: {where} must be an object")
+        if any(not key.isprintable() for key in given):
+            raise ConfigError(f"{FILE}: {where} keys must be printable")
+        if unknown := sorted(given.keys() - {"pull_request", "whole_on_gate"}):
+            raise ConfigError(f"{FILE}: unknown key {', '.join(f'{where}.{key}' for key in unknown)}")
+        count = given.get("pull_request", 1)
+        if type(count) is not int or count < 1:
+            raise ConfigError(f"{FILE}: {where}.pull_request must be a positive whole number")
+        whole = given.get("whole_on_gate", True)
+        if type(whole) is not bool:
+            raise ConfigError(f"{FILE}: {where}.whole_on_gate must be true or false")
+        settings[job] = ShardSampling(count, whole)
+    return settings
 
 
 def _dependency_watch(value: Any, name: str) -> dict[str, Any] | None:

@@ -191,6 +191,12 @@
     "planner_label": "example-app-home-planner",
     "prefix": "example-app"
   },
+  "sampled_shards": {
+    "CI: sweeps": {
+      "pull_request": 1,
+      "whole_on_gate": true
+    }
+  },
   "session_cpu_percent": 400,
   "session_prefix": "exampleapp",
   "share_limit": 1,

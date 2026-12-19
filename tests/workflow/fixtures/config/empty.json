@@ -106,6 +106,7 @@
     "dependency_watch": null,
     "ticket_repository": null,
     "session_prefix": null,
+    "sampled_shards": {},
     "codex_review_reserve": 2,
     "machine_starts_per_tick": 4,
     "session_cpu_percent": 400

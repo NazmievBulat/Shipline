@@ -349,6 +349,7 @@ installation folder, even if the checkout has a file of the same name.
 | `runner.labels` | names | The runner labels eligible for failed-job reruns; derived from the base label when omitted. | `[]` |
 | `runner.planner_label` | name | The planner runner label; derived as `<label>-planner` when omitted. | none |
 | `runner.prefix` | name | The word naming runner images, services, network and containers; omitted means no runner figures. | none |
+| `sampled_shards` | sampled-shards | Sharded jobs by base check name, with pull_request (shards to run, default 1) and whole_on_gate (default true). | `{}` |
 | `session_cpu_percent` | cpu-percent | CPU quota for every machine session, as a percentage of one processor; 400 allows four processors. A whole number from 1 to 10000. | `400` |
 | `session_prefix` | session-prefix | The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none. | none |
 | `share_limit` | positive-count | Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits. | `1` |
@@ -425,6 +426,55 @@ without newlines or NUL. Their names and values are recorded at the top of `repo
 The settings are saved when the hunt starts. `shipline hunt-app start`, `fresh` and `restart`
 from its worktree use the saved values even if the installation config changes. Settings are
 passed only to the app command; the hunter and other sessions keep their own environment.
+
+## Sampled shards
+
+Use `sampled_shards` for a long sharded job that already runs when CI needs it. Key it by the
+job's base check name. For example, a nine-shard sweep can run one shard per pull request.
+
+```json
+{
+  "sampled_shards": {
+    "CI: sweeps": {"pull_request": 1, "whole_on_gate": true}
+  }
+}
+```
+
+`pull_request` defaults to 1 and may be any positive count up to the job's total. Shipline
+chooses distinct shards from the checked-out merge commit, so retrying the same merge with
+the same job and shard counts chooses the same sample. Pushes, scheduled runs and ordinary
+manual runs plan every shard. The gate's dispatches on branches under `merge.scratch_prefix`
+also plan every shard by default. Set `whole_on_gate` to `false` to keep the sample on those
+dispatches too. The configured server suite (`checks.server_tests`) always runs whole on
+them, since the gate dispatches there for the whole suite.
+
+After the existing selection decides the job is needed, call
+`shipline ci-tests-for-changes --sampled-shards 'CI: sweeps' 9` in the planner, with the
+tested commit checked out. The step hands CI `shards`, a JSON list of the original 1-based
+shard numbers, and `sampled`, a JSON boolean. Use `shards` as the matrix's shard axis and pass
+the original total to the test command. The total may be at most 256, the most jobs a
+matrix holds; a larger one is refused. Name a sampled check `CI: sweeps (sampled shard 4 of 9)`.
+For a full run, use the ordinary `CI: sweeps (4 of 9)` names. Keep the CI result check for
+branch protection so it can report the result of whichever shards the planner scheduled.
+Main's `ci_proof.py inherited` leaves configured sampled jobs for main to run. The gate's
+receipt for main lists a sampled check's whole job as unproven, so main waits for its own run
+of every shard, and the gate never cancels that run as inherited.
+
+In the planner's `ci_proof.py notes` call, pass the same shard output, for example
+`--shards 'CI: sweeps' 9 "$SHARDS"`. The proof annotation says which shards were planned,
+for example `CI: sweeps: shard 4 of 9`. The gate checks the completed jobs for whole-run
+proof. Its squash's `Workflow-Proof` line names the sampled shards that passed in each
+source run, as `"sampled": ["CI: sweeps: shard 4 of 9"]`, and never lists them as `jobs`.
+A repository's own `run_proof` reader must accept that key. If the job is the configured
+server suite, keep its usual `--whole server_tests` argument when all tests in the planned
+shards are selected. The notes downgrade that claim
+when the shard plan is partial, so the gate asks for the whole suite before merging. The gate
+also reads a sampled server check as a partial run, even where the notes still say `whole`.
+
+A failure in an unsampled shard is found when the whole job runs in the gate or on the
+default branch. The pull request's own CI can pass while that shard would fail.
+While a sampled job fails on the default branch, a pull request proves its fix only with a
+run of every shard. A fixing pull request can set the job's `pull_request` to its total.
 
 ## The repository's commands
 
