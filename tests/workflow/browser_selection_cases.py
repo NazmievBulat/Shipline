@@ -1708,3 +1708,15 @@ def test_many_changed_text_files_scan_the_modules_once(tmp_path: Path, monkeypat
     assert _picked(root, *list(extra)[:1]) == ["web/e2e/home.spec.ts"]
     # Eight changed text files cost what one does.
     assert once <= len(scans)
+
+
+@pytest.mark.parametrize("call", ['page["goto"]("/settings")', "page?.['goto']('/settings')", 'cy["visit"]("/settings")'])
+def test_a_goto_by_bracket_access_is_a_start(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'test("home, then settings", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")

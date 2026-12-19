@@ -3419,6 +3419,15 @@ class _Runner:
                 index = module.deferred[index]
                 continue
             token = tokens[index]
+            if token.kind == "string" and token.value in NAVIGATION and 2 <= index and index + 2 < end \
+                    and _is(tokens[index - 1], "[") and _is(tokens[index + 1], "]") \
+                    and _is(tokens[index + 2], "(") and not module.in_statement(index):
+                # `page["goto"]("/x")`: a navigation by bracket access.
+                target = index - 3 if _is(tokens[index - 2], "?.") else index - 2
+                if not self.local(module, target, scope):
+                    self.navigate(module, index + 2, token.line, scope, index)
+                index += 1
+                continue
             if token.kind != "name" or module.in_statement(index) or index in module.declared:
                 index += 1
                 continue
@@ -3439,18 +3448,23 @@ class _Runner:
                 self.cypress(module, index, scope, depth)
             elif dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
                     and not self.local(module, index - 2, scope):
-                spans = module.arguments(index + 1)
-                if spans:
-                    value = project.value(module, *spans[0], project.scope_at(module, index, scope))
-                    if value is None:
-                        self.unresolved.append(f"{module.path}:{token.line}: a goto destination cannot be resolved")
-                    else:
-                        self.shapes |= value
+                self.navigate(module, index + 1, token.line, scope, index)
             elif not dotted and not (following is not None and _is(following, ":") and
                                      _is(tokens[index - 1], "{", ",")):
                 self.packaged(module, index, scope)
                 self.reference(module, index, scope, depth)
             index += 1
+
+    def navigate(self, module: Module, opening: int, line: int, scope: Scope, at: int) -> None:
+        """A navigation call whose arguments open at `opening`: its destination is a start."""
+        project = self.project
+        spans = module.arguments(opening)
+        if spans:
+            value = project.value(module, *spans[0], project.scope_at(module, at, scope))
+            if value is None:
+                self.unresolved.append(f"{module.path}:{line}: a goto destination cannot be resolved")
+            else:
+                self.shapes |= value
 
     def cypress(self, module: Module, index: int, scope: Scope, depth: int) -> None:
         """`cy.name(...)`: Cypress's own commands do not navigate but `visit`; a custom command
