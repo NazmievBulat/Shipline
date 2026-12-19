@@ -66,8 +66,14 @@ dependency manifests and global source files cause whole runs, and so does every
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
 file names by its path, such as a test config's `globalSetup`. A `ts.whole` script is read
 wherever it is, inside the roots or not, such as a Vitest setup file beside them or a Cypress
-support file, and so is a script a `ts.whole` file names by its file name, with or without
-its extension, such as the `setupFiles` of a test config, other than a test or spec. If one cannot be read, the selection
+support file, and so is a script a `ts.whole` file names as a runner resolves the name, such
+as the `setupFiles` of a test config, other than a test or spec: by its file name, without its
+extension or with another script extension (`./test/setup.js` for `setup.ts`), by its folder
+for the folder's `index` script or Jest preset, by a package's folder or package name for the
+entry its `package.json` names, or as the runner's own folder (`<rootDir>`). A runner config
+such a file names, such as a shared base config or a preset, names more in turn. Such a name may
+also match an unrelated script of the same name, which then counts as setup too: a wider run,
+never a narrower one. If one cannot be read, the selection
 runs whole. A package manifest or lockfile
 outside the roots, such as a workspace package's `package.json`, is an input of every file
 the graph holds below it, since it decides which file an import of that package runs.
@@ -344,16 +350,19 @@ spec or a package's Go test file identifies the test. CI can alternatively add a
 titled `Shipline failing test` with a JSON message such as
 `{"selector":"ts","test":"web/specs/catalog.spec.ts","name":"lists items"}`. For Go use the
 same package argument returned in `tests`. Put the failing test's name in `name`: a note
-without one, at no file or at its test file, is the same for every failure of its package or spec, so it never
-counts as a failure main's parent already showed. The exact check name identifies an omitted matrix row or
+without one, wherever it sits, is the same for every failure of its package or spec, so it never
+counts as a failure main's parent already showed. A note with a name is that failure by its
+selector, test and name alone, however its message is spelled and wherever it sits. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a failure the same check already
-showed in every attempt on the parent is printed as `EARLIER` and charged to no merge. It is
+showed in every attempt on the parent is printed as `EARLIER` and charged to no merge. Any other note is
 the same failure only when the annotation is the same: its path, lines, columns, title and
 message. Another test file of the same Go package, another line or another message is a new
-failure. Every attempt
-on main, or in a suite with no recorded branch, must have failed and shown that note: one
+failure. A note that gives only its test file, with no line or a generic message, reads the
+same for every failing case of that file, so prefer a named `Shipline failing test` note. Every attempt
+on main must have failed and shown that note, and an attempt in a suite with no recorded
+branch never shows one: one
 the parent passed on a re-run, that another attempt failed without naming, or that a
 cancelled attempt left open is still the merge's. Checks on other branches are not main's. GitHub's own note on a failed step, "Process completed
 with exit code N." or "Docker run failed with exit code N" at `.github`, names no test and is

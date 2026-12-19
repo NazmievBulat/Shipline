@@ -74,12 +74,13 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str, str] | N
         except (TypeError, KeyError, ValueError, RecursionError):
             return None
         # A note without the failing test's name is the same note for every failure of its
-        # package or spec, at no file or at its test file alike (`::error file=...` writes
-        # line 1 for each): it can never match the parent's.
+        # package or spec, wherever it sits (`::error file=...` writes line 1 for each): it can
+        # never match the parent's. With the name, the selector, test and name are the
+        # failure, however the message is spelled or wherever the note sits.
         name = fields.get("name")
         if not (isinstance(name, str) and name.strip()):
-            identity = _Unmatched()
-        return kind, test, identity
+            return kind, test, _Unmatched()
+        return kind, test, json.dumps([kind, test, name])
     path = note.get("path")
     if not isinstance(path, str):
         return None

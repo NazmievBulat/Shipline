@@ -108,61 +108,115 @@ def whole_scripts(config: dict, files: set[str]) -> frozenset[str]:
                      and _SCRIPT.fullmatch(PurePosixPath(path).name.lower()))
 
 
-_TOKEN = re.compile(rb"[\w.-]+")
+# A runner resolves a folder to its `index` script, or Jest's preset folder to its preset.
+_ENTRIES = {"index", "jest-preset"}
+# A file named by a runner config that is a runner config too, such as a shared base config,
+# a preset or a workspace file: the names it gives count as well.
+_CHAIN = re.compile(r".*(?:config|preset|base|workspace|jest|vitest|playwright|cypress|mocha|karma|wdio).*")
+# The runner's own folder, named alone, as in `setupFiles: ["<rootDir>"]`.
+_OWN_FOLDER = re.compile(r"""(?:<rootDir>|(?<![\w.-])\.)/?["'`]""")
 
 
-def _words(text: bytes) -> set[bytes]:
-    """The names a text gives, each also without a script extension: a runner resolves
-    `./test/setup.js` to `setup.ts` and `./test/setup` to `setup.ts` or `setup/index.ts`."""
-    words = set(_TOKEN.findall(text))
-    return words | {word.rsplit(b".", 1)[0] for word in words
-                    if _SCRIPT.fullmatch(word.decode(errors="replace").lower())}
-
-
-def _read(root: Path, path: str) -> bytes | None:
+def _read(root: Path, path: str) -> str | None:
     location = inside(root, path)
     if location.is_dir():
         return None
     try:
-        return location.read_bytes()
+        return location.read_bytes().decode(errors="replace")
     except OSError:
         raise Unavailable("a ts.whole file could not be read") from None
 
 
+def _named(text: str, keys: dict[str, set[str]]) -> set[str]:
+    """The files a text names by any of the keys: a key counts where it stands alone, between
+    characters that cannot be part of a file name, and with any script extension after it, as
+    `./test/setup.js` names `setup.ts`. Any character can be in a key, `@`, `+`, a space or a
+    letter outside ASCII included."""
+    found = set()
+    for key, paths in keys.items():
+        if key in text and re.search(rf"(?<![\w.-]){re.escape(key)}(?:\.[cm]?[jt]sx?)?(?![\w.-])", text):
+            found |= paths
+    return found
+
+
+def _package(root: Path, manifest: str, files: set[str]) -> tuple[str | None, set[str]]:
+    """A package's name and the files it resolves to: its `index` script and every path its
+    `main`, `module`, `browser`, `types` or `exports` names, wherever that is."""
+    folder = PurePosixPath(manifest).parent
+    entries = {path for path in files if PurePosixPath(path).parent == folder
+               and PurePosixPath(path).stem in _ENTRIES}
+    try:
+        fields = json.loads(_read(root, manifest) or "{}")
+    except ValueError:
+        return None, entries
+    if not isinstance(fields, dict):
+        return None, entries
+    values: list = [fields.get(key) for key in ("main", "module", "browser", "types", "exports")]
+    named = []
+    while values:
+        value = values.pop()
+        if isinstance(value, str):
+            named.append(value)
+        elif isinstance(value, dict):
+            values.extend(value.values())
+        elif isinstance(value, list):
+            values.extend(value)
+    for value in named:
+        target = os.path.normpath((folder / value).as_posix())
+        stem = target.rsplit(".", 1)[0] if _SCRIPT.fullmatch(target.lower()) else target
+        entries |= {path for path in files if path == target or path.rsplit(".", 1)[0] == stem
+                    or (PurePosixPath(path).parent.as_posix() == target and PurePosixPath(path).stem in _ENTRIES)}
+    name = fields.get("name")
+    return (name if isinstance(name, str) and name else None), entries
+
+
 def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]) -> frozenset[str]:
-    """The scripts a `ts.whole` file names as a runner resolves a name, such as a test
-    config's `setupFiles` or Cypress's `supportFile`, wherever they are: by the script's file
-    name, with or without its extension, or by its folder's name for the folder's `index`
-    script or the script its `package.json` names. They run before the tests as the config
+    """The files a `ts.whole` file names as a runner resolves a name, such as a test config's
+    `setupFiles`, Cypress's `supportFile` or Jest's `preset`, wherever they are: a script by
+    its file name, without its extension or with another script extension; a folder's `index`
+    script or Jest preset by the folder's name; a package's entry by its folder's name or its
+    package name; and the runner's own folder named alone. A runner config such a file names,
+    such as a shared base config, names more in turn. They run before the tests as the config
     does. Tests and specs it names, such as by a `testMatch`, are left out."""
     whole = config.get("whole", [])
     if not whole:
         return frozenset()
-    scripts: dict[bytes, set[str]] = {}
+    keys: dict[str, set[str]] = {}
     for path in files:
         name = PurePosixPath(path).name
-        if _SCRIPT.fullmatch(name.lower()) and not _MARKED.fullmatch(name.lower()) and path not in specs:
-            stem = PurePosixPath(name).stem
-            words = {name, stem}
-            # A folder resolves to its `index` script.
-            if stem.lower() == "index" and (folder := PurePosixPath(path).parent.name):
-                words.add(folder)
-            for word in words:
-                scripts.setdefault(word.encode(), set()).add(path)
-    # A folder with a `package.json` resolves to the script its `main` or `exports` names.
-    packages = {PurePosixPath(path).parent: path for path in files
-                if PurePosixPath(path).name == "package.json" and PurePosixPath(path).parent.name}
-    found = set()
-    for path in sorted(files):
-        if not matches(path, whole) or (text := _read(root, path)) is None:
+        script = _SCRIPT.fullmatch(name.lower()) and path not in specs
+        if not (script or _CHAIN.fullmatch(name.lower())) or name in _MANIFESTS:
             continue
-        words = _words(text)
-        for word in words & scripts.keys():
-            found |= scripts[word]
-        for folder, manifest in packages.items():
-            if folder.name.encode() in words and (named := _read(root, manifest)) is not None:
-                found |= {script for word in _words(named) & scripts.keys() for script in scripts[word]
-                          if PurePosixPath(script).is_relative_to(folder)}
+        stem = PurePosixPath(name).stem
+        for word in {name, stem}:
+            keys.setdefault(word, set()).add(path)
+        if stem in _ENTRIES and (folder := PurePosixPath(path).parent.name):
+            keys.setdefault(folder, set()).add(path)
+    packages = {}
+    for manifest in files:
+        if PurePosixPath(manifest).name == "package.json":
+            package, entries = _package(root, manifest, files)
+            packages[PurePosixPath(manifest).parent.as_posix()] = entries
+            for word in {PurePosixPath(manifest).parent.name, package} - {None, ""}:
+                keys.setdefault(word, set()).update(entries)
+    found: set[str] = set()
+    pending = sorted(path for path in files if matches(path, whole))
+    read = set(pending)
+    while pending:
+        path = pending.pop()
+        if (text := _read(root, path)) is None:
+            continue
+        named = _named(text, keys)
+        if _OWN_FOLDER.search(text):
+            folder = PurePosixPath(path).parent
+            named |= packages.get(folder.as_posix(), set()) | {
+                entry for entry in files
+                if PurePosixPath(entry).parent == folder and PurePosixPath(entry).stem in _ENTRIES}
+        found |= named
+        for chained in sorted(named - read):
+            if _CHAIN.fullmatch(PurePosixPath(chained).name.lower()):
+                read.add(chained)
+                pending.append(chained)
     return frozenset(path for path in found if not looks_like_test(path, config))
 
 
@@ -200,7 +254,8 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
     # beside the roots or Cypress's support file, and so does a script a `ts.whole` file names,
     # so the modules either imports are setup too: each is read like a job's spec.
     named = named_setup(root, config, files, frozenset(specs))
-    specs = frozenset(specs) | whole_scripts(config, files) | named
+    scripts = frozenset(path for path in named if _SCRIPT.fullmatch(PurePosixPath(path).name.lower()))
+    specs = frozenset(specs) | whole_scripts(config, files) | scripts
     checkouts = (root, *(checkout.resolve() for checkout in checkouts))
     entry = compiler(checkouts)
     node = shutil.which("node")
