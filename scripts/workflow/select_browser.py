@@ -455,10 +455,17 @@ def _opening(tokens: list[Token], index: int) -> int | None:
 
 
 def _member_bracket(tokens: list[Token], index: int) -> bool:
-    """Whether the `[` at `index` reads a member (`x["a"]`, `f()["a"]`, `x?.["a"]`), not an array."""
+    """Whether the `[` at `index` reads a member (`x["a"]`, `f()["a"]`, `x?.["a"]`, `x!["a"]`),
+    not an array."""
     if index < 1 or not _is(tokens[index], "["):
         return False
-    before = tokens[index - 1]
+    at = index - 1
+    while at >= 1 and _is(tokens[at], "!"):
+        at -= 1  # TypeScript's non-null `x!`: a `!` after a value is no negation.
+    if at < index - 1 and not (tokens[at].kind == "name" and tokens[at].value not in _BEFORE_VALUE
+                               or _is(tokens[at], ")", "]")):
+        return False
+    before = tokens[at]
     return before.kind == "name" and before.value not in _BEFORE_VALUE or before.kind == "string" \
         or _is(before, ")", "]", "?.")
 
@@ -469,8 +476,42 @@ _BEFORE_VALUE = frozenset({"return", "of", "in", "await", "yield", "typeof", "ca
 
 
 def _holder(tokens: list[Token], index: int) -> int:
-    """The last token of the object a member `[` at `index` reads, past a `?.`."""
-    return index - 2 if index >= 2 and _is(tokens[index - 1], "?.") else index - 1
+    """The last token of the object a member `[` or `.` at `index` reads, past a `?.` and a
+    non-null `!`."""
+    at = index - 2 if index >= 2 and _is(tokens[index - 1], "?.") else index - 1
+    while at >= 1 and _is(tokens[at], "!"):
+        at -= 1
+    return at
+
+
+# Writes that move a page: `location.href = "/x"`, `location.assign("/x")`, `history.pushState(...)`.
+_LOCATION_PARTS = frozenset({"href", "pathname", "search", "hash", "host", "hostname", "port", "protocol"})
+_LOCATION_CALLS = frozenset({"assign", "replace"})
+_HISTORY_CALLS = frozenset({"pushState", "replaceState"})
+
+
+def _moves_location(tokens: list[Token], index: int) -> bool:
+    """Whether the token at `index` starts a write to the page's address in spec-side code: a
+    `location` or one of its parts set, `location.assign` or `replace` called, or a history push
+    (`history.pushState(...)`, or `"pushState"` named to a command such as Cypress's `invoke`)."""
+    token = tokens[index]
+    if token.value in _HISTORY_CALLS:
+        return token.kind == "string" or token.kind == "name" and index > 0 and _is(tokens[index - 1], ".", "?.")
+    if token.kind != "name" or token.value != "location":
+        return False
+    after = index + 1
+    if after < len(tokens) and _is(tokens[after], "="):
+        return True
+    if after + 1 < len(tokens) and _is(tokens[after], ".", "?.") and tokens[after + 1].kind == "name":
+        part, next_at = tokens[after + 1].value, after + 2
+    elif after + 2 < len(tokens) and _is(tokens[after], "[") and tokens[after + 1].kind == "string" \
+            and _is(tokens[after + 2], "]"):
+        part, next_at = tokens[after + 1].value, after + 3
+    else:
+        return False
+    if part in _LOCATION_CALLS:
+        return _opening(tokens, next_at) is not None
+    return part in _LOCATION_PARTS and next_at < len(tokens) and _is(tokens[next_at], "=", "+=")
 
 
 def _named(token: Token, *values: str) -> bool:
@@ -3476,9 +3517,12 @@ class _Runner:
             if keyed and not module.in_statement(index):
                 holder, opening = _holder(tokens, index - 1), _opening(tokens, index + 2)
             elif dotted:
-                holder, opening = index - 2, _opening(tokens, index + 1)
+                holder, opening = _holder(tokens, index - 1), _opening(tokens, index + 1)
             else:
                 holder, opening = -1, None
+            if not module.in_statement(index) and index not in module.declared and _moves_location(tokens, index):
+                self.unresolved.append(f"{module.path}:{token.line}: a page address set by "
+                                       f"{token.value} cannot be followed")
             if token.kind != "name" and not keyed or module.in_statement(index) or index in module.declared:
                 index += 1
                 continue
@@ -3500,6 +3544,11 @@ class _Runner:
                     and not self.local(module, holder, scope):
                 # `page.goto("/x")`, `page.goto?.("/x")` or `page["goto"]("/x")`.
                 self.navigate(module, opening, token.line, scope, index)
+            elif member and token.value in NAVIGATION and not self.local(module, holder, scope):
+                # `page.goto.call(page, "/x")`, `page.goto.bind(page)`, `(0, page.goto)("/x")`: a
+                # navigation taken as a value may go anywhere.
+                self.unresolved.append(f"{module.path}:{token.line}: {token.value} is taken as a value, "
+                                       "and its destination cannot be followed")
             elif not member and not (following is not None and _is(following, ":") and
                                      _is(tokens[index - 1], "{", ",")):
                 self.packaged(module, index, scope)
@@ -3526,10 +3575,13 @@ class _Runner:
                 or not _member_bracket(tokens, index) or _opening(tokens, closed + 1) is None:
             return
         holder = _holder(tokens, index)
-        if holder < 0 or tokens[holder].kind != "name" or (holder > 0 and _is(tokens[holder - 1], ".", "?.")):
+        if holder < 0 or tokens[holder].kind != "name":
             return
         name = tokens[holder].value
-        if name == "cy" or name in _page_names(module) or name in module.bindings:
+        # A member holder (`this.page[how]`) is a page only by its name; a plain one may also be
+        # an import (`helpers[name]`).
+        member = holder > 0 and _is(tokens[holder - 1], ".", "?.")
+        if name in ("cy", "page") or name in _page_names(module) or not member and name in module.bindings:
             self.unresolved.append(f"{module.path}:{tokens[index].line}: a call by a computed member of "
                                    f"{name} cannot be followed")
 

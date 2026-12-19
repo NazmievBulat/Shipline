@@ -102,8 +102,8 @@ Playwright set-up project's `page.goto("/settings")`. Its starts are every spec'
 imports every spec loads, and a destination there it cannot resolve makes every spec run for
 every change.
 A call is read alike in every form: `page.goto(...)`, `page.goto?.(...)`, `page["goto"](...)`,
-`cy["visit"](...)`, `helpers["visit"](page, ...)`; the same holds for Cypress commands and
-package functions below.
+`page!["goto"](...)`, `cy["visit"](...)`, `helpers["visit"](page, ...)`; the same holds for
+Cypress commands and package functions below.
 `Cypress.Commands.add(...)` defines a command and is followed only where a spec calls it.
 `Cypress.Commands.overwrite("visit", ...)` anywhere on the spec side changes where every visit
 goes: every spec then runs for every change.
@@ -130,7 +130,13 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
 - a function from a package, other than the test runner's own, given the page
   (`signIn(page)` from a package of helpers);
 - a call by a member that is not a plain string, on the page, `cy` or an import
-  (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`).
+  (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`), or on a member
+  named `page` or used as a page (`this.page[how](url)` in a page object);
+- a `goto` or `visit` of the page taken as a value rather than called: `page.goto.call(...)`,
+  `.apply(...)`, `.bind(page)`, `(0, page.goto)(...)`;
+- a page address set from the spec side: `location.href = "/x"`, `location.assign(...)`,
+  `history.pushState(...)`, inside `page.evaluate(...)` or `cy.window().then(...)`, or
+  `"pushState"` named to a command (`invoke("pushState", ...)`).
 
 ## Where a spec can go
 
@@ -273,7 +279,9 @@ With `whole: true`, the one reason names the file and why it cannot be placed, s
 Shipline reads code; it does not run it. Navigation to an address the application computes at
 run time (`navigate(location.state.from)`, `window.location.href = next`) is not followed, nor
 are addresses read from data files a module fetches (a JSON file it imports is read: every
-string in it that is an address counts as a link), nor navigation inside `page.evaluate(...)`. A `${...}`
+string in it that is an address counts as a link). Navigation inside `page.evaluate(...)` is
+not followed either; a spec that sets the address there runs for every change, but code passed
+to it as a string (`page.evaluate("location.href = '/x'")`) is not read. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. A part that starts an
 address (`` `${baseURL}/settings` ``, `` `${pathname}/edit` ``, `location.pathname + "/edit"`)
