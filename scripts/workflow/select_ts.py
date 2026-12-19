@@ -30,16 +30,11 @@ def stray(config: dict, files: set[str]) -> list[str]:
     return sorted(path for path in files if not roots(path, config) and matches(path, config["tests"]))
 
 
-# Files no test runner runs: documents, images, snapshots and plain data, and declarations.
-_INERT = {".md", ".markdown", ".rst", ".adoc", ".txt", ".json", ".jsonc", ".json5", ".snap",
-          ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".pdf", ".csv", ".tsv",
-          ".golden", ".map"}
+# Spec formats a test runner may run that the TypeScript graph cannot read. Any other file
+# that is not a script, such as a fixture, a page or a `.gitkeep`, is not a spec.
+_UNREADABLE = {".vue", ".svelte", ".feature", ".mdx", ".astro", ".marko", ".coffee", ".elm",
+               ".res", ".re"}
 _DECLARATION = re.compile(r".*\.d\.[cm]?ts")
-
-
-def inert(path: str) -> bool:
-    name = PurePosixPath(path).name.lower()
-    return PurePosixPath(name).suffix in _INERT or bool(_DECLARATION.fullmatch(name))
 
 
 def looks_like_test(path: str, config: dict) -> bool:
@@ -53,17 +48,23 @@ def job_specs(config: dict, files: set[str], jobs: list[list[str]]) -> list[set[
     """For each job's `ts` globs, the specs it names by its runner's own convention, such as
     Cypress's `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`: scripts that are not the
     graph's tests and do not look like tests. The graph reads them, inside the roots or not,
-    as that job's tests. Files no runner runs are left out. A file that looks like a test but
-    is not one of the graph's tests, or that the graph cannot read, is reached by no change:
-    it is returned instead of the job's specs."""
+    as that job's tests. Declarations and files that are not scripts are left out. A file
+    that looks like a test but is not one of the graph's tests, or a spec format the graph
+    cannot read, is reached by no change: it is returned instead of the job's specs."""
     held = tests(config, files)
-    candidates = sorted(path for path in files - held if not inert(path))
+    candidates = []
+    for path in sorted(files - held):
+        name = PurePosixPath(path).name.lower()
+        if looks_like_test(path, config) or PurePosixPath(name).suffix in _UNREADABLE:
+            candidates.append((path, False))
+        elif _SCRIPT.fullmatch(name) and not _DECLARATION.fullmatch(name):
+            candidates.append((path, True))
     answers = []
     for globs in jobs:
         specs: set[str] | str = set()
-        for path in candidates:
+        for path, script in candidates:
             if matches(path, globs):
-                if looks_like_test(path, config) or not _SCRIPT.fullmatch(path):
+                if not script:
                     specs = path
                     break
                 specs.add(path)

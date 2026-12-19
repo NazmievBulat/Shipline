@@ -187,12 +187,26 @@ class Selection:
             return str(error)
 
     @cached_property
-    def ts_graph(self) -> tuple[Graph, set[str]] | str:
+    def _ts_graphs(self) -> tuple[tuple[Graph, set[str]] | str, str | None]:
+        """The TypeScript graph, reading the jobs' own specs too, and why those specs could not
+        be read. A spec the graph cannot read makes only the job matrix whole: the suite falls
+        back to the graph of its own tests."""
+        error = None
+        if self.ts_specs:
+            try:
+                return select_ts.graph(self.root, self.config.ts, self.files,
+                                       (self.config.main, self.live_checkout), frozenset(self.ts_specs)), None
+            except Unavailable as failed:
+                error = f"a job's TypeScript spec could not be read: {failed}"
         try:
             return select_ts.graph(self.root, self.config.ts, self.files,
-                                   (self.config.main, self.live_checkout), frozenset(self.ts_specs))
-        except Unavailable as error:
-            return str(error)
+                                   (self.config.main, self.live_checkout)), error
+        except Unavailable as failed:
+            return str(failed), error
+
+    @cached_property
+    def ts_graph(self) -> tuple[Graph, set[str]] | str:
+        return self._ts_graphs[0]
 
     @cached_property
     def ts_job_specs(self) -> dict[str, set[str] | str]:
@@ -217,7 +231,11 @@ class Selection:
         if isinstance(loaded, str):
             return loaded
         graph = loaded[0]
-        return Graph(graph.owners, graph.imports, {**graph.targets, **{spec: spec for spec in self.ts_specs}})
+        # A spec is a leaf: a file a job's glob matches that a source other than a test or
+        # spec imports, such as an app component, is a source, placed as one.
+        specs = {spec for spec in self.ts_specs if spec in graph.owners and all(
+            importer in graph.targets or importer in self.ts_specs for importer in graph.reverse.get(spec, ()))}
+        return Graph(graph.owners, graph.imports, {**graph.targets, **{spec: spec for spec in specs}})
 
     @cached_property
     def ts_setup(self) -> set[str]:
@@ -546,6 +564,8 @@ class Selection:
             for name, outside in self.ts_job_specs.items():
                 if isinstance(outside, str):
                     raise Unavailable(f"{name} runs a TypeScript test the graph does not hold: {outside}")
+            if self.config.ts and (failed := self._ts_graphs[1]):
+                raise Unavailable(failed)
             if self.ts_specs and isinstance(loaded := self.ts_graph, tuple) and (
                     missing := sorted(self.ts_specs - loaded[0].owners.keys())):
                 raise Unavailable(f"the TypeScript graph did not read a job's spec: {missing[0]}")

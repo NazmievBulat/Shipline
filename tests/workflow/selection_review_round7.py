@@ -112,12 +112,15 @@ def test_a_job_s_file_the_graph_cannot_hold_runs_whole(tmp_path: Path, spec: str
 
 @needs_both
 def test_files_no_runner_runs_beside_a_job_s_specs_stay_narrow(tmp_path: Path) -> None:
-    """Snapshots, images, fixtures and declarations a folder glob matches are not specs."""
+    """Snapshots, images, fixtures, pages, declarations and other files that are not scripts
+    are not specs."""
     files = {**_TS,
              "web/e2e/login.e2e.ts": 'import {shared} from "../src/shared";\nexport const seen = shared;\n',
              "web/e2e/__snapshots__/login.e2e.ts.snap": "exports[`a`] = 1;\n",
              "web/e2e/fixtures/user.json": "{}\n", "web/e2e/screen.png": "png\n",
-             "web/e2e/README.md": "specs\n", "web/e2e/globals.d.ts": "declare const flag: boolean;\n"}
+             "web/e2e/README.md": "specs\n", "web/e2e/globals.d.ts": "declare const flag: boolean;\n",
+             "web/e2e/.gitkeep": "", "web/e2e/fixtures/users.yml": "- name: a\n",
+             "web/e2e/fixtures/page.html": "<p>a</p>\n", "web/e2e/fixtures/run.har": "{}\n"}
     made = Repo(tmp_path, files, {
         "repository": REPOSITORY,
         "ts": {"roots": ["web/src"], "tsconfig": "web/tsconfig.json"},
@@ -208,3 +211,44 @@ def test_a_job_s_spec_that_is_a_script_and_not_a_module_keeps_its_job(tmp_path: 
     itself, other = _evaluate(made, [{"web/cypress/e2e/login.cy.ts"}, {"web/src/other.ts"}])
     assert itself["jobs"]["whole"] or "CI: e2e" in _names(itself["jobs"]), itself["jobs"]
     assert other["jobs"]["whole"] or _names(other["jobs"]) >= {"CI: unit"}, other["jobs"]
+
+
+@needs_both
+def test_a_source_a_folder_glob_matches_is_not_its_own_spec(tmp_path: Path) -> None:
+    """A job's folder glob over app components matches `header.ts`, which only the app entry
+    imports. It is a source, not a spec: no test imports it, so the matrix runs whole rather
+    than only the components job."""
+    files = {**_TS,
+             "web/src/main.ts": 'import {h} from "./components/header";\nexport const m = h;\n',
+             "web/src/components/header.ts": "export const h = 1;\n",
+             "web/src/components/button.ts": "export const b = 1;\n",
+             "web/src/components/button.test.ts": 'import {b} from "./button";\nexport const seen = b;\n',
+             "web/e2e/header.e2e.ts": "export const visit = 1;\n"}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json",
+               "tests": ["web/src/**/*.test.ts", "web/e2e/**/*.e2e.ts"]},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]},
+                 "CI: components": {"ts": ["web/src/components/**"]},
+                 "CI: browser": {"ts": ["web/e2e/**/*.e2e.ts"]}},
+    })
+    header, = _evaluate(made, [{"web/src/components/header.ts"}])
+    assert header["jobs"]["whole"], header["jobs"]
+    assert header["ts"]["whole"], header["ts"]
+
+
+@needs_both
+def test_a_job_s_spec_the_graph_cannot_read_leaves_the_suite_narrow(tmp_path: Path) -> None:
+    """A Cypress spec imports an alias only Cypress's own tsconfig defines. The graph cannot
+    read it, so the matrix runs whole; the suite, which never takes that spec, stays narrow."""
+    files = {**_TS, "web/cypress/e2e/login.cy.ts": 'import {h} from "@cy/helpers";\nexport const seen = h;\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web/src"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": ["web/cypress/**/*.cy.ts"]}},
+    })
+    base = made.git("rev-parse", "HEAD")
+    made.commit({"web/src/other.ts": "export const other = 2;\n"})
+    jobs, suite = made.answer("jobs", base), made.answer("ts", base)
+    assert jobs["whole"] and "could not be read" in jobs["reasons"][0], jobs
+    assert not suite["whole"] and suite["tests"] == ["web/src/other.test.ts"], suite

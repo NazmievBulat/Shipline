@@ -46,12 +46,15 @@ Use `ts.tests` to supply checkout-relative spec and test globs. Its default disc
 makes the suite whole. A job may name its specs in its `ts` input by its runner's own
 convention, such as Cypress's `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`. The graph
 reads each such script, inside the roots or outside them, as that job's spec: a change the
-spec imports, directly or in turn, runs the job. `shipline select ts` never returns those
-specs, since a suite's runner takes only the tests `ts.tests` names. A file a job's `ts` input
-names that looks like a test (by `ts.tests` or by those default names) but is not one of the
-graph's tests, outside the roots or left out of `ts.tests`, or that is not a script, such as
-a `.feature` or `.vue` file, makes the matrix whole: no change would reach it. Documents,
-images, snapshots, JSON fixtures and declaration files a `ts` glob matches are not specs.
+spec imports, directly or in turn, runs the job. A spec is a leaf: a matched script that a
+source other than a test or spec imports, such as an app component under a folder glob, is
+placed as a source. `shipline select ts` never returns those specs, since a suite's runner
+takes only the tests `ts.tests` names, and a spec the graph cannot read makes only the matrix
+whole. A file a job's `ts` input names that looks like a test (by `ts.tests` or by those
+default names) but is not one of the graph's tests, outside the roots or left out of
+`ts.tests`, or a spec format the graph cannot read, such as a `.feature`, `.vue` or `.svelte`
+file, makes the matrix whole: no change would reach it. Declarations and other files that are
+not scripts, such as fixtures, snapshots and pages, are not specs.
 Give each job `ts` globs that match only the tests it runs, such as `web/src/**/*.test.ts`,
 and use `paths` for a job that only reads files, such as a linter. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
