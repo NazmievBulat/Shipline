@@ -190,24 +190,88 @@ def test_every_manifest_above_a_source_the_graph_holds_reaches_the_specs_of_that
 
 # Kind 7: a configured test outside the selector's tree.
 
+# Where a job's test sits and what `ts.tests` says. Each test imports the changed module.
+_STRAY = {
+    # `ts.tests` names a test outside the roots.
+    "ts.tests": ("e2e/value.spec.ts", ["web/**/*.spec.ts", "e2e/**/*.spec.ts"]),
+    # A job names a test outside the roots.
+    "job": ("e2e/value.spec.ts", None),
+    "job-beside-ts.tests": ("e2e/value.spec.ts", ["web/**/*.spec.ts"]),
+    # A job names a test inside the roots that `ts.tests` leaves out.
+    "job-inside-roots": ("web/e2e/value.spec.ts", ["web/specs/**/*.spec.ts"]),
+    "unit-inside-roots": ("web/unit/value.test.ts", ["web/specs/**/*.spec.ts"]),
+}
+
+
 @needs_both
-@pytest.mark.parametrize("where", ["ts.tests", "job"])
-def test_a_configured_test_outside_the_roots_is_never_dropped(tmp_path: Path, where: str) -> None:
+@pytest.mark.parametrize("where", sorted(_STRAY))
+def test_a_configured_test_outside_the_graph_is_never_dropped(tmp_path: Path, where: str) -> None:
+    """A test that `ts.tests` or a job's `ts` input names is in the graph, or the selection
+    runs whole: a test the graph does not hold is reached by no change."""
+    test, globs = _STRAY[where]
+    rel = "../" * (len(Path(test).parts) - 1)
     files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
              "web/src/value.ts": "export const value = 1;\n",
              "web/specs/value.spec.ts": 'import {value} from "../src/value";\nexport const seen = value;\n',
-             "e2e/value.spec.ts": 'import {value} from "../web/src/value";\nexport const seen = value;\n'}
+             test: f'import {{value}} from "{rel}web/src/value";\nexport const seen = value;\n'}
     ts = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
-    if where == "ts.tests":
-        ts["tests"] = ["web/**/*.spec.ts", "e2e/**/*.spec.ts"]
+    if globs:
+        ts["tests"] = globs
     made = Repo(tmp_path, files, {
         "repository": REPOSITORY, "ts": ts,
-        "jobs": {"CI: browser": {"ts": ["web/specs/**"]}, "CI: e2e": {"ts": ["e2e/**"]}},
+        "jobs": {"CI: browser": {"ts": ["web/specs/**"]}, "CI: other": {"ts": [f"{Path(test).parent}/**"]}},
     })
     answer, = _evaluate(made, [{"web/src/value.ts"}])
-    assert answer["jobs"]["whole"] or "CI: e2e" in _names(answer["jobs"]), answer["jobs"]
-    if where == "ts.tests":
-        assert answer["ts"]["whole"] or "e2e/value.spec.ts" in answer["ts"]["tests"], answer["ts"]
+    assert answer["jobs"]["whole"] or "CI: other" in _names(answer["jobs"]), answer["jobs"]
+    if globs and test.startswith("e2e/") and "e2e/**/*.spec.ts" in globs:
+        assert answer["ts"]["whole"] or test in answer["ts"]["tests"], answer["ts"]
+
+
+@needs_both
+def test_jobs_that_name_only_tests_the_graph_holds_stay_narrow(tmp_path: Path) -> None:
+    files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+             "web/src/value.ts": "export const value = 1;\n",
+             "web/src/other.ts": "export const other = 1;\n",
+             "web/specs/value.spec.ts": 'import {value} from "../src/value";\nexport const seen = value;\n',
+             "web/specs/other.spec.ts": 'import {other} from "../src/other";\nexport const seen = other;\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json", "tests": ["web/specs/**/*.spec.ts"]},
+        "jobs": {"CI: browser": {"shards": [{"ts": ["web/specs/value.spec.ts"]},
+                                          {"ts": ["web/specs/other.spec.ts"]}]},
+                 "CI: everything": {"paths": ["**"]}},
+    })
+    answer, = _evaluate(made, [{"web/src/value.ts"}])
+    assert _names(answer["jobs"]) == {"CI: browser (1 of 2)", "CI: everything"}, answer["jobs"]
+
+
+# Kind 1, over-selection: a manifest names a source without reading it, so the files that name
+# the manifest do not read the source either.
+
+@needs_both
+@pytest.mark.parametrize("namer", ["image", "setup"])
+def test_the_readers_of_a_manifest_do_not_read_the_sources_it_names(tmp_path: Path, namer: str) -> None:
+    files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+             "web/src/value.ts": "export const value = 1;\n",
+             "web/specs/value.spec.ts": 'import {value} from "../src/value";\nexport const seen = value;\n',
+             "web/src/index.ts": "export const i = 1;\n",
+             "web/specs/index.spec.ts": 'import {i} from "../src/index";\nexport const seen = i;\n',
+             "web/package.json": '{"name": "web", "main": "src/index.ts"}\n',
+             "Dockerfile": "FROM scratch\nCOPY web/package.json /app/\n",
+             "web/vitest.config.ts": 'export default {define: {version: "package.json"}};\n'}
+    ts = {"roots": ["web"], "tsconfig": "web/tsconfig.json"}
+    if namer == "setup":
+        ts["whole"] = ["web/vitest.config.ts"]
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY, "ts": ts,
+        "jobs": {"CI: browser": {"shards": [{"ts": ["web/specs/value.spec.ts"]},
+                                          {"ts": ["web/specs/index.spec.ts"]}]},
+                 "CI: image": {"paths": ["Dockerfile"], "image": "example-app"},
+                 "CI: manifest": {"paths": ["web/package.json"]}},
+    })
+    answer, = _evaluate(made, [{"web/src/index.ts"}])
+    assert not answer["ts"]["whole"], answer["ts"]
+    assert _names(answer["jobs"]) == {"CI: browser (2 of 2)", "CI: manifest"}, answer["jobs"]
 
 
 # Kind 8: the backtest charges a failure only to the change main's parent shows caused it.
@@ -298,3 +362,34 @@ def test_a_new_failure_on_a_red_main_is_still_charged_to_the_merge(tmp_path: Pat
     # ./leaf, which its parent did not fail: a miss too.
     assert code == 1, out
     assert out.startswith("MISS PR #1") and "MISS PR #2" in out, out
+
+
+_ATTEMPTS = """\
+    import json, sys
+    import select_backtest as backtest, workflow_config
+    pulls, runs = json.loads(sys.argv[2]), json.loads(sys.argv[3])
+    def api(path, key=None):
+        if "/check-runs?filter=all" in path:
+            sha = path.split("/commits/")[1].split("/")[0]
+            return [{"id": at, "name": "CI: server tests", "conclusion": conclusion,
+                     "check_suite": {"id": 7}} for at, (run, conclusion, _) in enumerate(runs) if run == sha]
+        if "/annotations" in path:
+            test = runs[int(path.split("/check-runs/")[1].split("/")[0])][2]
+            return [{"path": test, "annotation_level": "failure"}] if test else []
+        if path.endswith("/check-suites/7"):
+            return {"head_branch": "main"}
+        raise AssertionError(path)
+    config = workflow_config.load(runner_settings=False)
+    sys.exit(backtest.run(config, pulls, api, root=config.main))
+    """
+
+
+@needs_both
+def test_a_failure_main_s_parent_passed_on_retry_is_still_the_merge_s(tmp_path: Path) -> None:
+    """Main's parent failed a test once and passed it on a re-run: a flake there does not
+    show that the merge's own failure of the test came from before it."""
+    made, commits = _history(tmp_path)
+    runs = [(commits[1], "failure", LEAF_TEST), (commits[1], "success", None),
+            (commits[2], "failure", LEAF_TEST)]
+    done = made.python(textwrap.dedent(_ATTEMPTS), json.dumps([[2, commits[2], commits[2]]]), json.dumps(runs))
+    assert done.returncode == 1 and done.stdout.startswith("MISS PR #2"), done.stdout + done.stderr

@@ -21,15 +21,20 @@ def tests(config: dict, files: set[str]) -> set[str]:
     return {path for path in files if roots(path, config) and matches(path, config.get("tests", _TESTS))}
 
 
-def stray(config: dict, files: set[str], globs: list[str] | None = None) -> list[str]:
-    """Tests outside every root that the config names: `ts.tests`, or a job's `ts` globs. The
-    graph never holds them, so a selection would drop them."""
-    if globs is None:
-        if "tests" not in config:
-            return []
-        globs = config["tests"]
-    return sorted(path for path in files if not roots(path, config) and matches(path, globs)
-                  and matches(path, config.get("tests", _TESTS)))
+def stray(config: dict, files: set[str]) -> list[str]:
+    """Tests `ts.tests` names outside every root. The graph never holds them, so a selection
+    would drop them."""
+    if "tests" not in config:
+        return []
+    return sorted(path for path in files if not roots(path, config) and matches(path, config["tests"]))
+
+
+def unheld(config: dict, files: set[str]) -> list[str]:
+    """Files that look like tests, by `ts.tests` or by the default spec and test names, that are
+    not the graph's tests. A job whose `ts` input names one runs a test no change reaches."""
+    held = tests(config, files)
+    globs = [*config.get("tests", []), *_TESTS]
+    return sorted(path for path in files - held if matches(path, globs))
 
 
 def manifest(path: str, config: dict) -> bool:

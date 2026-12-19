@@ -157,14 +157,16 @@ class Selection:
                 for reader in readers - start:
                     if reader == workflow_config.FILE or under(reader, ".github/workflows"):
                         continue
-                    if self._manifest(source, reader):
-                        if reader not in found:
-                            manifests.add(reader)
-                    else:
-                        manifests.discard(reader)
-                    if reader in found:
+                    # A manifest names the source without reading it, so the files naming the
+                    # manifest do not read the source either: it is not followed.
+                    manifest = self._manifest(source, reader)
+                    if reader in found and (manifest or reader not in manifests):
                         continue
                     found.add(reader)
+                    if manifest:
+                        manifests.add(reader)
+                        continue
+                    manifests.discard(reader)
                     if not self.whole_for("data", reader):
                         frontier.add(reader)
         return found, manifests
@@ -511,11 +513,14 @@ class Selection:
             self.files
             if self.whole:
                 return full(self.whole)
-            # A test a job names outside the roots is in no graph, so no change would reach it.
-            for part in parts:
-                if self.config.ts and (outside := select_ts.stray(self.config.ts, self.files,
-                                                                 part.inputs.get("ts", []))):
-                    raise Unavailable(f"{part.name} runs a TypeScript test outside ts.roots: {outside[0]}")
+            # A test a job names that the graph does not hold, outside the roots or left out
+            # of `ts.tests`, is reached by no change.
+            if self.config.ts and (unheld := select_ts.unheld(self.config.ts, self.files)):
+                for part in parts:
+                    if globs := part.inputs.get("ts"):
+                        if outside := next((path for path in unheld if matches(path, globs)), None):
+                            raise Unavailable(f"{part.name} runs a TypeScript test the graph does not hold: "
+                                              f"{outside}")
             # One scan finds the files naming every changed file and every reader of one.
             self.namers(self.changed | {reader for readers in self.data_readers.values()
                                         for reader in readers if not self.data(reader)})

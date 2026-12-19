@@ -84,18 +84,19 @@ def _identified(config: workflow_config.Config, check: dict, selection: Selectio
 
 def _parent(config: workflow_config.Config, base: str, selection: Selection, api,
             branches: dict[int, str | None], name: str) -> tuple[str, set] | None:
-    """What main's parent showed for a check: ("success", set()), ("failure", the tests it
-    failed, None for a failure without a test identifier), or None for no result there."""
-    shown = None
-    for check, branch in _main_checks(config, base, api, branches):
-        if check.get("name") != name or not branch:
-            continue
+    """What main's parent showed for a check: ("success", set()) when any attempt passed,
+    ("failure", the tests its attempts failed, None for a failure without a test identifier)
+    when every attempt failed, or None for no result there. A failure that passed on a re-run
+    does not show that the next merge's failure came from before it."""
+    checks = [check for check, branch in _main_checks(config, base, api, branches)
+              if check.get("name") == name and branch]
+    if any(check.get("conclusion") == "success" for check in checks):
+        return "success", set()
+    failed = set()
+    for check in checks:
         if check.get("conclusion") in FAILED:
-            failed = _identified(config, check, selection, api)[1] or {None}
-            shown = ("failure", (shown[1] if shown and shown[0] == "failure" else set()) | failed)
-        elif check.get("conclusion") == "success" and shown is None:
-            shown = ("success", set())
-    return shown
+            failed |= _identified(config, check, selection, api)[1] or {None}
+    return ("failure", failed) if failed else None
 
 
 def _failures(config: workflow_config.Config, sha: str, selection: Selection,

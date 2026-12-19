@@ -42,8 +42,10 @@ rule for jobs that need different build constraints, or use path inputs for thos
 Set `ts.roots` to the source and test directories and `ts.tsconfig` to the project config.
 Use `ts.tests` to supply checkout-relative spec and test globs. Its default discovers
 `*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or
-`.cjs` extensions. A test that `ts.tests` or a job's `ts` input names outside `ts.roots` is
-in no graph, so it makes the suite or the matrix whole: add its folder to `ts.roots`. Put test runner
+`.cjs` extensions. A test that `ts.tests` names outside `ts.roots` is in no graph, so it
+makes the suite whole. A job whose `ts` input names a file that looks like a test (by
+`ts.tests` or by those default names) but is not one of the graph's tests, outside the roots
+or left out of `ts.tests`, makes the matrix whole: no change would reach it. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs, and so does every module that
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
@@ -320,8 +322,9 @@ argument returned in `tests`. The exact check name identifies an omitted matrix 
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a test the same check already failed
-on the parent is printed as `EARLIER` and charged to no merge. A failure whose check has no
-passing result on the parent has no established cause, so a selection that ran it is
+in every attempt on the parent is printed as `EARLIER` and charged to no merge; one the
+parent passed on a re-run is still the merge's. A failure whose check has no passing result
+on the parent has no established cause, so a selection that ran it is
 `UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 
 Misses print first. Exit status `1` means at least one miss, `2` means the history or
