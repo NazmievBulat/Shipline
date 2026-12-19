@@ -57,6 +57,10 @@ _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 # The most such a wait may be: a day. Bash would wrap a number far larger.
 MOST_MINUTES = 24 * 60
+# The most sessions or workers a count of `shipline.json` names.
+MOST_COUNT = 1000
+# The most prefixes a merge train tests at once (`merge_window`): each holds runners.
+MOST_WINDOW = 32
 # The keys of one machine.
 MACHINE_KEYS = ("name", "address")
 
@@ -75,6 +79,8 @@ _REPOSITORY = re.compile(r"(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+")
 # `.lock`, joined by single `/`; nothing `git ls-remote` reads as a pattern, and not a full ref.
 _WORD = r"(?!refs/)[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\.lock)(?<!\.)"
 _SCRATCH_PREFIX = re.compile(rf"(?!.*\.\.){_WORD}(?:/{_WORD})*[-/]")
+# A sampled check keeps its actual shard number without looking like a whole-job part.
+SAMPLED_SHARD_SUFFIX = re.compile(r" \(sampled shard [0-9]+ of [0-9]+\)\Z")
 # What `ssh` reads as a destination and nothing else: `user@host`, a name or an address, never a
 # word that starts with a dash, which it would read as one of its own options.
 _ADDRESS = re.compile(r"(?!-)[A-Za-z0-9_.@:\[\]-]+")
@@ -85,6 +91,15 @@ _AREA = re.compile(r"[a-z0-9][a-z0-9-]*")
 _SCREEN = re.compile(r"/[A-Za-z0-9/._~:@%+*\[\]{}-]*")
 _SETTING_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 _PLANS = re.compile(r"[A-Za-z0-9/._-]+")
+# The word before an installation's session names (`app-ticket-4`): no dash, so the first word of
+# a name is its prefix, and never a kind of session, so an unprefixed name never reads as one.
+_SESSION_PREFIX = re.compile(r"[a-z0-9]{1,12}")
+# The words a session's name begins with on the machine, the panes a wake opens on cloud workers
+# (`wake-<name>`) among them: a prefix is never one, so a name splits back into its parts.
+SESSION_KINDS = ("analyst", "audit", "cloud", "codex", "hunt", "review", "ticket", "wake")
+# Where `install-timer` records the prefix it derived for a new installation, in the main
+# checkout's state folder.
+SESSION_PREFIX_RECORD = "session-prefix"
 
 
 class ConfigError(Exception):
@@ -537,13 +552,22 @@ class MergeTrain:
     queued_limit_minutes: int = option('minutes', 20, 'Minutes before recovering a never-started CI or E2E run or ignoring a never-started outside app check.', position=0)
 
 
+@dataclass(frozen=True)
+class ShardSampling:
+    pull_request: int = 1
+    whole_on_gate: bool = True
+
+
 @config_section
 class Config:
     annotations: Annotations = section(position=5)
     answer_for_owner_after_minutes: int = option('minutes', 15, 'Minutes before the tick answers a question marked Owner only: no; 0 disables it, at most 1440.', shell=(30, 'ANSWER_FOR_OWNER_AFTER_MINUTES'), position=18)
     checks: Checks = section(position=4)
     cloud_pre_push: CloudPrePush = section(position=20)
+    cloud_sessions: int = option('count', 20, 'Cloud sessions the worker program auto starts at once at first; the measured ceiling moves from it, down to 1 and up to twice it.', example=20, optional=True, position=28)
+    cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there. A start on the machine stays one a tick.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
+    codex_workers: int = option('count', 8, 'Codex workers the worker program auto runs on the machine at once.', example=8, optional=True, position=29)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
         'conflict', None,
@@ -560,20 +584,32 @@ class Config:
                  'minimum_severity': 'high'},
         optional=True, position=25,
     )
-    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns whose matching tickets run separately and merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
+    hot_paths: tuple[str, ...] = option('paths', [], 'GitHub path patterns that allow one running ticket each, except for blocker starts. Matching pull requests merge back to back within their priority.', example=['src/example_app/models.py', 'web/src/pages/**'], convert=tuple, position=14)
     hunts: Hunts = section(position=12)
     install_folder: Path | None = option('name', None, 'The installation folder, resolved against the selected file; external configs use their parent when omitted.', example='.', serialize=lambda config: config.given.get("install_folder"), position=24)
     labels: Labels = section(position=7)
     machines: tuple[Machine, ...] = option('machines', [], 'Machines sampled by flow-page, each with a name and optional SSH address; omitted samples this machine.', example=[{'name': 'this machine'}, {'name': 'runner-1', 'address': 'runner@runner-1.example'}], position=11)
     merge: Merge = section(position=9)
+    merge_fast_lane: bool = option('switch', True, 'Whether a pull request whose CI passed with an older main, whose newer commits changed none of its files and no hot path, merges without a refresh or a prefix; main’s own CI checks the result. false turns it off.', example=True, position=30)
     merge_train: MergeTrain = section(position=17)
+    merge_window: int = option('window', 4, 'How many members of the merge train are tested at once, at most, each as a cumulative prefix on a scratch branch.', example=4, position=31)
     parity: Parity = section(position=10)
     refresh: Refresh = section(position=3)
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
     runner: Runner = section(position=8)
+    sampled_shards: dict[str, ShardSampling] = option(
+        'sampled-shards', {},
+        'Sharded jobs by base check name, with pull_request (shards to run, default 1) and whole_on_gate (default true).',
+        example={'CI: sweeps': {'pull_request': 1, 'whole_on_gate': True}},
+        optional=True, position=36,
+    )
+    session_prefix: str | None = option('session-prefix', None, "The short word that begins the names of this installation's sessions, tmux sockets, Remote Control names and scopes, so several repositories share one machine; empty means none. Omitted means the word `install-timer` recorded for a new installation, else none.", example='exampleapp', optional=True, position=27)
+    share_limit: int = option('positive-count', 1, 'Maximum number of running tickets that may hold one file. Hot paths keep a limit of 1. Blocker starts bypass both limits.', optional=True, position=35)
     state_folder: str = option('name', '.local/workflow', 'The folder of workflow notes in the main checkout and each worktree.', example='.local/shipline', shell=(2, 'STATE_FOLDER'), convert=lambda value: _relative(value, "state_folder"), position=1)
+    tight_percent: int = option('percent', 85, 'Under the worker program auto, a program whose 5-hour window is above this per cent and does not reset within the hour is tight, and new work goes to the other.', example=85, optional=True, position=33)
     ticket_repository: str | None = option('repository', None, 'An optional second GitHub repository as owner/name whose open ticket/ pull requests the wake names once per head when their last commit is more than 6 hours old.', example='example-org/example-tool', optional=True, shell=(52, 'TICKET_REPOSITORY'), position=26)
+    weekly_tight_percent: int = option('percent', 92, 'Under the worker program auto, a program whose weekly window is above this per cent is tight, and new work goes to the other.', example=92, optional=True, position=34)
     workflows: Workflows = section(position=6)
     worktree_setup: str = option('name', 'scripts/setup-worktree', 'The command that prepares a new worktree, run only when present.', example='tools/prepare-worktree', shell=(3, 'WORKTREE_SETUP'), convert=lambda value: _relative(value, "worktree_setup"), position=2)
     # The file as read, without defaults. Context fields are not config declarations.
@@ -643,6 +679,58 @@ class Config:
     def checkout_of(self, state: Path) -> Path:
         """The checkout a state folder is in, however many folders deep it is named."""
         return state.parents[len(PurePosixPath(self.state_folder).parts) - 1]
+
+    @property
+    def sessions_prefix(self) -> str:
+        """The installation's session prefix: the key, else the word `install-timer` recorded
+        for a new installation, else none (an installation from before prefixes)."""
+        if self.session_prefix is not None:
+            return self.session_prefix
+        record = self.state() / SESSION_PREFIX_RECORD
+        try:
+            word = record.read_text().strip()
+        except FileNotFoundError:
+            return ""
+        except (OSError, UnicodeError) as error:
+            raise ConfigError(f"{record}: cannot be read: {error}") from None
+        if word and not (_SESSION_PREFIX.fullmatch(word) and word not in SESSION_KINDS):
+            raise ConfigError(f"{record}: not a session prefix: {word}")
+        return word
+
+    @property
+    def tick_units(self) -> tuple[str, ...]:
+        """The systemd user services that run this installation's tick: an installation from
+        before session prefixes still runs as `workflow-tick` until `install-timer` moves it to
+        the unit named after the repository."""
+        unit = f"shipline-tick-{self.repository.replace('/', '-')}.service"
+        return (unit,) if self.sessions_prefix else ("workflow-tick.service", unit)
+
+    def own_session(self, machine_name: str) -> str | None:
+        """The name of this installation's session that runs on the machine as `machine_name`;
+        None for a session of another installation."""
+        prefix = self.sessions_prefix
+        if prefix:
+            return machine_name.removeprefix(f"{prefix}-") if machine_name.startswith(
+                f"{prefix}-"
+            ) else None
+        first, _, rest = machine_name.partition("-")
+        # A prefix is never a kind of session, so a kind after one names another installation.
+        other = first not in SESSION_KINDS and rest.partition("-")[0] in SESSION_KINDS
+        return None if other else machine_name
+
+    @property
+    def log_folder(self) -> Path:
+        """Where the tick and the wake keep their logs and notes outside the repository:
+        `~/.local/state/workflow`, or the folder named by the installation's session prefix in
+        it, so two repositories on one machine never write into each other's files."""
+        folder = Path.home() / ".local" / "state" / "workflow"
+        return folder / self.sessions_prefix if self.sessions_prefix else folder
+
+    def session_name(self, name: str) -> str:
+        """The name a session runs under on the machine: its tmux socket and session, its Remote
+        Control name and its scope."""
+        prefix = self.sessions_prefix
+        return f"{prefix}-{name}" if prefix else name
 
     def hot_paths_of(self, path: str) -> list[str]:
         """The hot paths a file of the repository matches, in the order of the file."""
@@ -779,14 +867,14 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
         elif DECLARATIONS[name].kind == "command" and isinstance(given[key], dict):
             merged[key] = _command_entry(given[key], key)
         elif DECLARATIONS[name].kind in ("paths", "conflict", "machines", "areas", "suites", "settings",
-                                         "area_settings", "dependency-watch"):
+                                         "area_settings", "dependency-watch", "sampled-shards"):
             kind = DECLARATIONS[name].kind
             readers = {"paths": _hot_paths, "conflict": _conflict_review,
                        "machines": lambda value, _: _machines(value),
                        "areas": lambda value, _: _areas(value),
                        "suites": lambda value, _: _suites(value),
                        "settings": _settings, "area_settings": _area_settings,
-                       "dependency-watch": _dependency_watch}
+                       "dependency-watch": _dependency_watch, "sampled-shards": _sampled_shards}
             merged[key] = readers[kind](given[key], name)
         elif DECLARATIONS[name].kind == "names":
             value = given[key]
@@ -804,6 +892,43 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                     f"not {json.dumps(value)}"
                 )
             merged[key] = value
+        elif DECLARATIONS[name].kind == "switch":
+            value = given[key]
+            if type(value) is not bool:
+                raise ConfigError(f"{FILE}: {name} must be true or false, not {json.dumps(value)}")
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "window":
+            value = given[key]
+            # `true` is an int to Python, and no window.
+            if type(value) is not int or not 1 <= value <= MOST_WINDOW:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 1 to {MOST_WINDOW}, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "count":
+            value = given[key]
+            if type(value) is not int or not 0 <= value <= MOST_COUNT:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 0 to {MOST_COUNT}, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "positive-count":
+            value = given[key]
+            if type(value) is not int or value < 1:
+                raise ConfigError(f"{FILE}: {name} must be a positive integer")
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "percent":
+            value = given[key]
+            if type(value) is not int or not 0 <= value <= 100:
+                raise ConfigError(
+                    f"{FILE}: {name} must be a whole number from 0 to 100, "
+                    f"not {json.dumps(value)}"
+                )
+            merged[key] = value
+        elif DECLARATIONS[name].kind == "session-prefix":
+            merged[key] = _session_prefix(given[key], name)
         elif DECLARATIONS[name].kind == "repository":
             value = given[key]
             if value is not None and (
@@ -821,6 +946,32 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
                 )
             merged[key] = value
     return merged
+
+
+def _sampled_shards(value: Any, name: str) -> dict[str, ShardSampling]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{FILE}: {name} must be an object")
+    settings = {}
+    for job, given in value.items():
+        if (not job or job != job.strip() or not job.isprintable()
+                or re.search(r" \([0-9]+ of [0-9]+\)\Z", job)
+                or SAMPLED_SHARD_SUFFIX.search(job)):
+            raise ConfigError(f"{FILE}: {name} must use a base job name without a shard suffix")
+        where = f"{name}.{job}"
+        if not isinstance(given, dict):
+            raise ConfigError(f"{FILE}: {where} must be an object")
+        if any(not key.isprintable() for key in given):
+            raise ConfigError(f"{FILE}: {where} keys must be printable")
+        if unknown := sorted(given.keys() - {"pull_request", "whole_on_gate"}):
+            raise ConfigError(f"{FILE}: unknown key {', '.join(f'{where}.{key}' for key in unknown)}")
+        count = given.get("pull_request", 1)
+        if type(count) is not int or count < 1:
+            raise ConfigError(f"{FILE}: {where}.pull_request must be a positive whole number")
+        whole = given.get("whole_on_gate", True)
+        if type(whole) is not bool:
+            raise ConfigError(f"{FILE}: {where}.whole_on_gate must be true or false")
+        settings[job] = ShardSampling(count, whole)
+    return settings
 
 
 def _dependency_watch(value: Any, name: str) -> dict[str, Any] | None:
@@ -1111,6 +1262,31 @@ def _suites(given: Any) -> tuple[Suite, ...]:
             Suite(name, suite["select"], suite["run"], workers, part, suite.get("probe"))
         )
     return tuple(suites)
+
+
+def _session_prefix(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not (
+        value == "" or _SESSION_PREFIX.fullmatch(value) and value not in SESSION_KINDS
+    ):
+        raise ConfigError(
+            f"{FILE}: {name} must be empty or at most 12 lowercase letters and digits, and no "
+            f"kind of session ({', '.join(SESSION_KINDS)}), not {json.dumps(value)}"
+        )
+    return value
+
+
+def derived_session_prefix(repository: str, taken: Iterable[str] = ()) -> str:
+    """The prefix of a new installation: its repository's name in lowercase letters and digits,
+    at most 12, followed by a digit when another installation on the machine has it."""
+    word = re.sub(r"[^a-z0-9]", "", repository.rsplit("/", 1)[-1].lower())[:12] or "repo"
+    if word in SESSION_KINDS:
+        word = (word + "repo")[:12]
+    taken = set(taken)
+    for number in range(2, 100):
+        if word not in taken:
+            return word
+        word = word[: 12 - len(str(number))].rstrip("0123456789") + str(number)
+    raise ConfigError(f"no free session prefix for {repository}: name one as session_prefix")
 
 
 def _relative(value: str, name: str) -> str:
@@ -1564,6 +1740,11 @@ def current() -> Config:
     return load()
 
 
+def log_folder() -> Path:
+    """The log folder of the installation Shipline works on (`Config.log_folder`)."""
+    return current().log_folder
+
+
 def _conflict_values(config: Config) -> dict[str, Any] | None:
     """Preserve legacy exports and the meaning of omitted Codex options."""
     conflict = vars(config.conflict_review).copy() if config.conflict_review else None
@@ -1622,6 +1803,7 @@ def shell(config: Config, *, posix: bool = False) -> str:
         (31, "CONFIG", str(config.path) if os.path.lexists(config.path) else ""),
         (32, "CONFIG_JSON", json.dumps(config.given, separators=(",", ":"))),
         (33, "INSTALL_FOLDER", str(config.install_folder) if config.install_folder else ""),
+        (53, "SESSION_PREFIX", config.sessions_prefix),
     ]
     # Clear an inherited empty export too. A discovered checkout file must not become an
     # explicit external config for a child, which would invent an installation folder.
@@ -1635,7 +1817,8 @@ def shell(config: Config, *, posix: bool = False) -> str:
     # The main checkout, exported: every program the script starts works on the same repository,
     # whatever folder it starts in.
     lines.append(f"export SHIPLINE_REPO={shlex.quote(str(config.main))}")
-    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER")
+    # The session prefix too, for the helpers a script runs on its sessions (`bridge-empty`).
+    lines.append("export SHIPLINE_CONFIG_JSON SHIPLINE_INSTALL_FOLDER SHIPLINE_SESSION_PREFIX")
     if os.environ.get("SHIPLINE_CONFIG"):
         lines.append("export SHIPLINE_CONFIG")
     return "\n".join(lines) + "\n"
@@ -1717,6 +1900,14 @@ def docs(*, write: bool = False) -> int:
 def main() -> int:
     if sys.argv[1:] in (["docs"], ["docs", "--write"]):
         return docs(write=sys.argv[-1] == "--write")
+    if len(sys.argv) >= 3 and sys.argv[1] == "derive-session-prefix":
+        # `install-timer`: the prefix of a new installation, beside the ones named after it.
+        try:
+            print(derived_session_prefix(sys.argv[2], sys.argv[3:]))
+        except ConfigError as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
     if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("shell", "sh", "json", "worktree-setup"):
         print("usage: workflow_config.py shell|sh|json|worktree-setup [folder] | docs [--write]", file=sys.stderr)
         return 2

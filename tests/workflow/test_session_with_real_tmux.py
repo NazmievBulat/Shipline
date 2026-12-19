@@ -312,6 +312,10 @@ def test_a_real_session_that_prints_no_link_is_stopped(real_tmux: Workflow) -> N
     assert real_tmux.run("list").stdout == ""
 
 
+# A page of the tick's snapshot of the open pull requests (`tick_snapshot.py`).
+_SNAPSHOT_PAGE = "gh api graphql -f query=fragment pr on PullRequest"
+
+
 def test_a_worker_started_by_a_tick_does_not_keep_the_lock_of_the_tick(
     real_tmux: Workflow,
 ) -> None:
@@ -319,14 +323,14 @@ def test_a_worker_started_by_a_tick_does_not_keep_the_lock_of_the_tick(
     real_tmux.add_pull_request(7)
 
     first = real_tmux.run_script("tick")
-    asked_by_the_first = len(real_tmux.calls("gh pr list"))
+    asked_by_the_first = len(real_tmux.calls(_SNAPSHOT_PAGE))
     second = real_tmux.run_script("tick")
 
     assert first.returncode == 0, first.stderr
     assert real_tmux.run("list").stdout.startswith("ticket-7  busy  ")
     assert second.returncode == 0, second.stderr
     assert "still running" not in second.stdout
-    assert len(real_tmux.calls("gh pr list")) == asked_by_the_first + 1
+    assert len(real_tmux.calls(_SNAPSHOT_PAGE)) == asked_by_the_first + 1
 
 
 def test_a_tick_reads_audit_finished_from_a_real_screen_and_stops_the_audit(

@@ -12,7 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from workflow_harness import HANGING_CALL, SESSION_LINK, Workflow
+from workflow_harness import HANGING_CALL, SESSION_LINK, Workflow, neighbour
 
 _TOKEN = "tokenOfTheApplication"
 _USER = "keyOfTheOwner"
@@ -1795,3 +1795,35 @@ def test_stop_saves_its_message_and_prompt_discards_it(session: Workflow) -> Non
     assert saved.stat().st_mode & 0o077 == 0
     session.notify(_PROMPT)
     assert not saved.exists()
+
+
+def test_one_hook_marks_and_logs_only_for_the_repository_of_its_session(
+    session: Workflow, programs_folder: Path
+) -> None:
+    """The hooks are one set on the machine; the session's own `SHIPLINE_REPO` says whose it is."""
+    other = neighbour(session, session.root / "other", programs_folder)
+    session.prefixed()
+    other.prefixed("otherapp")
+    other.add_worktree(7)
+    other.set_draft(7, draft=True)
+    other.notes(7).mkdir(parents=True)
+    other.fake("curl", "#!/bin/bash\nexit 7\n")
+
+    done = subprocess.run(
+        ["bash", str(session.script.parent / "notify")],
+        cwd=other.worktree(7),
+        env={**other.env, "WORKFLOW_SESSION": "ticket-7", "SHIPLINE_REPO": str(other.repo)},
+        input=json.dumps(_stop()),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert (other.notes(7) / "ticket-7.idle").exists()
+    assert not _idle(session).exists()
+    logs = session.missed_pushes.parent
+    assert "ticket-7 needs you" in (logs / "otherapp" / "missed-pushes.log").read_text()
+    assert not session.missed_pushes.exists()
+    assert not (logs / "exampleapp").exists()

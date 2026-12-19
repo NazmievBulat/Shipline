@@ -518,6 +518,55 @@ def test_a_sample_reads_proc_the_control_groups_and_the_sessions(workflow: Workf
     assert not [call for call in workflow.calls("gh ")]
 
 
+def test_a_prefixed_installation_samples_only_its_own_sessions_and_tick_into_its_folder(
+    workflow: Workflow,
+) -> None:
+    _proc(workflow)
+    workflow.prefixed()
+    workflow.add_worktree(7)
+    app = workflow.cgroup_root / "user.slice/user@1000.service/app.slice"
+    for scope, used in (
+        ("workflow-exampleapp-ticket-7-4242.scope", 5000),
+        # Another repository's sessions and tick on the same machine.
+        ("workflow-otherapp-ticket-7-4343.scope", 9000),
+        ("workflow-ticket-8-4444.scope", 8000),
+        ("shipline-tick-example-org-other-app.service", 600),
+        ("shipline-tick-example-org-example-app.service", 777),
+    ):
+        (app / scope).mkdir(parents=True)
+        (app / scope / "cpu.stat").write_text(f"usage_usec {used}\n")
+
+    done = workflow.run_script("workflow-metrics", "--sample", "--sessions", "unread", env=AT)
+
+    assert done.returncode == 0, done.stderr
+    folder = workflow.root / "home" / ".local" / "state" / "workflow"
+    assert not (folder / "machine.jsonl").exists()
+    [sample] = [json.loads(line) for line in (folder / "exampleapp" / "machine.jsonl").open()]
+    assert sample["groups"] == {"ticket-7": 5000, "workflow-tick": 777}
+
+
+@pytest.mark.parametrize("prefix", ["", "otherapp"])
+def test_an_installation_without_a_prefix_leaves_out_prefixed_sessions_of_others(
+    workflow: Workflow, prefix: str
+) -> None:
+    _proc(workflow)
+    app = workflow.cgroup_root / "user.slice/user@1000.service/app.slice"
+    for scope, used in (
+        ("workflow-ticket-7-4242.scope", 5000),
+        (f"workflow-{prefix or 'exampleapp'}-ticket-9-4343.scope", 9000),
+        ("workflow-tick.service", 777),
+    ):
+        (app / scope).mkdir(parents=True)
+        (app / scope / "cpu.stat").write_text(f"usage_usec {used}\n")
+
+    done = workflow.run_script("workflow-metrics", "--sample", "--sessions", "unread", env=AT)
+
+    assert done.returncode == 0, done.stderr
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "machine.jsonl"
+    [sample] = [json.loads(line) for line in machine.open()]
+    assert sample["groups"] == {"ticket-7": 5000, "workflow-tick": 777}
+
+
 def test_a_sample_reads_the_runner_pool_s_services_and_containers_by_its_prefix(
     workflow: Workflow,
 ) -> None:
@@ -746,6 +795,8 @@ def _github_beside_the_tick(workflow: Workflow) -> None:
     workflow.fake(
         "gh",
         '#!/bin/bash\ncase "$*" in\n'
+        # The tick's snapshot of the open pull requests (`tick_snapshot.py`) is the tick's own.
+        '  "api graphql -f query=fragment pr on PullRequest{"*) ;;\n'
         '  "api graphql "* | *actions/runs*) exec "$(dirname "$0")/gh-metrics" "$@" ;;\n'
         'esac\nexec "$(dirname "$0")/gh-tick" "$@"\n',
     )
@@ -821,7 +872,11 @@ def test_the_tick_leaves_the_daily_run_alone_when_it_is_switched_off(workflow: W
 
     assert done.returncode == 0, done.stderr
     assert not (workflow.repo / ".local" / "analyses").exists()
-    assert not [call for call in workflow.calls("gh ") if "graphql" in call]
+    # The metrics' questions; the tick's snapshot asks in GraphQL too.
+    snapshot = "gh api graphql -f query=fragment pr on PullRequest{"
+    assert not [
+        call for call in workflow.calls("gh ") if "graphql" in call and not call.startswith(snapshot)
+    ]
 
 
 def test_the_daily_run_leaves_the_tick_lock_free_while_it_runs(workflow: Workflow) -> None:
@@ -1192,3 +1247,14 @@ def test_distinct_test_ids_do_not_collide_when_escaped(workflow: Workflow) -> No
         {"run": 104, "attempt": 1, "job": 1041},
         {"run": 106, "attempt": 1, "job": 1061},
     ]
+
+
+def test_a_configuration_that_cannot_be_read_does_not_stop_the_module_loading(
+    workflow: Workflow,
+) -> None:
+    """The flow page's server imports it and needs no configuration."""
+    record = workflow.repo / ".local" / "workflow" / "session-prefix"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("Not A Prefix\n")
+
+    assert _helper(workflow, "print(m.STATE.name)") == "workflow"

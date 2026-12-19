@@ -19,6 +19,8 @@ from workflow_harness import LAUNCHER, Workflow
 
 BEFORE = Path(__file__).resolve().parent / "break_4_before"
 EVENTS = ("Stop", "UserPromptSubmit", "Notification", "PreToolUse")
+# The units Shipline writes for the repository, named after it on GitHub.
+UNIT = "shipline-tick-example-org-example-app"
 
 
 def _install_beside(workflow: Workflow) -> Path:
@@ -116,9 +118,7 @@ def test_the_switch_replaces_each_old_hook_and_keeps_the_owner_s(switched: Workf
     done = switched.shipline("install-hooks")
 
     assert done.returncode == 0, done.stderr
-    new = (
-        f"bash {switched.home}/bin/shipline --repo {switched.repo} notify 2>/dev/null || true"
-    )
+    new = f"bash {switched.home}/bin/shipline notify 2>/dev/null || true"
     assert _hooks(switched) == {
         "Stop": ["true # mine", new],
         **{event: [new] for event in EVENTS[1:]},
@@ -268,10 +268,10 @@ def test_going_back_without_a_timer_before_switches_shipline_s_off(switched: Wor
     back = switched.shipline("uninstall")
 
     assert back.returncode == 0, back.stderr
-    assert not (units / "workflow-tick.service").exists()
-    assert not (units / "workflow-tick.timer").exists()
+    assert not (units / f"{UNIT}.service").exists()
+    assert not (units / f"{UNIT}.timer").exists()
     assert switched.calls("systemctl")[-2:] == [
-        "systemctl --user disable --now workflow-tick.timer",
+        f"systemctl --user disable --now {UNIT}.timer",
         "systemctl --user daemon-reload",
     ]
 
@@ -283,8 +283,9 @@ def test_going_back_with_the_old_timer_installer_is_one_step(switched: Workflow)
 
     assert switched.shipline("install-timer").returncode == 0
     assert f'ExecStart="{switched.home}/bin/shipline" tick' in (
-        units / "workflow-tick.service"
+        units / f"{UNIT}.service"
     ).read_text().splitlines()
+    assert not (units / "workflow-tick.service").exists()
     back = _old(switched, "install-timer")
 
     assert back.returncode == 0, back.stderr
@@ -294,7 +295,7 @@ def test_going_back_with_the_old_timer_installer_is_one_step(switched: Workflow)
 def _unit(workflow: Workflow) -> tuple[Path, dict[str, str], list[str]]:
     """The folder, environment and command systemd runs the tick's service with."""
     service = (
-        Path(workflow.env["HOME"]) / ".config" / "systemd" / "user" / "workflow-tick.service"
+        Path(workflow.env["HOME"]) / ".config" / "systemd" / "user" / f"{UNIT}.service"
     ).read_text()
     folder = Path(re.search(r"^WorkingDirectory=(.*)$", service, re.M)[1].replace("%%", "%"))
     env = {"HOME": workflow.env["HOME"]}
@@ -532,7 +533,7 @@ def test_the_files_the_installers_write_are_not_open_to_others(switched: Workflo
     home = Path(switched.env["HOME"])
     for path in (
         home / ".claude" / "settings.json",
-        home / ".config" / "systemd" / "user" / "workflow-tick.service",
+        home / ".config" / "systemd" / "user" / f"{UNIT}.service",
     ):
         assert path.stat().st_mode & 0o022 == 0, path
     link = home / ".local" / "bin" / "shipline"

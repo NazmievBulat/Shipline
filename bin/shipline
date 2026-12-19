@@ -28,6 +28,7 @@ COMMANDS=(
   install-flow-page-timer
   install-hooks
   install-timer
+  load-trial
   main-status
   merge-train-metrics
   merge-when-current

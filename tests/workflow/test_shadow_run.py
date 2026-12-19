@@ -40,7 +40,15 @@ _LIMIT = (
 # down; the test then finds none.
 _READS_ONLY_GH = """#!/bin/bash
 reads='^(pr (list|view|diff|checks)|label list|run (list|view)|repo view) '
-if [[ ! "$1 $2 " =~ $reads ]]; then
+# A GraphQL query that is no mutation only reads, as `github_budget.writes` has it.
+query=""
+if [[ "$1 $2" == "api graphql" ]]; then
+  query=read
+  for word in "$@"; do
+    [[ $word != *mutation* && $word != *=@* && $word != --input* ]] || query=""
+  done
+fi
+if [[ ! "$1 $2 " =~ $reads && -z $query ]]; then
   method=GET
   for word in "$@"; do
     case $word in -X | --method) next=1; continue ;; esac
@@ -688,7 +696,8 @@ def test_a_shadow_tick_stops_at_its_bound_while_the_real_tick_runs_on_time(
     workflow.fake(
         "gh",
         "#!/bin/bash\n"
-        '[[ -z ${SHIPLINE_SHADOW:-} || "$1 $2" != "pr list" ]] || /bin/sleep 60\n'
+        '[[ -z ${SHIPLINE_SHADOW:-} || $4 != "query=fragment pr on PullRequest{"* ]] ||'
+        ' /bin/sleep 60\n'
         f'exec "{workflow.bin}/gh.reads" "$@"\n',
     )
     env = {**workflow.env, **_CLOCK, "WORKFLOW_SHADOW_SECONDS": "2"}

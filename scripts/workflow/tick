@@ -56,10 +56,12 @@
 #      still quiet that long after; one whose question was answered is woken at once
 #      (`cloud_workers.py wake`).
 #   9. After the starts of step 6, the next draft without the label gets it when one may start
-#      (`ticket_starts.py`: by priority, then the older ticket, when its files overlap no running
-#      ticket's, it shares no hot path with a running ticket or a merge train member, nothing
-#      in `start-plan` holds it back, the machine has had room for 10 minutes and nothing
-#      started for 5), at most one a tick. The next tick starts its worker.
+#      (`ticket_starts.py`: by priority, then the older ticket, within the per-file and hot-path
+#      limits, which blockers bypass). The `start-plan` and the `After #N` lines of its description
+#      still apply. A start on the machine needs 10 minutes of room and 5 minutes since the last
+#      start, at most one a tick. A cloud start needs room in the cloud and in the usage window,
+#      up to `cloud_starts_per_tick` (6).
+#      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
 #      run, detached: the report goes to .local/analyses/metrics-<date>.md and its findings to
@@ -272,6 +274,11 @@ if [[ -z $SHIPLINE_REPOSITORY ]]; then
 fi
 # priority.jq reads the label names from it.
 export SHIPLINE_CONFIG_JSON
+# What begins the names this installation's sessions run under on the machine (`session`).
+SESSION_TAG=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}
+# The wake log and the metrics log: an installation whose sessions carry a prefix keeps them in a
+# folder of that name, so each repository's lines stay its own (`wake`).
+WORKFLOW_LOGS=$HOME/.local/state/workflow${SHIPLINE_SESSION_PREFIX:+/$SHIPLINE_SESSION_PREFIX}
 # The repository's main checkout (`SHIPLINE_REPO`, else the one of the current folder), never
 # the checkout these scripts are in.
 main=$SHIPLINE_REPO
@@ -408,7 +415,7 @@ keep() {
 }
 # The tick's line of the wake log; a shadow tick's goes to its own log.
 wake_log() {
-  local log=$HOME/.local/state/workflow/wake.log
+  local log=$WORKFLOW_LOGS/wake.log
   if ((shadow)); then
     shadow_note "$*"
     return
@@ -461,7 +468,7 @@ shadow_started=" "
 shadow_alive() {
   [[ $shadow_stopped != *" $1 "* ]] || return 1
   [[ $shadow_started != *" $1 "* ]] || return 0
-  tmux -L "$1" has-session -t "=$1" 2>/dev/null 9>&-
+  tmux -L "$SESSION_TAG$1" has-session -t "=$SESSION_TAG$1" 2>/dev/null 9>&-
 }
 
 # A start of a shadow tick, logged when `session start` would make it: none while a session of
@@ -593,9 +600,9 @@ session() {
 # needs no note; a missing state folder must not be made again by these passes.
 session_current() {
   [[ -d $main/$SHIPLINE_STATE_FOLDER ]] || return 1
-  tmux -L "$1" has-session -t "=$1" 2>/dev/null 9>&- || {
+  tmux -L "$SESSION_TAG$1" has-session -t "=$SESSION_TAG$1" 2>/dev/null 9>&- || {
     [[ $1 =~ ^(ticket|review)- ]] &&
-      tmux -L "codex-${1##*-}" has-session -t "=codex-${1##*-}" 2>/dev/null 9>&-
+      tmux -L "${SESSION_TAG}codex-${1##*-}" has-session -t "=${SESSION_TAG}codex-${1##*-}" 2>/dev/null 9>&-
   }
 }
 
@@ -650,7 +657,7 @@ said_finished() {
     # Older workers may have no recorded turn. Only bridges get this tolerance.
     pattern="^[[:space:]]*(●|[*-])?[[:space:]]*(Codex says:[[:space:]]*)?(\"|“|')?[*_]*WORDS[.!]?[*_]*(\"|”|')?[[:space:]]*$"
   fi
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   said=$(strip_screen_borders <<<"$screen" | LC_ALL=C grep -niE "${pattern/WORDS/$words}") || return 1
   said=${said##*$'\n'}
   after=$(LC_ALL=C sed -n "$((${said%%:*} + 1)),\$p" <<<"$screen" |
@@ -663,7 +670,7 @@ said_finished() {
 # to type back ('write "merge it"', "write 1 or 2"); a wait that only names the owner is not.
 asks_owner() {
   local screen message top
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 0
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 0
   top=$(LC_ALL=C awk '/^─/ { above = last; last = NR } END { print above + 0 }' <<<"$screen")
   if ((top == 0)) && [[ ${2:-} == after-reset ]]; then
     # Resend also supports legacy limit prompts with zero or one rule. The last
@@ -739,7 +746,7 @@ usage_allows_start() {
 # another start's lock, a fetch that failed). A start that failed otherwise is not tried again
 # that day; a session it left is noted for the wake as an analysis without its report.
 start_daily_analyst() {
-  local day name=day days=1 why last=0 failed_mark at due=0
+  local day name=day days=1 why last=0 other="" failed_mark at due=0
   [[ $ANALYST_DAILY_AT =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 0
   if ! ((10#$(date -u -d "@$NOW" +%H%M) >= 10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})); then
     # A shadow tick notes the start that comes due before the next one (`shadow_due`).
@@ -761,6 +768,10 @@ start_daily_analyst() {
   [[ ! -r $main/$SHIPLINE_STATE_FOLDER/last-start ]] ||
     read -r last _ <"$main/$SHIPLINE_STATE_FOLDER/last-start" || true
   [[ $last =~ ^[0-9]+$ ]] || last=0
+  # A start of another installation on this machine holds this one as well (`session`).
+  [[ ! -r $HOME/.local/state/workflow/last-start ]] ||
+    read -r other _ <"$HOME/.local/state/workflow/last-start" || true
+  [[ ! ${other:-} =~ ^[0-9]+$ ]] || ((other <= last)) || last=$other
   if ((due)); then
     # As the tick at the start time will find it: held by a start in the 5 minutes before, by
     # the usage window, or started.
@@ -1058,7 +1069,7 @@ question_duties() {
 # elapsed time printed elsewhere ("Running… (3m 2s)").
 screen_sum() {
   local screen top sum
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   top=$(LC_ALL=C awk '/^─/ { above = last; last = NR }
     END { print above ? above : (last ? last : NR + 1) }' <<<"$screen")
   sum=$(LC_ALL=C sed -n "1,$((top - 1))p" <<<"$screen" |
@@ -1145,7 +1156,7 @@ if [[ -z $program && -r $main/$SHIPLINE_STATE_FOLDER/worker-program ]]; then
   read -r program <"$main/$SHIPLINE_STATE_FOLDER/worker-program"
 fi
 program=${program:-claude}
-[[ $program =~ ^(claude|codex|cloud)$ ]] || { echo "invalid worker program: $program" >&2; exit 1; }
+[[ $program =~ ^(claude|codex|cloud|auto)$ ]] || { echo "invalid worker program: $program" >&2; exit 1; }
 listed=-
 running=$(session list) || { tick_failed; listed=unread; }
 # From the sessions just listed: the sample asks GitHub nothing and lists nothing again.
@@ -1192,10 +1203,10 @@ budget_ready || paused
 if ((shadow == 0)) && [[ $METRICS_DAILY_AT =~ ^([0-9]{2}):([0-9]{2})$ ]] &&
     ((10#$(date -u -d "@$NOW" +%H%M) >= 10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})) &&
     [[ ! -e $main/.local/analyses/metrics-$(date -u -d "@$NOW" +%F).md ]]; then
-  if mkdir -p "$HOME/.local/state/workflow"; then
+  if mkdir -p "$WORKFLOW_LOGS"; then
     env -u WORKFLOW_TRAIN_TICK -u WORKFLOW_SESSION_SNAPSHOT -u WORKFLOW_DEFER_START -u WORKFLOW_STEP_ERROR \
       WORKFLOW_NOW="$NOW" setsid bash "$here/workflow-metrics" --daily </dev/null \
-      >>"$HOME/.local/state/workflow/metrics.log" 2>&1 6>&- 7>&- 9>&- &
+      >>"$WORKFLOW_LOGS/metrics.log" 2>&1 6>&- 7>&- 9>&- &
   else
     tick_failed
   fi
@@ -1307,7 +1318,7 @@ while read -r name state _; do
   # A Codex worker whose bridge ended is listed idle, and nobody would read its end or relay
   # its question. Its bridge is started again; it shows Codex's last turn.
   if [[ $name =~ ^(ticket|review)- && -e $main/.claude/worktrees/ticket-${name#*-}/$SHIPLINE_STATE_FOLDER/$name.codex ]] &&
-      ! tmux -L "$name" has-session -t "=$name" 2>/dev/null 9>&- &&
+      ! tmux -L "$SESSION_TAG$name" has-session -t "=$SESSION_TAG$name" 2>/dev/null 9>&- &&
       { { [[ $name == ticket-* ]] && grep -qE "^${name#ticket-} true " <<<"$pulls"; } || ! said_finished "$name"; }; then
     session bridge "$name" || tick_failed
     continue
@@ -1590,7 +1601,7 @@ quiet() {
 # already rang the phone: the session is waiting for him, not stuck.
 asks_permission() {
   local screen
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   LC_ALL=C grep -qE '^[[:space:]│]*Do you want to [^?]*\?' <<<"$screen"
 }
 
@@ -1599,7 +1610,7 @@ asks_permission() {
 # words of the session.
 last_line() {
   local screen top bottom framed rules
-  screen=$(tmux -L "$1" capture-pane -p -t "=$1:" 2>/dev/null 9>&-) || return 1
+  screen=$(tmux -L "$SESSION_TAG$1" capture-pane -p -t "=$SESSION_TAG$1:" 2>/dev/null 9>&-) || return 1
   read -r top bottom framed rules < <(input_box_bounds <<<"$screen") || return 1
   if ((top == 0)); then
     top=$(LC_ALL=C awk -v rule="$SCREEN_INPUT_RULE" '$0 ~ rule { above = last; last = NR }
@@ -1934,6 +1945,27 @@ done <<<"$running"
 # A shadow tick wakes none: the wake is sent and noted by `cloud_workers.py` itself.
 ((shadow)) || python3 -B "$here/cloud_workers.py" wake "$main" "$snapshot" 9>&- || tick_failed
 
+# The room in the cloud, from this installation's own records and pull requests: when each
+# session showed life, the rounds of cloud reviewers and the ceiling. A cloud reviewer's ended
+# round is handed off here. Under `auto` a launch waiting in the cloud's queue, or a stalled
+# session, moves to the machine, whose start comes below. A move edits the description, as
+# `decide program` does, so it runs under the lock of `decide`; held too long, it waits a tick.
+if ((shadow == 0)); then
+  exec 5>"$common/shipline-decide.lock"
+  if flock --timeout 60 5; then
+    python3 -B "$here/cloud_workers.py" watch "$main" "$snapshot" "$program" 5>&- 9>&- ||
+      tick_failed
+  else
+    echo "decide holds its lock; the cloud's room is looked at again next tick" >&2
+  fi
+  exec 5>&-
+  # A cloud reviewer's passed round goes to the merge line from a local worktree, which may take
+  # minutes: outside the lock of `decide`, as the panel is. Without a cloud record there is none.
+  if compgen -G "$main/$SHIPLINE_STATE_FOLDER/cloud-[0-9]*" >/dev/null; then
+    python3 -B "$here/cloud_workers.py" handoffs "$main" "$snapshot" 9>&- || tick_failed
+  fi
+fi
+
 # A question to the owner marked `Owner only: no` gets its recommended reply once it has waited,
 # from the notes the stop hook wrote (`notify`): the time it was asked and the reply. Once for
 # the same words: asked again after the answer, the question waits for the owner. His own reply
@@ -2021,14 +2053,14 @@ recorded_program() {
     return 0
   fi
   if { text=$(<"$record"); } 2>/dev/null &&
-      [[ $text =~ ^[[:space:]]*(cloud|claude|codex)[[:space:]]*$ ]]; then
+      [[ $text =~ ^[[:space:]]*(cloud|claude|codex|auto)[[:space:]]*$ ]]; then
     recorded=${BASH_REMATCH[1]}
     ((shadow)) || rm -f "$record.noted"
     return 0
   fi
   sum=$(cksum <"$record" 2>/dev/null) && sum=${sum%% *} || sum=unreadable
   [[ ! -r $record.noted || $(<"$record.noted") != "$sum" ]] || return 0
-  line="worker-program-$1 names no worker program (cloud, claude or codex); read as no record"
+  line="worker-program-$1 names no worker program (auto, cloud, claude or codex); read as no record"
   if note_for_wake "worker-program-$1-$sum" "$line"; then
     keep "$record.noted" "$sum" || tick_failed
     wake_log "$line" || tick_failed
@@ -2049,6 +2081,7 @@ cloud_candidate() {
     [[ $recorded == cloud ]]
     return
   fi
+  [[ $program != auto ]] || return 1
   [[ ( $program == cloud && ! -e $notes/codex-built-$1 ) || -e $notes/cloud-built-$1 ]]
 }
 
@@ -2063,7 +2096,82 @@ codex_candidate() {
     [[ $recorded == codex ]]
     return
   fi
+  [[ $program != auto ]] || return 1
   [[ $program == codex || -e $notes/codex-built-$1 ]]
+}
+
+# Whether the worker program `auto` routes the ticket's next session: by the program recorded
+# for it, else by the default. A reservation keeps a ticket in the cloud whatever the program;
+# a launch refused before Claude ran is no session, and is routed again.
+auto_candidate() {
+  [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 ]] ||
+    python3 -B "$here/cloud_workers.py" retryable "$main" "$1" 9>&- || return 1
+  recorded_program "$1"
+  [[ ${recorded:-$program} == auto ]]
+}
+
+# Before a start on the machine under `auto`: the refused launch's record of ticket N goes, so
+# the local session is not held back by it.
+release_refused() {
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$1 ]] || return 0
+  ((shadow == 0)) || return 0
+  python3 -B "$here/cloud_workers.py" release "$main" "$1" 9>&-
+}
+
+# The program that built ticket N's last round, by the newest of its markers: claude (local or in
+# the cloud), codex, or - before any.
+builder_of() {
+  local notes=$main/$SHIPLINE_STATE_FOLDER marker newest="" builder=-
+  for marker in codex-built claude-built cloud-built; do
+    [[ -e $notes/$marker-$1 ]] || continue
+    if [[ -z $newest || $notes/$marker-$1 -nt $newest ]]; then
+      newest=$notes/$marker-$1
+      builder=${marker%-built}
+    fi
+  done
+  [[ $builder != cloud ]] || builder=claude
+  echo "$builder"
+}
+
+# A draft the pick sent to the cloud (`cloud-pick-N`) whose start would go to the machine after
+# all, the cloud having filled or its screen check having changed since: it starts only as the
+# pick's own start on the machine would, by the machine's pacing, and so at most one a tick.
+# Under `auto` (a second word) the route has judged the usage already.
+paced_if_picked() {
+  local reason
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || return 0
+  reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" ${2:+"$2"} 9>&-) && return 0
+  echo "$1 waits: ${reason:-the machine could not be looked at}"
+  return 1
+}
+
+# Where `auto` starts ticket N's session, in `route`: cloud, codex, claude (local) or wait
+# (`cloud_workers.py route`), by both allowances and the ticket's last builder. Its kind is
+# worker or review; `eligible` is 1 for a worker with no screen work.
+auto_route() {
+  local number=$1 kind=$2
+  read_switch
+  eligible=0
+  if [[ $kind == worker ]] && node "$here/codex-eligible.mjs" "$number" 9>&-; then
+    eligible=1
+  fi
+  route=$(python3 -B "$here/cloud_workers.py" route "$main" "$snapshot" "$number" "$kind" \
+    "$eligible" "$codex_running" "$claude_tight" "$codex_tight" "$(builder_of "$number")" 9>&-)
+}
+
+# Why ticket N waits under `auto` when its route says wait.
+auto_wait() {
+  if ((claude_tight && codex_tight)); then
+    echo "$1 waits: Claude and Codex are both tight"
+  elif ((claude_tight && ! eligible)); then
+    echo "$1 waits for Claude: its usage is tight"
+  elif ((claude_tight)) || [[ $(builder_of "$1") == codex ]] ||
+      python3 -B "$here/cloud_workers.py" moved "$main" "$1" true 9>&- 8>&-; then
+    # Codex alone may take it: Claude is tight, or Codex built its last round.
+    echo "$1 waits: no room for Codex on the machine"
+  else
+    echo "$1 waits: no room for Codex on the machine nor in the cloud"
+  fi
 }
 
 # The starts, the program each worker gets and its launch, and the next ticket's label, go under
@@ -2099,10 +2207,44 @@ else
   unfinished=""
 fi
 
+# Under `auto`, the default or a ticket's recorded program, both allowances are read once a tick
+# (`usage_switch.py`), before the first start `auto` routes: a program that is tight gets no new
+# work while the other has room, and with both tight nothing new starts. A switch is named in the
+# wake once, when it begins and when it ends. If the switch cannot be read, both count as tight.
+# A tick that routes nothing under `auto` keeps no allowance.
+claude_tight=0
+codex_tight=0
+switch_read=0
+read_switch() {
+  ((switch_read == 0)) || return 0
+  switch_read=1
+  if ! switch=$(python3 -B "$here/usage_switch.py" state "$main" </dev/null 9>&- 8>&-); then
+    echo "cannot read the usage switch; starts under auto wait for the next tick" >&2
+    switch="claude=tight codex=tight"
+    tick_failed
+  fi
+  [[ $switch != *claude=tight* ]] || claude_tight=1
+  [[ $switch != *codex=tight* ]] || codex_tight=1
+}
+((starts_go == 0)) || [[ $program != auto ]] || read_switch
+
 # A start that waits for memory (75) holds later local starts. Cloud starts use no
 # local worker memory, so they can still go ahead; nothing else is asked about.
 started=0
 local_starts_held=0
+# The Codex workers that run, for `auto`, which keeps them within `codex_workers`.
+codex_running=0
+while read -r name _; do
+  [[ $name =~ ^ticket-([0-9]+)$ &&
+     -e $main/.claude/worktrees/$name/$SHIPLINE_STATE_FOLDER/$name.codex ]] || continue
+  codex_running=$((codex_running + 1))
+done <<<"$running"
+# Under `auto` the ready pull requests come first: a review takes a free cloud place before a
+# new build does. Each kind keeps the order of the merge train.
+start_order=$pulls
+if [[ $program == auto ]]; then
+  start_order=$(awk '$2 == "false"' <<<"$pulls"; awk '$2 != "false"' <<<"$pulls")
+fi
 while read -r number draft base; do
   ((started != 75)) || local_starts_held=1
   [[ $number =~ ^[0-9]+$ ]] || continue
@@ -2111,13 +2253,24 @@ while read -r number draft base; do
     if ((shadow == 0)) && [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
       git_step python3 -B "$here/merge_driver.py" --wait-hand-back "$number" 9>&- || tick_failed
     fi
-    [[ $draft == true ]] && cloud_candidate "$number" || continue
+    # Under `auto` the route below says whether the start is local.
+    { [[ $draft == true ]] && cloud_candidate "$number"; } || auto_candidate "$number" || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    [[ $draft == true ]] && python3 -B "$here/cloud_workers.py" retryable "$main" "$number" || continue
+    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+      python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/merge-review-$number ]]; then
     ((local_starts_held == 0)) || continue
+    # A hand-back's reviewer is local Claude: under `auto` it waits while Claude is tight.
+    if auto_candidate "$number"; then
+      read_switch
+      eligible=0
+      if ((claude_tight)); then
+        auto_wait "$number"
+        continue
+      fi
+    fi
     # A hand-back's fresh reviewer, at its pull request's place in the order.
     if ((shadow)); then
       shadow_hand_back "$number"
@@ -2141,9 +2294,43 @@ while read -r number draft base; do
   fi
   grep -qxF "$number $draft $base" <<<"$now" || continue
   if [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]]; then
-    [[ $draft == true ]] && python3 -B "$here/cloud_workers.py" retryable "$main" "$number" || continue
+    { [[ $draft == true ]] || auto_candidate "$number"; } &&
+      python3 -B "$here/cloud_workers.py" retryable "$main" "$number" 9>&- || continue
   fi
-  if [[ $draft == true ]]; then
+  if [[ $draft == true ]] && auto_candidate "$number"; then
+    # No screen work: Codex while fewer than `codex_workers` run, else the cloud while it has
+    # room. Screen work: the cloud while it has room, else local Claude. A ticket moved from the
+    # cloud goes to the machine. Codex and local Claude keep their memory and load limits. A
+    # tight program gets no new work, and a fix round keeps its builder's program unless it is
+    # tight; the usage switch has judged Claude's usage for the cloud too.
+    auto_route "$number" worker || { tick_failed; continue; }
+    case $route in
+      cloud)
+        session start worker "$number" medium cloud
+        ;;
+      codex)
+        ((local_starts_held == 0)) || continue
+        paced_if_picked "$number" auto || continue
+        release_refused "$number" || { tick_failed; continue; }
+        session start worker "$number" medium codex
+        ;;
+      claude)
+        ((local_starts_held == 0)) || continue
+        paced_if_picked "$number" auto || continue
+        release_refused "$number" || { tick_failed; continue; }
+        session start worker "$number"
+        ;;
+      *)
+        auto_wait "$number"
+        continue
+        ;;
+    esac
+    started=$?
+    ((started == 0)) || tick_failed
+    ((started != 0)) || [[ $route != codex ]] || codex_running=$((codex_running + 1))
+    # Started: the pick's mark of a cloud start has done its work.
+    ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
+  elif [[ $draft == true ]]; then
     # A reservation, a recorded program or a fix-round marker holds even after the default
     # changes. Both alternative programs share the conservative screen routing.
     if cloud_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
@@ -2151,16 +2338,31 @@ while read -r number draft base; do
       session start worker "$number" medium cloud
     elif codex_candidate "$number" && node "$here/codex-eligible.mjs" "$number" 9>&-; then
       ((local_starts_held == 0)) || continue
+      paced_if_picked "$number" || continue
       session start worker "$number" medium codex
     else
       [[ ! -e $main/$SHIPLINE_STATE_FOLDER/cloud-$number ]] || continue
       ((local_starts_held == 0)) || continue
+      paced_if_picked "$number" || continue
       session start worker "$number"
     fi
     started=$?
     ((started == 0)) || tick_failed
+    ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
-    ((local_starts_held == 0)) || continue
+    # Under `auto` an independent review starts in the cloud while it has room, else locally.
+    reviewer=""
+    # A review waits while Claude is tight.
+    if auto_candidate "$number"; then
+      auto_route "$number" review || { tick_failed; continue; }
+      if [[ $route == wait ]]; then
+        auto_wait "$number"
+        continue
+      fi
+      [[ $route != cloud ]] || reviewer=cloud
+    fi
+    [[ $reviewer == cloud ]] || ((local_starts_held == 0)) || continue
+    [[ $reviewer == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     head=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
     # The labelled listing asked again above can still show a pull request open after the gate
@@ -2191,23 +2393,39 @@ while read -r number draft base; do
     if ((shadow)); then
       python3 -B "$here/reviewer_start.py" --shadow "$main/$SHIPLINE_STATE_FOLDER" "$number" \
         "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" 9>&- &&
-        shadow_start review "$number"
+        shadow_start review "$number" "$reviewer"
     else
-      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" 9>&-
+      git_step python3 -B "$here/reviewer_start.py" "$main/$SHIPLINE_STATE_FOLDER" "$number" "${head##* }" "$((round + 1))" "$sent_back" "${branch% *}" $reviewer 9>&-
     fi
     started=$?
     ((started == 0 || started == 2)) || tick_failed
   fi
-done <<<"$pulls"
+done <<<"$start_order"
+
+# Only `auto` lists the allowances in `session list`: the default, or a ticket's record. Under
+# another program, with no ticket recorded `auto`, the switch rests: kept with its mode, so the
+# wake is not told it again when `auto` comes back, and its end is told then if it ended.
+if ((shadow == 0 && switch_read == 0)) && [[ $program != auto ]] &&
+    [[ -e $main/$SHIPLINE_STATE_FOLDER/usage-switch.json ]] &&
+    ! grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
+  python3 -B "$here/usage_switch.py" rest "$main" </dev/null 9>&- 8>&- || tick_failed
+fi
 
 if ((shadow == 0)); then
   python3 -B "$here/reviewer_start.py" --reconcile "$main/$SHIPLINE_STATE_FOLDER" 9>&- || tick_failed
 
-  # After this tick's own starts, which count as starts too: the next draft ticket gets the label
-  # when one may start, and the next tick starts its worker.
+  # After this tick's own starts, which count as starts too: the next draft tickets get the label
+  # when they may start, and the next tick starts their workers. The pick routes each as the
+  # starts above do, with the Codex workers that run now.
   if ((starts_go)); then
-    git_step python3 -B "$here/ticket_starts.py" pick "$main" "$snapshot" 9>&- ||
-      tick_failed
+    # The pick routes as this tick does: by this tick's reading of the switch, read now if a
+    # draft the pick may label goes by `auto`.
+    if [[ $program == auto ]] ||
+        grep -qsxE '[[:space:]]*auto[[:space:]]*' "$main/$SHIPLINE_STATE_FOLDER"/worker-program-[0-9]*; then
+      read_switch
+    fi
+    SHIPLINE_SWITCH=${switch:-} git_step python3 -B "$here/ticket_starts.py" pick "$main" \
+      "$snapshot" "$program" "$codex_running" 9>&- || tick_failed
   fi
 fi
 exec 8>&-

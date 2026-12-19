@@ -164,6 +164,28 @@ def test_an_out_of_order_start_is_refused(team: Workflow) -> None:
     assert _labelled(team) == ["8"]
 
 
+def test_a_delegated_start_can_share_below_the_limit(team: Workflow) -> None:
+    config = team.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "share_limit": 2}))
+    _ticket(team, 7, "src/app.py", labels=("workflow",))
+    _ticket(team, 8, "src/app.py")
+    _ticket(team, 9, "src/app.py")
+
+    started = _decide(team, "start", "8", "--after", "7")
+
+    assert started.returncode == 0, started.stderr
+    assert _labelled(team) == ["8"]
+    assert "file-sharing limits allow the start" in _records(team)[-1]["evidence"]
+    assert _plan(team) == ""
+
+    refused = _decide(team, "start", "9")
+    assert refused.returncode == 1
+    assert "shares src/app.py with 7, 8" in refused.stderr
+    held = _decide(team, "start", "9", "--after", "8")
+    assert held.returncode == 0, held.stderr
+    assert _records(team)[-1]["details"]["after"] == 8
+
+
 def test_a_ticket_without_a_priority_label_is_refused(team: Workflow) -> None:
     _ticket(team, 8, "docs/two", labels=())
 
@@ -365,6 +387,17 @@ def test_a_recorded_program_choice_routes_the_next_worker(team: Workflow) -> Non
     back = _decide(team, "program", "7", "claude")
     assert back.returncode == 0, back.stderr
     assert "Worker: Codex" not in (team.state / "body-7").read_text()
+
+
+def test_the_program_auto_is_recorded_for_the_next_worker(team: Workflow) -> None:
+    team.add_pull_request(7, labels=("workflow", "priority:+medium"))
+
+    done = _decide(team, "program", "7", "auto")
+
+    assert done.returncode == 0, done.stderr
+    assert (team.repo / ".local/workflow/worker-program-7").read_text().strip() == "auto"
+    assert "Worker: auto" in (team.state / "body-7").read_text().splitlines()
+    assert json.loads(done.stdout.strip().splitlines()[-1])["rule"] == "Cloud workers"
 
 
 def test_an_interrupted_decision_is_finished_once(team: Workflow) -> None:

@@ -201,3 +201,49 @@ def test_gate_push_wait_is_outside_timeout_and_hook_reuses_slot(
 def test_hook_wrapper_parses_on_system_python() -> None:
     # A project's own Python may differ from the host's python3 used by Git hooks.
     ast.parse(_SCRIPT.read_text(), feature_version=(3, 10))
+
+
+def test_pushes_of_two_repositories_on_the_machine_share_the_slots(tmp_path: Path) -> None:
+    """Each installation keeps its logs apart (its session prefix), never its push slots."""
+    processes: list[subprocess.Popen[str]] = []
+    holders = [("exampleapp", "a"), ("otherapp", "b")]
+    try:
+        for prefix, name in [*holders, ("exampleapp", "c")]:
+            folder = tmp_path / name
+            folder.mkdir()
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(_SCRIPT),
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; import time; "
+                    "Path('started').touch(); time.sleep(30)",
+                ],
+                cwd=folder,
+                env={
+                    **os.environ,
+                    "XDG_STATE_HOME": str(tmp_path / "state"),
+                    "SHIPLINE_REPO": str(folder),
+                    "SHIPLINE_SESSION_PREFIX": prefix,
+                },
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            processes.append(process)
+            if name != "c":
+                _wait(folder / "started")
+        assert processes[-1].stderr is not None
+        assert select.select([processes[-1].stderr], [], [], 5)[0]
+        assert processes[-1].stderr.readline().strip() == "waiting for a push slot: 0 ahead"
+        assert not (tmp_path / "c" / "started").exists()
+        os.killpg(processes[1].pid, signal.SIGKILL)
+        processes[1].wait(timeout=5)
+        _wait(tmp_path / "c" / "started")
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=5)

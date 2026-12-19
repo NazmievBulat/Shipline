@@ -99,17 +99,35 @@ jobs:
             # Projected test time 620.05s; 2480.18 measured worker-s.
             # tests/runner/test_build_images.py: 5.17s
             # tests/runner/test_rendering.py: 0.68s
+            # tests/workflow/test_break_123.py: not yet measured
+            # tests/workflow/test_break_126.py: not yet measured
+            # tests/workflow/test_break_129.py: not yet measured
+            # tests/workflow/test_break_133.py: not yet measured
+            # tests/workflow/test_break_135.py: not yet measured
+            # tests/workflow/test_break_135_round2.py: not yet measured
+            # tests/workflow/test_break_135_round3.py: not yet measured
             # tests/workflow/test_break_93.py: not yet measured
             # tests/workflow/test_decisions.py: 63.50s
             # tests/workflow/test_flow_page.py: 31.79s
+            # tests/workflow/test_load_trial.py: not yet measured
+            # tests/workflow/test_several_repositories.py: not yet measured
             # tests/workflow/test_tick_waits.py: 2358.78s
             # tests/workflow/test_tmp_slots.py: 20.26s
             files: >-
               tests/runner/test_build_images.py
               tests/runner/test_rendering.py
+              tests/workflow/test_break_123.py
+              tests/workflow/test_break_126.py
+              tests/workflow/test_break_129.py
+              tests/workflow/test_break_133.py
+              tests/workflow/test_break_135.py
+              tests/workflow/test_break_135_round2.py
+              tests/workflow/test_break_135_round3.py
               tests/workflow/test_break_93.py
               tests/workflow/test_decisions.py
               tests/workflow/test_flow_page.py
+              tests/workflow/test_load_trial.py
+              tests/workflow/test_several_repositories.py
               tests/workflow/test_tick_waits.py
               tests/workflow/test_tmp_slots.py
           - shard: 3
@@ -119,6 +137,9 @@ jobs:
             # tests/workflow/test_check_parts.py: 0.07s
             # tests/workflow/test_checks_finished.py: 1121.78s
             # tests/workflow/test_ci_minutes.py: 2.50s
+            # tests/workflow/test_cloud_room.py: not yet measured
+            # tests/workflow/test_cloud_room_breaker.py: not yet measured
+            # tests/workflow/test_cloud_start_pace.py: not yet measured
             # tests/workflow/test_conflict_review.py: 796.89s
             # tests/workflow/test_dependency_watch.py: 69.70s
             # tests/workflow/test_github_identity.py: 29.82s
@@ -127,6 +148,9 @@ jobs:
             # tests/workflow/test_merge_squash.py: 155.55s
             # tests/workflow/test_shadow_run.py: 382.29s
             # tests/workflow/test_tick_limit.py: 701.22s
+            # tests/workflow/test_usage_switch.py: not yet measured
+            # tests/workflow/test_usage_switch_breaker.py: not yet measured
+            # tests/workflow/test_usage_switch_breaker_r2.py: not yet measured
             # tests/workflow/test_weaker_tests.py: 1.05s
             # tests/workflow/test_workflow_commands.py: 308.23s
             files: >-
@@ -134,6 +158,9 @@ jobs:
               tests/workflow/test_check_parts.py
               tests/workflow/test_checks_finished.py
               tests/workflow/test_ci_minutes.py
+              tests/workflow/test_cloud_room.py
+              tests/workflow/test_cloud_room_breaker.py
+              tests/workflow/test_cloud_start_pace.py
               tests/workflow/test_conflict_review.py
               tests/workflow/test_dependency_watch.py
               tests/workflow/test_github_identity.py
@@ -142,6 +169,9 @@ jobs:
               tests/workflow/test_merge_squash.py
               tests/workflow/test_shadow_run.py
               tests/workflow/test_tick_limit.py
+              tests/workflow/test_usage_switch.py
+              tests/workflow/test_usage_switch_breaker.py
+              tests/workflow/test_usage_switch_breaker_r2.py
               tests/workflow/test_weaker_tests.py
               tests/workflow/test_workflow_commands.py
           - shard: 4
@@ -163,6 +193,7 @@ jobs:
               tests/workflow/test_break_105_queue_recovery.py
               tests/workflow/test_install_hooks.py
               tests/workflow/test_merge_driver.py
+              tests/workflow/test_merge_fast_lane.py
               tests/workflow/test_merge_train_metrics.py
               tests/workflow/test_merge_when_current.py
               tests/workflow/test_review_effort.py

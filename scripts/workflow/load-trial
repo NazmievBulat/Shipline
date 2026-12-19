@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# A load trial of Shipline on a throwaway repository (`load_trial.py`, docs/load-trial.md).
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+exec python3 -B "$here/load_trial.py" "$@"

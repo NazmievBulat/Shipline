@@ -30,6 +30,8 @@ def _sessions() -> set[str]:
         for line in gate.command("bash", str(gate.HERE / "session"), "list").stdout.splitlines()
         if (fields := line.split())
         and fields[0].startswith(("review-", "audit-", "ticket-", "codex-", "cloud-"))
+        # The cloud's places under `auto`, which `session list` ends with, is no session.
+        and fields[0] != "cloud-places"
     }
 
 
@@ -418,7 +420,7 @@ def _restack_child(folder: Path, number: str, parent_branch: str) -> None:
         _hand_back(folder, number, "stacked base merged; review the branch against main")
 
 
-def _drive_gate(folder: Path, number: str) -> bool:
+def _drive_gate(folder: Path, number: str, call: str = "--drive") -> bool:
     worktree = _worktree(folder, number)
     if not worktree.is_dir():
         _hand_back(folder, number, "the pull request worktree is missing")
@@ -429,7 +431,7 @@ def _drive_gate(folder: Path, number: str) -> bool:
         done = gate.command(
             "bash",
             str(gate.HERE / "merge-when-current"),
-            "--drive",
+            call,
             number,
             check=False,
         )
@@ -575,6 +577,24 @@ def _drive(folder: Path) -> None:
     # merged members keep their worktrees until the next pass finishes their children.
     status = gate.command("bash", str(gate.HERE / "merge-when-current"), "--train-status")
     number = json.loads(status.stdout)["first"]
+    if gate.CONFIG.merge_fast_lane:
+        # Each handed-off member behind the first whose CI passed with an older main that has
+        # since changed none of its files merges in the fast lane, in the order of the line; the
+        # others keep their places untouched. Before the first's turn, so that a prefix or a
+        # refresh it starts is built on the main these merges leave.
+        running = _sessions()
+        for member in gate.Train(folder).line():
+            if (
+                member == number
+                or member in driven | refreshed | restack_waits
+                or member in running
+                or not Handoff.path(folder, member).exists()
+                # A member the lane cannot judge keeps its place: its own turn hands it back.
+                or not _worktree(folder, member).is_dir()
+            ):
+                continue
+            if _drive_gate(folder, member, "--fast-lane"):
+                driven.add(member)
     if (
         number
         and number not in refreshed

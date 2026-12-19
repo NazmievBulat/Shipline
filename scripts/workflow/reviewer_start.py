@@ -109,9 +109,11 @@ def start(
     branch_name: str,
     *,
     report_wait: Callable[[str], None] | None = None,
+    program: str = "",
 ) -> int:
     """Return 0 for started, 2 for an unchanged block, 1 for a new failed start, and 75 when
-    memory is short and the start waits for the next tick."""
+    memory is short and the start waits for the next tick. `program` "cloud" starts the
+    reviewer in the cloud (the worker program `auto`)."""
     allowance = folder / f"review-{number}.allow-round"
     blocked = folder / f"review-{number}.allowance-notice"
     if sent_back >= 2 and (
@@ -145,7 +147,10 @@ def start(
             return 2
     else:
         _clear(folder, refused)
-    done = gate.command("bash", str(gate.HERE / "session"), "start", "review", number, check=False)
+    words = ("cloud",) if program == "cloud" else ()
+    done = gate.command(
+        "bash", str(gate.HERE / "session"), "start", "review", number, *words, check=False
+    )
     if done.returncode == 0:
         _clear(folder, refused)
         started = f"review-{number} started"
@@ -238,5 +243,6 @@ if __name__ == "__main__":
             int(sys.argv[4]),
             int(sys.argv[5]),
             sys.argv[6],
+            program=sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] == "cloud" else "",
         )
     )

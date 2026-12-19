@@ -1,7 +1,10 @@
 """The tick starts the next draft ticket by itself (AGENTS.md, "For the orchestrator session").
 
     ticket_starts.py files <main> <N>          the files of ticket N, one path per line
-    ticket_starts.py pick <main> <snapshot>    start the next ticket when one may start
+    ticket_starts.py pick <main> <snapshot> [program [codex-workers]]
+                                               start the next tickets when they may start
+    ticket_starts.py machine-holds <main> [auto]
+                                               why a start on the machine waits now, if it does
     ticket_starts.py watch-room <main> <pid>  sample room while the tick lives
 
 The files of a ticket are kept in `.local/workflow/files-N` of the main checkout, one path per
@@ -19,24 +22,47 @@ when the head moves.
 A pick takes the drafts without the label `workflow`, leaving out a cloud worker's (its
 `cloud-N` record, or the line `Worker: cloud`) and one only the owner starts (the line
 `Start: owner only`), and orders them by priority, then the older ticket. The first that may
-start is the one whose files overlap no running ticket's (an open pull request labelled
-`workflow`, one with a session or a cloud record, one in the merge train), except a ready
-train member with no session or cloud record, that shares no hot path of `shipline.json` with
-a running ticket or any train member, and that no line of `.local/workflow/start-plan` holds
-back:
+start is the one whose files have fewer than `share_limit` running holders each (default 1).
+A holder has the label `workflow`, a session, a cloud record or a place in the merge train.
+A ready train member without a session or cloud record holds only its hot paths. Hot paths
+allow one holder each. Blockers bypass both limits. A start also follows the lines in
+`.local/workflow/start-plan`:
 
     609 after 605     609 waits while 605 is open
     hold 590          590 does not start
     hold all          nothing starts by itself
 
 A line not understood holds every start too, as `hold all` does, until it is written so it is.
+A line `After #605` in a ticket's description also holds that ticket while 605 is open.
+These dependencies are combined with `after` rules in the start plan.
 
-It starts, by getting the label `workflow` (the next tick's worker start does the rest), only when
-memory and the load have been under the ceilings of `session start` for 10 minutes, nothing
-started in the last 5 and the 5-hour usage window allows starts (not above 85% unless it resets
-within the hour). One start a pick. What started, and why the next one waits, is noted once
-per change in `ticket-starts.pending/` for the wake. The machine's reason is told in one
-wording, so a load that comes and goes is not told at every tick; the tick prints which.
+It starts, by getting the label `workflow` (the next tick's worker start does the rest). Each
+start is routed as that worker start will route it (the ticket's recorded program, else the
+worker program; Codex's screen check, kept in `route-N` per head and description):
+
+- A start on the machine waits until memory and the load have been under the ceilings of
+  `session start` for 10 minutes, nothing started in the last 5 and the 5-hour usage window
+  allows starts (not above 85% unless it resets within the hour). One a pick.
+- A start that goes to the cloud (`cloud`, or `auto` while the cloud has room) waits for none
+  of that but the usage window, and for room in the cloud (`cloud_workers.py`). A pick makes
+  up to `cloud_starts_per_tick` of them, within the room left, and notes no last start. It
+  marks each in `cloud-pick-N`: until its worker starts it holds its place in the cloud, and if
+  that start would go to the machine after all, the tick starts it only when this pacing allows
+  (`machine-holds`), so at most one a tick.
+
+The tickets in order are each looked at once: one the machine holds does not hold a later one
+that goes to the cloud. A ticket a pick started holds the later ones by its files and hot paths
+as a running one does. What started, and why the next one waits, is noted once per change in
+`ticket-starts.pending/` for the wake: `started 7 (priority medium)` for the machine's start,
+`started 3 in the cloud: 7 (priority medium), ...` for the cloud's. A wait is told in one
+wording for the machine and one per reason for the cloud, so a load that comes and goes is not
+told at every tick; the tick prints which.
+
+Under the worker program `auto` (the worker program or the ticket's recorded one) the usage
+switch (`usage_switch.py`) takes the usage window's place, and each start is routed as
+`cloud_workers.py route` will route it, by both allowances and the ticket's last builder: while
+Claude alone is tight only Codex starts, so a ticket with screen work waits for Claude, and with
+both tight no `auto` start goes.
 """
 
 from __future__ import annotations
@@ -90,6 +116,13 @@ MACHINE_WAIT = (
 )
 # The wait lines of one pick told at most.
 TOLD_WAITS = 8
+# The screen checks one pick may make to learn whether a start goes to the cloud; a ticket's
+# answer is kept until its head or description changes.
+ROUTE_CHECKS_PER_PICK = 12
+ROUTE_SECONDS = 60
+# The checks of one pick together, under the lock of `decide`: none starts after this long.
+ROUTE_PICK_SECONDS = 90
+PROGRAMS = ("auto", "claude", "cloud", "codex")
 
 CONFIG = workflow_config.current()
 LABEL = CONFIG.labels.workflow
@@ -101,6 +134,7 @@ OWNER_MARK = "Start: owner only"
 PATH = re.compile(r"[^\s`'\"<>|*?:/-][^\s`'\"<>|*?:]*")
 FILES_HEADING = re.compile(r"^#{1,6}[ \t]+Files[ \t]*:?[ \t]*$", re.IGNORECASE)
 ANY_HEADING = re.compile(r"^#{1,6}[ \t]")
+DESCRIPTION_AFTER = re.compile(r"After #([0-9]+)")
 PLAN_AFTER = re.compile(r"([0-9]+)[ \t]+after[ \t]+([0-9]+)")
 PLAN_HOLD = re.compile(r"hold[ \t]+([0-9]+|all)")
 
@@ -157,12 +191,13 @@ def heading_files(body: str) -> list[str]:
     paths: list[str] = []
     inside = False
     for line in body.splitlines():
-        if FILES_HEADING.match(line.strip()):
+        line = line.strip()
+        if FILES_HEADING.match(line):
             inside = True
             continue
-        if inside and ANY_HEADING.match(line.strip()):
+        if inside and ANY_HEADING.match(line):
             break
-        if not inside or not line.strip():
+        if not inside or not line or DESCRIPTION_AFTER.fullmatch(line):
             continue
         quoted = re.findall(r"`([^`]+)`", line)
         words = quoted or [re.sub(r"^\s*(?:[-*+]|[0-9]+[.)])\s+", "", line).split()[0]]
@@ -338,8 +373,14 @@ class Files:
         number, head = str(pull["number"]), pull["headRefOid"]
         body = pull.get("body") or ""
         kept = self.kept(number)
-        if kept and kept[1][-1] == head and (kept[1][0] == "diff" or kept[1][1] == digest(body)):
-            return kept[0]
+        if kept and kept[1][-1] == head:
+            kind = kept[1][0]
+            if kind == "diff" or (
+                kept[1][1] == digest(body)
+                # Older heading records may have read an After line as a file.
+                and (kind != "heading" or kept[0] == heading_files(body))
+            ):
+                return kept[0]
         if number in fetched:
             try:
                 if paths := self.diff(number):
@@ -373,8 +414,8 @@ class Files:
         failed.write_text(f"{digest(body)} {now()}\n")
         return None
 
-    def hot(self, paths: list[str]) -> set[str]:
-        """The hot paths these paths match: a folder's by the files of main inside it."""
+    def hot(self, paths: list[str], known: list[str]) -> set[str]:
+        """A folder matches by the files of main and other tickets' paths inside it."""
         if not CONFIG.hot_paths:
             return set()
         if self.files_of_main is None:
@@ -385,12 +426,13 @@ class Files:
             self.files_of_main = sorted(filter(None, listed.split("\0")))
         found: set[str] = set()
         for path in paths:
-            inside = self.files_of_main
-            if path != ".":
-                start = bisect.bisect_left(inside, path + "/")
-                inside = inside[start : bisect.bisect_left(inside, path + "0", start)]
-            for file in (path, *inside):
-                found.update(CONFIG.hot_paths_of(file))
+            found.update(CONFIG.hot_paths_of(path))
+            for files in (self.files_of_main, known):
+                if path != ".":
+                    start = bisect.bisect_left(files, path + "/")
+                    files = files[start : bisect.bisect_left(files, path + "0", start)]
+                for file in files:
+                    found.update(CONFIG.hot_paths_of(file))
         return found
 
     def asked_lately(self, number: str, body: str) -> bool:
@@ -500,21 +542,42 @@ def watch_room(notes: Path, parent: int) -> None:
         time.sleep(LOOK_SECONDS)
 
 
-def machine_wait(notes: Path) -> str | None:
-    """Why the machine holds a start now, or None. Keep the pick's own resource checks too."""
+# The last start of any installation on this machine, which `session` and the pick note beside
+# their own.
+MACHINE_LAST_START = Path.home() / ".local/state/workflow/last-start"
+
+
+def last_start(notes: Path) -> int:
+    """When a session last started: on this repository, or on any other the machine serves."""
+    moments = [0]
+    for path in (notes / "last-start", MACHINE_LAST_START):
+        try:
+            moments.append(int(path.read_text().split()[0]))
+        except OSError, ValueError, IndexError:
+            pass
+    return max(moments)
+
+
+def machine_wait(notes: Path, usage: bool = True) -> str | None:
+    """Why the machine holds a start now, or None. Keep the pick's own resource checks too.
+    Without `usage` the usage window is left to the caller."""
     observed = observe_room(notes)
     if observed is None:
         return "memory or load is over the ceilings"
     since, moment = observed
     if moment - since < ROOM_SECONDS:
         return "memory and load have been under the ceilings for less than 10 minutes"
-    try:
-        last = int((notes / "last-start").read_text().split()[0])
-    except OSError, ValueError, IndexError:
-        last = 0
+    last = last_start(notes)
     if moment - last < QUIET_SECONDS:
         return "a session started in the last 5 minutes"
-    return usage_wait(moment)
+    return usage_wait(moment) if usage else None
+
+
+BOTH_TIGHT = "Claude and Codex are both tight"
+
+
+SCREEN_WAITS = "its screen work waits for Claude, whose usage is tight"
+CODEX_FULL = "no room for Codex on the machine"
 
 
 def usage_wait(moment: int) -> str | None:
@@ -606,16 +669,14 @@ def note_usage_hold(notes: Path, moment: int, waiting: int) -> None:
     write_hold_note(record, held)
 
 
-def tell(notes: Path, lines: dict[str, str], started: str | None) -> None:
-    """Note for the wake each line that changed since the last pick, and the start."""
+def tell(notes: Path, lines: dict[str, str], started: list[str]) -> None:
+    """Note for the wake each line that changed since the last pick, and the starts."""
     status = notes / "start-status.json"
     try:
         told = json.loads(status.read_text())
     except OSError, ValueError:
         told = {}
-    changed = [line for key, line in lines.items() if told.get(key) != line]
-    if started:
-        changed.insert(0, started)
+    changed = started + [line for key, line in lines.items() if told.get(key) != line]
     if changed:
         pending = notes / "ticket-starts.pending"
         pending.mkdir(exist_ok=True)
@@ -626,7 +687,7 @@ def tell(notes: Path, lines: dict[str, str], started: str | None) -> None:
     temporary = notes / ".start-status.json.new"
     temporary.write_text(json.dumps(lines) + "\n")
     temporary.replace(status)
-    log = Path.home() / ".local" / "state" / "workflow" / "wake.log"
+    log = CONFIG.log_folder / "wake.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as file:
         for line in changed:
@@ -665,6 +726,8 @@ class Queue:
     candidates: list[dict[str, Any]]
     # The train members that do not run: each still holds its hot paths, its squash is to come.
     waiting: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The tickets with a session on the machine.
+    sessions: set[str] = field(default_factory=set)
     files: Files = field(init=False)
     fetched: set[str] = field(default_factory=set)
     busy_files: dict[str, list[str] | None] = field(default_factory=dict)
@@ -705,10 +768,18 @@ class Queue:
             for number, pull in open_pulls.items()
             if CONFIG.hot_paths and number in train and number not in busy
         }
-        return cls(main, open_pulls, held_all, held, after, unclear, busy, candidates, waiting)
+        return cls(
+            main, open_pulls, held_all, held, after, unclear, busy, candidates, waiting, sessions
+        )
 
     def __post_init__(self) -> None:
         self.files = Files(self.main)
+
+    def started(self, pull: dict[str, Any], found: list[str] | None) -> None:
+        """A ticket this pick started runs now: the drafts after it are held by its files."""
+        number = str(pull["number"])
+        self.busy[number] = pull
+        self.busy_files[number] = found
 
     def look(self, *more: dict[str, Any]) -> None:
         """Fetch the heads of the running tickets, the waiting ones and `more`, and find the
@@ -741,67 +812,267 @@ class Queue:
             (number for number, found in self.waiting_files.items() if found is None), key=int
         )
 
-    def hot_shared(self, mine: set[str]) -> tuple[str, str] | None:
-        """The first hot path of `mine` that a running ticket or a train member holds, and it."""
-        holding = {
-            number: self.files.hot(found)
-            for number, found in {**self.busy_files, **self.waiting_files}.items()
-            if found is not None
-        }
-        return next(
-            (
-                (hot, other)
-                for other in sorted(holding, key=int)
-                for hot in CONFIG.hot_paths
-                if hot in mine and hot in holding[other]
-            ),
-            None,
-        )
+    def hot_reason(self, found: list[str]) -> str | None:
+        holding = {**self.busy_files, **self.waiting_files}
+        known = {path for paths in holding.values() for path in paths or []}
+        known.update(found)
+        paths = sorted(known)
+        mine = self.files.hot(found, paths)
+        if not mine:
+            return None
+        if unseen := self.unseen:
+            return f"the files of {', '.join(unseen)} are not known yet"
+        holders: dict[str, list[str]] = {}
+        for other in sorted(holding, key=int):
+            matches = self.files.hot(holding[other] or [], paths) & mine
+            for hot in CONFIG.hot_paths:
+                if hot in matches:
+                    holders.setdefault(hot, []).append(other)
+        if holders:
+            hot, numbers = next(iter(holders.items()))
+            return f"hot path {hot} with {', '.join(numbers)}"
+        return None
 
-    def sharing(self, found: list[str]) -> list[tuple[str, str]]:
-        """Each running ticket that shares a path with `found`, with the first path shared."""
-        shared = []
+    def files_at_limit(self, found: list[str]) -> dict[str, list[str]]:
+        """Shared paths at capacity, with each running holder counted once per path."""
+        shared: dict[str, set[str]] = {}
         for other, theirs in self.busy_files.items():
-            both = next(
-                (
-                    both
-                    for mine in found
-                    for their in theirs or []
-                    if (both := overlap(mine, their))
-                ),
-                None,
-            )
-            if both:
-                shared.append((other, both))
-        return shared
+            for mine in found:
+                for their in theirs or []:
+                    if both := overlap(mine, their):
+                        shared.setdefault(both, set()).add(other)
+
+        full: dict[str, list[str]] = {}
+        for path, direct in shared.items():
+            holders = direct.copy()
+            holders.update(shared.get(".", ()))
+            # A folder's holders count on every path inside it. Sibling paths stay separate.
+            parent = path
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                holders.update(shared.get(parent, ()))
+            if len(holders) >= CONFIG.share_limit:
+                full[path] = sorted(holders, key=int)
+        return full
 
     def reason(self, pull: dict[str, Any], found: list[str] | None) -> str | None:
         """Why this draft does not start now, by the plan and the files; None when it may."""
         number = str(pull["number"])
         if number in self.held:
             return f"hold {number} in start-plan"
-        if waits := sorted(self.after.get(number, set()) & set(self.open_pulls), key=int):
-            return f"{number} after {', '.join(waits)} in start-plan"
+        planned = self.after.get(number, set()) & self.open_pulls.keys()
+        described = {
+            match[1].lstrip("0")
+            for line in (pull.get("body") or "").splitlines()
+            if (match := DESCRIPTION_AFTER.fullmatch(line.strip()))
+        } & self.open_pulls.keys()
+        if waits := sorted(planned | described, key=int):
+            sources = "start-plan" if planned else "description"
+            if planned and described:
+                sources += " and description"
+            return f"{number} after {', '.join(waits)} in {sources}"
         if pull.get("baseRefName") != "main":
             base = pull.get("baseRefName")
             branches = {other.get("headRefName"): n for n, other in self.open_pulls.items()}
             return f"built on {branches.get(base, base)}, not on main"
         if found is None:
             return "its files are not known yet"
+        if priority.of(pull.get("labels")) == "blocker":
+            return None
         if unknown := self.unknown:
             return f"the files of {', '.join(unknown)} are not known yet"
-        if mine := self.files.hot(found):
-            if unseen := self.unseen:
-                return f"the files of {', '.join(unseen)} are not known yet"
-            if hot := self.hot_shared(mine):
-                return f"hot path {hot[0]} with {hot[1]}"
-        if shared := self.sharing(found):
-            other, both = shared[0]
-            return f"shares {both} with {other}"
+        if CONFIG.hot_paths and (reason := self.hot_reason(found)):
+            return reason
+        if full := self.files_at_limit(found):
+            path, holders = next(iter(full.items()))
+            return f"shares {path} with {', '.join(holders)}"
         return None
 
 
-def pick(main: Path, snapshot: Path) -> int:
+def cloud_room(notes: Path, pulls: dict[str, dict[str, Any]]) -> tuple[int, int, int]:
+    """The free places in the cloud, the sessions in flight and the ceiling, by this
+    installation's records (`cloud_workers.py`)."""
+    import cloud_workers
+
+    state = cloud_workers._ceiling_state(notes)
+    flying = cloud_workers._flights_now(notes, pulls)
+    free = cloud_workers.room(state, flying, CONFIG.cloud_sessions)
+    return free, flying, cloud_workers.room(state, 0, CONFIG.cloud_sessions)
+
+
+def pending_cloud_starts(
+    notes: Path, pulls: dict[str, dict[str, Any]], sessions: set[str]
+) -> int:
+    """The cloud starts of earlier picks whose workers have not started: a labelled open draft
+    with its `cloud-pick-N` mark and no session or cloud record. A mark that is no longer one
+    is removed."""
+    pending = 0
+    for mark in notes.glob("cloud-pick-*"):
+        number = mark.name.removeprefix("cloud-pick-")
+        pull = pulls.get(number)
+        if (
+            number.isdigit()
+            and pull is not None
+            and pull.get("isDraft")
+            and LABEL in labels_of(pull)
+            and number not in sessions
+            and not (notes / f"cloud-{number}").exists()
+        ):
+            pending += 1
+        else:
+            mark.unlink(missing_ok=True)
+    return pending
+
+
+def recorded_program(notes: Path, number: str) -> str | None:
+    """The program the orchestrator recorded for the ticket, as the tick reads it, or None."""
+    try:
+        word = (notes / f"worker-program-{number}").read_text().strip()
+    except OSError, UnicodeDecodeError:
+        return None
+    return word if word in PROGRAMS else None
+
+
+@dataclass
+class Routes:
+    """Whether a ticket's start goes to the cloud, as the tick's worker start will route it:
+    Codex's screen check (`codex-eligible.mjs`), kept per head and description."""
+
+    main: Path
+    program: str
+    codex_running: int
+    checks: int = ROUTE_CHECKS_PER_PICK
+    # When the first check of this pick began.
+    began: float | None = None
+    # The usage switch's allowances (Claude's, Codex's), read once a pick, when `auto` asks.
+    switch: tuple[Any, Any] | None = None
+
+    @property
+    def notes(self) -> Path:
+        return self.main / CONFIG.state_folder
+
+    def eligible(self, pull: dict[str, Any]) -> bool | None:
+        """Whether Codex's screen check finds no screen work; None when not known yet."""
+        number = str(pull["number"])
+        key = f"{pull.get('headRefOid')} {digest(pull.get('body') or '')}"
+        kept = self.notes / f"route-{number}"
+        try:
+            word, *seen = kept.read_text().split()
+            if " ".join(seen) == key and word in ("codex", "screen"):
+                return word == "codex"
+        except OSError, ValueError:
+            pass
+        self.began = time.monotonic() if self.began is None else self.began
+        if self.checks <= 0 or time.monotonic() - self.began >= ROUTE_PICK_SECONDS:
+            return None
+        self.checks -= 1
+        try:
+            done = subprocess.run(
+                ["node", str(here / "codex-eligible.mjs"), number],
+                cwd=self.main,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=ROUTE_SECONDS,
+            )
+        except OSError, subprocess.SubprocessError:
+            # As the tick reads a check that failed: the work stays with Claude. Not kept: the
+            # next check may succeed.
+            return False
+        if done.returncode != 0 and "Codex routing:" in done.stderr:
+            return False
+        temporary = self.notes / f".route-{number}.new"
+        temporary.write_text(f"{'codex' if done.returncode == 0 else 'screen'} {key}\n")
+        temporary.replace(kept)
+        return done.returncode == 0
+
+    def automatic(self, pull: dict[str, Any]) -> bool:
+        """Whether the worker program `auto` starts the ticket: recorded, else the default."""
+        return (recorded_program(self.notes, str(pull["number"])) or self.program) == "auto"
+
+    def allowances(self) -> tuple[Any, Any]:
+        """Claude's and Codex's allowances by the usage switch (`usage_switch.py`)."""
+        if self.switch is None:
+            import usage_switch
+
+            claude, codex = usage_switch.current(self.notes, now())
+            # The tick's own reading (`claude=tight codex=room`), when it read the switch: a
+            # program it held as tight, its read having failed among them, is tight here too.
+            word = os.environ.get("SHIPLINE_SWITCH", "")
+            self.switch = tuple(
+                usage_switch.Allowance(allowance.program, None, True, None)
+                if f"{key}=tight" in word.split() and not allowance.tight
+                else allowance
+                for key, allowance in (("claude", claude), ("codex", codex))
+            )
+        return self.switch
+
+    def auto_route(self, pull: dict[str, Any], free: int) -> str | None:
+        """Where `auto` starts the ticket while `free` places are left in the cloud, as the
+        tick's `cloud_workers.py route` will: cloud, codex, claude (local) or wait; None when its
+        screen check is not known yet. The check is asked only when the answer turns on it."""
+        import cloud_workers
+
+        number = str(pull["number"])
+        claude, codex = self.allowances()
+        moved = cloud_workers.moved_for(self.notes, number, True)
+        builder = cloud_workers.builder(self.notes, number, moved)
+
+        def where(eligible: bool) -> str:
+            return cloud_workers.route(
+                "worker", eligible, self.codex_running, CONFIG.codex_workers, free, moved,
+                claude.tight, codex.tight, builder,
+            )
+
+        screen, none = where(False), where(True)
+        if screen == none:
+            return none
+        eligible = self.eligible(pull)
+        if eligible is None:
+            return None
+        return none if eligible else screen
+
+    def auto_wait(self, pull: dict[str, Any], free: int) -> str:
+        """Why `auto` holds the ticket's start when its route says wait, as the tick tells it."""
+        import cloud_workers
+
+        number = str(pull["number"])
+        claude, codex = self.allowances()
+        if claude.tight and codex.tight:
+            return USAGE_UNREAD if claude.windows is None else BOTH_TIGHT
+        if claude.tight:
+            return SCREEN_WAITS if self.codex_running < CONFIG.codex_workers else CODEX_FULL
+        moved = cloud_workers.moved_for(self.notes, number, True)
+        if moved or free > 0 or cloud_workers.builder(self.notes, number, moved) == "codex":
+            return CODEX_FULL
+        return f"{CODEX_FULL} nor in the cloud"
+
+    def to_cloud(self, pull: dict[str, Any], free: int) -> bool | None:
+        """Whether the start goes to the cloud while `free` places are left; None when its
+        screen check is not known yet. As the tick's `auto_candidate`, `cloud_candidate` and
+        `cloud_workers.py route` decide a draft's worker."""
+        import cloud_workers
+
+        number = str(pull["number"])
+        recorded = recorded_program(self.notes, number)
+        if (recorded or self.program) == "auto":
+            if cloud_workers.moved_for(self.notes, number, True) or free <= 0:
+                return False
+            if self.codex_running >= CONFIG.codex_workers:
+                return True
+            eligible = self.eligible(pull)
+            return None if eligible is None else not eligible
+        if recorded:
+            cloud = recorded == "cloud"
+        else:
+            cloud = (
+                self.program == "cloud" and not (self.notes / f"codex-built-{number}").exists()
+            ) or (self.notes / f"cloud-built-{number}").exists()
+        return cloud and self.eligible(pull)
+
+
+def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0") -> int:
     import decisions
 
     notes = main / CONFIG.state_folder
@@ -815,77 +1086,213 @@ def pick(main: Path, snapshot: Path) -> int:
     decisions.close_holds(notes, open_pulls, moment)
     unfinished = decisions.unfinished(notes)
     queue = Queue.read(main, open_pulls)
+    pending = pending_cloud_starts(notes, open_pulls, queue.sessions)
     # Measured every pick, so the minutes of room are counted even while nothing waits.
-    machine = machine_wait(notes)
+    machine_error: OSError | subprocess.SubprocessError | None = None
+    try:
+        # The usage window is asked only of a start that is not `auto`'s: the usage switch
+        # takes its place under `auto`.
+        machine = machine_wait(notes, usage=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A look that failed or hung holds no start that goes to the cloud: only a start on the
+        # machine looks again, and the pick still fails at its end, as before.
+        machine, machine_error = None, error
+    if machine_error is not None and (queue.held_all or queue.unclear or not queue.candidates):
+        raise machine_error
 
     if queue.held_all:
         note_usage_hold(notes, moment, 0)
-        tell(notes, {"all": "automatic starts are held: hold all in start-plan"}, None)
+        tell(notes, {"all": "automatic starts are held: hold all in start-plan"}, [])
         return 0
     if queue.unclear:
         note_usage_hold(notes, moment, 0)
         # A rule mistyped may be a hold: nothing starts until it is written so it is understood.
         line = f"automatic starts are held: start-plan line not understood: {queue.unclear[0]}"
-        tell(notes, {"all": line}, None)
+        tell(notes, {"all": line}, [])
         return 0
 
     if not queue.candidates:
         note_usage_hold(notes, moment, 0)
         # Nothing waits: the files of running tickets matter only beside a draft's.
-        tell(notes, {}, None)
+        tell(notes, {}, [])
         return 0
     queue.look()
 
+    routes = Routes(main, program, int(codex_running) if codex_running.isdigit() else 0)
+    free, flying, ceiling = cloud_room(notes, open_pulls)
+    # The cloud starts of earlier picks whose workers have not started yet hold their places.
+    flying += pending
+    free = max(0, free - pending)
     lines: dict[str, str] = {}
-    chosen: dict[str, Any] | None = None
-    for pull in queue.candidates:
-        number = str(pull["number"])
-        found = queue.files.of(pull, queue.fetched)
-        if number in unfinished:
-            # The orchestrator's decision on it is not finished: the next call of `decide` does.
-            reason = f"a decision on {number} is not finished"
-        else:
-            reason = queue.reason(pull, found)
-        if reason is None:
-            chosen = pull
-            break
-        if len(lines) < TOLD_WAITS:
-            lines[number] = f"{number} waits: {reason}"
-    # Files are found for the drafts after the chosen one too, once each, as the calls allow.
-    for pull in queue.candidates:
-        if queue.files.model_calls <= 0:
-            break
-        queue.files.of(pull, queue.fetched)
+    # One start on the machine a pick, paced by the machine; the cloud's starts, up to its room
+    # and `cloud_starts_per_tick`, paced by the cloud and the usage window.
+    local: str | None = None
+    local_decided = False
+    cloud: list[str] = []
+    cloud_closed = False
+    usage: str | None = ""
+    unread = False
+    # Both programs tight hold every start `auto` makes, once the first was held.
+    held_auto = False
 
-    started = None
-    if chosen is not None:
-        number = str(chosen["number"])
-        name = priority.of(chosen.get("labels"))
-        if machine is None:
-            # Finding the files may have taken minutes of fetches and model calls: the machine
-            # is looked at again just before the start.
-            machine = machine_wait(notes)
-        note_usage_hold(
-            notes, now(), len(queue.candidates) if machine == USAGE_UNREAD else 0
-        )
-        if machine is not None:
-            print(f"{number} waits: {machine}")
-            lines["next"] = f"{number} waits: {MACHINE_WAIT}"
-        elif add_label(number):
-            (notes / "last-start").write_text(f"{now()}\n")
-            started = f"started {number} (priority {name})"
-            print(started)
-        else:
-            print(
-                f"cannot add the label {LABEL} to {number}; the next tick tries again",
-                file=sys.stderr,
-            )
-            tell(notes, lines, None)
-            return 1
-    else:
-        note_usage_hold(notes, now(), 0)
-    tell(notes, lines, started)
+    def usage_now() -> str | None:
+        nonlocal usage
+        if usage == "":
+            usage = usage_wait(now())
+        return usage
+
+    try:
+        for pull in queue.candidates:
+            if local_decided and cloud_closed:
+                break
+            number = str(pull["number"])
+            found = queue.files.of(pull, queue.fetched)
+            if number in unfinished:
+                # The orchestrator's decision on it is not finished: the next call of `decide` does.
+                reason = f"a decision on {number} is not finished"
+            else:
+                reason = queue.reason(pull, found)
+            if reason is not None:
+                # After the machine's start or wait, as before, only the cloud's next is told.
+                if len(lines) < TOLD_WAITS and not local_decided:
+                    lines[number] = f"{number} waits: {reason}"
+                continue
+            automatic = routes.automatic(pull)
+            if automatic and held_auto:
+                continue
+            if automatic:
+                where = routes.auto_route(pull, free - len(cloud))
+                to_cloud = None if where is None else where == "cloud"
+            else:
+                where, to_cloud = None, routes.to_cloud(pull, free - len(cloud))
+            if to_cloud is None:
+                # Its screen check waits for a later pick: the checks of this one are spent.
+                break
+            if where == "wait":
+                wait = routes.auto_wait(pull, free - len(cloud))
+                print(f"{number} waits: {wait}")
+                if wait in (BOTH_TIGHT, USAGE_UNREAD):
+                    held_auto = True
+                    unread = unread or wait == USAGE_UNREAD
+                    if not local_decided:
+                        local_decided = True
+                        told = BOTH_TIGHT if wait == BOTH_TIGHT else MACHINE_WAIT
+                        lines["next"] = f"{number} waits: {told}"
+                elif len(lines) < TOLD_WAITS and not local_decided:
+                    lines[number] = f"{number} waits: {wait}"
+                continue
+            name = priority.of(pull.get("labels"))
+            if to_cloud:
+                if cloud_closed:
+                    continue
+                # Under `auto` the route has judged Claude's usage for the cloud.
+                held = None if automatic else usage_now()
+                if held is not None:
+                    wait, told = held, "the 5-hour usage window"
+                    unread = unread or held == USAGE_UNREAD
+                elif len(cloud) >= CONFIG.cloud_starts_per_tick:
+                    wait = f"{CONFIG.cloud_starts_per_tick} cloud starts a tick at most"
+                    told = wait
+                elif len(cloud) >= free:
+                    wait = (
+                        f"no room in the cloud ({flying} in flight, {len(cloud)} started by this "
+                        f"pick, ceiling {ceiling})"
+                    )
+                    told = "no room in the cloud"
+                else:
+                    # The tick's worker start knows it by this: if its start would go to the
+                    # machine after all, it waits for the machine's pacing. Marked before the
+                    # label, so a label GitHub adds whose answer is lost still holds its place;
+                    # the next pick removes the mark of a draft that never got the label.
+                    (notes / f"cloud-pick-{number}").touch()
+                    if not add_label(number):
+                        print(
+                            f"cannot add the label {LABEL} to {number}; the next tick tries again",
+                            file=sys.stderr,
+                        )
+                        tell(notes, lines, started_lines(local, cloud))
+                        return 1
+                    cloud.append(f"{number} (priority {name})")
+                    queue.started(pull, found)
+                    continue
+                print(f"{number} waits: {wait}")
+                lines["cloud"] = f"{number} waits: the cloud ({told})"
+                cloud_closed = True
+                continue
+            if local_decided:
+                continue
+            local_decided = True
+            if machine_error is not None:
+                # The machine could not be looked at: its start waits, later cloud starts still
+                # go, and the pick fails at its end, as before.
+                print(f"{number} waits: the machine could not be looked at")
+                continue
+            if machine is None:
+                # Finding the files may have taken minutes of fetches and model calls: the machine
+                # is looked at again just before the start.
+                machine = machine_wait(notes, usage=False)
+            if machine is None and not automatic:
+                machine = usage_now()
+            if machine is not None:
+                unread = unread or machine == USAGE_UNREAD
+                print(f"{number} waits: {machine}")
+                lines["next"] = f"{number} waits: {MACHINE_WAIT}"
+            elif add_label(number):
+                moment = now()
+                (notes / "last-start").write_text(f"{moment}\n")
+                # The machine's too, at once: its worker starts only at the next tick, and another
+                # repository's pick in between holds by it as this repository's next pick does.
+                MACHINE_LAST_START.parent.mkdir(parents=True, exist_ok=True)
+                MACHINE_LAST_START.write_text(f"{moment} {CONFIG.repository}\n")
+                local = f"started {number} (priority {name})"
+                print(local)
+                queue.started(pull, found)
+            else:
+                print(
+                    f"cannot add the label {LABEL} to {number}; the next tick tries again",
+                    file=sys.stderr,
+                )
+                tell(notes, lines, started_lines(local, cloud))
+                return 1
+        # Files are found for the drafts after the last one looked at too, once each, as the calls
+        # allow.
+        for pull in queue.candidates:
+            if queue.files.model_calls <= 0:
+                break
+            queue.files.of(pull, queue.fetched)
+    except BaseException:
+        # Labels already given are starts: the wake hears of them however the pick ends.
+        tell(notes, lines, started_lines(local, cloud))
+        raise
+    if cloud:
+        print(started_lines(None, cloud)[0])
+    note_usage_hold(notes, now(), len(queue.candidates) if unread else 0)
+    tell(notes, lines, started_lines(local, cloud))
+    if machine_error is not None:
+        raise machine_error
     return 0
+
+
+def started_lines(local: str | None, cloud: list[str]) -> list[str]:
+    """What the wake is told the pick started: the machine's start, then the cloud's."""
+    lines = [local] if local else []
+    if cloud:
+        lines.append(f"started {len(cloud)} in the cloud: {', '.join(cloud)}")
+    return lines
+
+
+def machine_holds(main: Path, program: str = "") -> int:
+    """For the tick: 0 when a start on the machine may go now by the pick's pacing, else 1 with
+    the reason printed. A start the pick sent to the cloud that would go to the machine after
+    all asks it, so it starts only as the pick's own start on the machine would."""
+    notes = main / CONFIG.state_folder
+    notes.mkdir(parents=True, exist_ok=True)
+    # Under `auto` the tick's route has judged both allowances already.
+    reason = machine_wait(notes, usage=program != "auto")
+    if reason is None:
+        return 0
+    print(reason)
+    return 1
 
 
 def files_of(main: Path, number: str) -> int:
@@ -911,8 +1318,10 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 4 and sys.argv[1] == "files" and sys.argv[3].isdigit():
             sys.exit(files_of(Path(sys.argv[2]), sys.argv[3]))
-        if len(sys.argv) == 4 and sys.argv[1] == "pick":
-            sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3])))
+        if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "pick":
+            sys.exit(pick(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:]))
+        if len(sys.argv) in (3, 4) and sys.argv[1] == "machine-holds":
+            sys.exit(machine_holds(Path(sys.argv[2]), *sys.argv[3:]))
         if len(sys.argv) == 4 and sys.argv[1] == "watch-room" and sys.argv[3].isdigit():
             watch_room(Path(sys.argv[2]) / CONFIG.state_folder, int(sys.argv[3]))
             sys.exit(0)

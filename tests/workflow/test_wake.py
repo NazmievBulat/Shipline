@@ -297,6 +297,31 @@ def test_idle_worker_holding_tickets_is_reported_after_one_hour(
     assert "\nidle and holding: ticket-7 (60 min) holds 9, 12\n" in prompt
 
 
+def test_wake_reports_the_wait_and_each_idle_holder(night: Workflow) -> None:
+    idle = _idle_holding(night)
+    night.add_worktree(8)
+    night.running("ticket-8")
+    notes = night.notes(8)
+    notes.mkdir(parents=True, exist_ok=True)
+    second = notes / "ticket-8.idle"
+    second.touch()
+    os.utime(second, (idle.stat().st_mtime, idle.stat().st_mtime))
+    state = night.repo / ".local/workflow"
+    line = "9 waits: shares src/app.py with 7, 8"
+    (state / "start-status.json").write_text(json.dumps({"9": line}))
+    pending = state / "ticket-starts.pending"
+    pending.mkdir()
+    (pending / "example.json").write_text(json.dumps({"lines": [line]}))
+
+    done = _wake(night, at=_at(11))
+
+    assert done.returncode == 0, done.stderr
+    [prompt] = night.sent()
+    assert f"Ticket starts by the tick: {line}." in prompt
+    assert "idle and holding: ticket-7 (60 min) holds 9" in prompt
+    assert "idle and holding: ticket-8 (60 min) holds 9" in prompt
+
+
 def test_idle_worker_holding_tickets_is_reported_once_per_idle_stretch(night: Workflow) -> None:
     idle = _idle_holding(night)
     for hour, minute in [(11, 0), (11, 6), (11, 30), (12, 0)]:
@@ -2932,3 +2957,57 @@ def test_a_failed_phone_push_does_not_silence_the_orchestrator_alert(held_starts
     assert _held_wake(held_starts, 126).returncode == 0
     assert len(held_starts.pushes()) == 2
     assert len(held_starts.sent()) == 1
+
+
+def test_a_prefixed_installation_keeps_its_wake_notes_and_names_only_its_own_sessions(
+    workflow: Workflow,
+) -> None:
+    workflow.prefixed()
+    workflow.add_worktree(7)
+    workflow.running("exampleapp-ticket-7")
+    # Sessions of other installations on the machine: one from before prefixes, one with its own.
+    workflow.running("ticket-8")
+    workflow.running("otherapp-audit-9")
+    workflow.usage(76, "2026-10-14T05:10:00+00:00", seven=41)
+    workflow.orchestrator("idle")
+
+    done = _wake(workflow)
+
+    assert done.returncode == 0, done.stderr
+    [prompt] = workflow.sent()
+    assert "Sessions: ticket-7 busy." in prompt
+    assert "ticket-8" not in prompt and "audit-9" not in prompt
+    assert "Log: ~/.local/state/workflow/exampleapp/wake.log. Do what" in prompt
+    own = workflow.wake_log.parent / "exampleapp"
+    assert (own / "wake.log").is_file()
+    assert (own / "wake.looked").is_file()
+    assert not workflow.wake_log.exists()
+    assert not (workflow.wake_log.parent / "wake.looked").exists()
+
+
+def test_an_installation_without_a_prefix_names_the_log_it_always_named(night: Workflow) -> None:
+    night.orchestrator("idle")
+
+    assert _wake(night).returncode == 0
+
+    [prompt] = night.sent()
+    assert "Log: ~/.local/state/workflow/wake.log. Do what" in prompt
+    assert night.wake_log.is_file()
+
+
+def test_two_installations_each_keep_their_own_wake_notes(workflow: Workflow) -> None:
+    """What one wake told its orchestrator never keeps the other's check-in back."""
+    workflow.prefixed()
+    workflow.add_worktree(7)
+    workflow.running("exampleapp-ticket-7")
+    workflow.usage(76, "2026-10-14T05:10:00+00:00", seven=41)
+    workflow.orchestrator("idle")
+    assert _wake(workflow).returncode == 0
+    workflow.prefixed("otherapp")
+    workflow.running("otherapp-ticket-7")
+
+    done = _wake(workflow, at=_at(23, 1))
+
+    assert done.returncode == 0, done.stderr
+    assert len(workflow.sent()) == 2
+    assert "Log: ~/.local/state/workflow/otherapp/wake.log." in workflow.sent()[-1]

@@ -148,9 +148,9 @@ metrics count these cases with lost checks. A shadow tick changes none of this s
 The gate keeps the passed review while a matching, recent recovery cancellation or its
 published empty commit waits for GitHub's metadata; an unrelated or failed later attempt
 still reaches the ordinary failure handling.
-How many it tests, the window, starts at 4, grows by one after each
-merge and halves after a failed prefix, never below 1 and never above 4 (`WINDOW_CEILING` in
-`scripts/workflow/merge_gate.py`). A member merges as soon as its own prefix passed and every
+How many it tests, the window, starts at `merge_window` in `shipline.json` (4 by default), grows
+by one after each merge and halves after a failed prefix, never below 1 and never above
+`merge_window`. A member merges as soon as its own prefix passed and every
 member ahead of it merged; its squash must match its prefix's tree, and main inherits that
 prefix's green result. A first member whose own CI tested its merge with the current main
 merges by its own checks; any listed `checks.prefix_only` groups must first pass on its
@@ -219,6 +219,27 @@ on the pushed head, or lost on a run that did not pass, is refused and reported.
 wakes the first member's reviewer or audit for a lost check, once for each turn of the line,
 state of main and head, or drives its handoff, and the wake tells the orchestrator
 `lost check: <check> of run <id> on pull request N` at any hour, once per head.
+
+The fast lane: a pull request with a passed review on its head, every check green on that head
+and GitHub reporting it mergeable, whose CI tested its merge with an older main, merges as it
+is, without a refresh or a prefix and wherever it waits in the line, when none of main's
+commits since that main changed one of its files, no hot path is among its files or theirs,
+its merge needs nothing beyond its own CI (no whole suite of a `checks.prefix_only` group, no
+image checks), GitHub does not report it behind or blocked, and main's latest CI is green. Main pending only on the gate's own fast-lane
+squashes since its last green commit, none of them red, counts as green. The squash carries no
+`Workflow-Proof` line, so main's CI runs whole on it, as for any push the gate did not prove,
+and a red main stops every merge as before. Each tick, before the first member's turn, the
+tick drives each handed-off member behind it the same way, in the order of the line, so
+independent pull requests can merge in one tick; the others keep their places untouched. A
+fast-lane merge moves main under the first member, so before it a first member whose prefix
+passed merges first, and once the fast lane has overtaken the first member and it has had its
+turn since, the lane waits until it merges or leaves the front: a member on the usual path is
+overtaken in one tick at most. A
+member whose CI tested the current main keeps its place too, and merges at its turn with its
+proof. The gate's message names the fast lane, and the wake's
+check-in counts these merges. `"merge_fast_lane": false` in `shipline.json` turns it off. Any
+other pull request, one sharing a file with main's newer commits or touching a hot path
+included, takes the usual path.
 
 A stale run is refreshed by merging current main into the clean pull request worktree,
 clearing the ignored, untracked generated output listed in `refresh.clear_generated` in that
@@ -370,9 +391,12 @@ Set `WORKFLOW_WORKER_PROGRAM=cloud` in the tick's environment, or write `cloud` 
 at medium effort. `claude` switches back to local Claude; `codex` keeps its existing meaning.
 Cloud starts use Codex's screen exclusions and conservative empty-diff routing; excluded
 tickets stay with local Claude. A `cloud-built-N` marker keeps sent-back cloud tickets in
-the cloud for fix rounds, with those same exclusions. Reviewers stay local.
+the cloud for fix rounds, with those same exclusions. Reviewers stay local, except under the
+worker program `auto` below.
 The tick starts no cloud worker above 85% of the 5-hour window unless it resets within an
-hour; unread usage waits too. Cloud starts do not wait for local memory or load.
+hour; unread usage waits too. Cloud starts do not wait for local memory or load, and the
+tick's own ticket starts that go to the cloud are paced by the cloud's room (see the
+orchestrator's rule on starting a draft ticket).
 
 Failed launches keep their reservation and are named once in the wake. A later tick retries
 only a launch confirmed not to have invoked Claude. For a missing View address after Claude
@@ -393,11 +417,11 @@ blockers with their exact errors, owner questions and ready by pull request comm
 `<!-- cloud-worker -->`. A question ends as "Asking the owner" says: the choices one line each,
 each beginning with its reply word, the line `Owner only: yes` or `Owner only: no`, and the
 reply words, the recommended one first. An answer it is given in its session it reports on the
-pull request before it carries on. It never ends its turn to wait for an answer; it polls the
-pull request's comments every three minutes instead. The tick relays the reports without a
-model: a final question rings the phone once through `notify` and appears in the wake as
-`asking the owner: cloud-N`; a `Blocked` report is told to the orchestrator once. A question
-marked `Owner only: no` with no answer after `answer_for_owner_after_minutes` gets its
+pull request before it carries on. It never ends its turn to wait for checks or answers; it
+checks every three minutes instead, with one GitHub call per check. The tick relays the
+reports without a model: a final question rings the phone once through `notify` and appears in
+the wake as `asking the owner: cloud-N`; a `Blocked` report is told to the orchestrator once. A
+question marked `Owner only: no` with no answer after `answer_for_owner_after_minutes` gets its
 recommended reply as in "Asking the owner", once, in a comment of the tick,
 `<!-- shipline-orchestrator --> answered for the owner: <reply word>`, quoting that choice's
 line when it has one, and its worker is woken as after any answer. An answer from the owner or
@@ -452,6 +476,109 @@ at once the same way. A worker still quiet that long
 after its wake is named in the wake once, `stuck? cloud-N (60 min, woken once)`, and is not
 woken again in that stretch. An attach that fails (no box, an ended or expired session, a usage
 limit shown, text already in the box) is logged once and never tried again in that stretch.
+
+### The worker program auto
+
+`auto` (`WORKFLOW_WORKER_PROGRAM=auto`, or `auto` in `.local/workflow/worker-program`) runs
+Claude in the cloud first and on the machine only when the cloud is full. `claude`, `codex`
+and `cloud` keep their meaning. Under `auto` a draft goes:
+
+- with no screen changes (Codex's screen check), to Codex while fewer than `codex_workers` of
+  `shipline.json` (8 by default) Codex workers run, else to the cloud while it has room, else
+  it waits for the next tick;
+- with screen changes, to the cloud while it has room, else to local Claude within the
+  machine's memory and load limits.
+
+An independent review starts in the cloud while it has room, else as local Claude. Ready pull
+requests come before drafts in a tick, so a review takes a free cloud place before a new build.
+Conflict-resolution and hand-back reviewers stay local. A cloud reviewer follows "Review pull
+request N": it runs the panel where it can run it, and its subagents otherwise; it publishes
+each round with its round marker, puts a sent-back pull request back to draft, and reports by
+`<!-- cloud-worker -->` comments, `review sent back` or `review finished` on the last line. It
+never merges and never runs `merge-when-current`: on its `review finished`, once its round is
+published, the tick runs `session cloud-handoff N` after it released the lock of `decide`,
+which hands the passed head to the merge line from a clean local worktree of the pull request,
+as a local reviewer would. A worker and a reviewer share the marker and the pull request: a
+report that ends with the other role's words (`worker finished` for a reviewer's record,
+`review finished` or `review sent back` for a worker's) is neither the record's life, nor its
+status, nor the question it waits an answer for. Under any worker program the tick notes a
+cloud reviewer's round and hands it off, so one started by `auto` before a switch still ends. A
+refused handoff is named in the wake once, and the next tick starts a fresh reviewer. A handoff
+that takes over 15 minutes is stopped with everything it started, named in the wake once, and
+tried again by the next tick. A launch refused before Claude ran is routed again like a new
+start: in the cloud while it has room, else on the machine, its record removed.
+
+Cloud room is measured. A worker is in flight until its pull request is ready, a reviewer until
+it publishes a round. A session shows life with its first report comment or its first push. A
+record from before first reports were kept shows life by its last report. The ceiling starts at
+`cloud_sessions` (20 by default, never below 1). A launch with no life 20 minutes after it
+started lowers the ceiling to the number in flight without the launches waiting with it, never
+below 1. When the cloud is full by the ceiling and every launch of the last hour showed life
+within 15 minutes, the ceiling rises by 2, at most once an hour and up to twice the setting.
+The ceiling is kept in `.local/workflow/cloud-ceiling.json`; `session list` ends with
+`cloud-places  N in flight, ceiling C`, which the readers of the list take for no session, and
+the wake check-in shows it as `Cloud:`. A time kept ahead of the clock, which was set back
+since, counts as now, so a queued launch or a rise is not held until the clock catches up. The
+usage switch below holds cloud starts.
+
+A session with no life 20 minutes after its launch counts as waiting in the cloud's queue. Its
+ticket moves to the machine: Codex for no screen work, local Claude for screen work. The tick
+gives the description a first line, `Moved to the machine at <time> UTC: a session started for
+this ticket before then stops now, without pushing or commenting.` Every cloud prompt names the
+minute of its launch and says to read the description before each push and each report, and to
+stop when that line names its launch or a later time: a session that waited in the queue starts
+work after the move, so only its launch tells it the line is meant for it. The line never names
+a minute before that launch, though the clock was set back since. The old record is kept as
+`cloud-moved-N-<start>` and the move is named once in the wake, so a ticket never has two live
+builders. A session that showed life but whose pull request (its head and draft state) has not
+changed for 60 minutes (reviewer) or 90 minutes (worker), and that is not blocked or waiting
+for an answer, is stalled; a reviewer that published its round but never reported its end is
+too, 60 minutes after the round. A record whose reports the tick has not read yet is not moved.
+For a stalled session the tick starts one fresh session in the same way, on the machine with
+that first line, once per state of the pull request, and names it in the wake.
+
+### The usage switch
+
+Under `auto` work moves between Codex and Claude when one of them runs short of usage. Each
+tick reads both allowances before its starts: Claude's from `usage`, Codex's from `usage codex`.
+Codex's is its last dated quota message ("Try again at ..."), which `session` keeps in
+`.local/workflow/codex-quota` (the later reset of two, never one that has passed) and which
+fills the window it resets in until then, and what the
+Codex command line reports of its limits in its own session logs, the fuller of the two. A
+program is tight when its 5-hour window is above `tight_percent` of `shipline.json` (85 by
+default) and does not reset within the hour, or its weekly window is above
+`weekly_tight_percent` (92 by default). An allowance that cannot be read is tight, for that
+program alone; so is Codex's when either source names a reset more than 8 days ahead, which no
+window has.
+
+- Claude tight, Codex not: a draft with no screen changes, and its fix round, goes to Codex
+  while fewer than `codex_workers` run, else it waits. Screen work waits for Claude: the screen
+  exclusions keep it there, and the next ticket's label goes only to one with no screen work.
+  An independent review, a hand-back's reviewer among them, waits for Claude too.
+- Codex tight, Claude not: a draft with no screen changes goes to Claude, the cloud first, as
+  screen work does.
+- Both tight: nothing new starts, and the next ticket gets no label; with Claude's usage
+  unread among them, the pick holds it as unread usage. Running sessions go on.
+
+A sent-back ticket keeps the program that built its last round for its fix round, unless that
+program is tight. The builder is the newest of the markers `codex-built-N`, `cloud-built-N` and
+`claude-built-N`, which a local Claude worker's start leaves. A ticket moved from the cloud's
+queue goes to the machine: its fix round keeps the builder of the round before the moved launch,
+which the launch's record keeps (`built_before`), as the moved session itself leaves
+`cloud-built-N` once its address is known; a first round goes as above. A ticket whose worker program the orchestrator recorded
+keeps it, whatever the switch; one recorded as `auto` follows the switch under any default.
+
+A switch is named in the wake once when it begins, `usage: Claude tight until <time>, starts go
+to Codex` or the same of Codex, and once when it ends; with both tight it says which program
+resets first and when. Each name is a note numbered in turn, whatever the clock says, so the
+wake reads a switch before its end. A tick cut before it kept the switch leaves its note as
+told, and the next tells only a change since; with the kept switch lost, the last note stands for
+it. The tick keeps both allowances in `.local/workflow/usage-switch.json`,
+and `session list` ends with `allowance-claude` and `allowance-codex`: each program's windows
+and whether it is tight, which the readers of the list take for no session. When no start
+was routed under `auto` in a tick of another default, and no ticket is recorded `auto`, the
+switch rests: the list shows no allowance, and the switch is kept, so `auto` coming back names
+only a change since.
 
 ## "Fix the failed check of pull request N: job J of run R, first failing test T"
 
@@ -755,9 +882,11 @@ percent signs; distinct test ids therefore remain distinct groups.
    cannot read without asking, it leaves out and names in the report.
 2. It reads, for the days its sentence names: the day's metrics report,
    `.local/analyses/metrics-<date>.md` in the main checkout, and last week's for comparison;
-   the wake log, `~/.local/state/workflow/wake.log`, and the metrics log beside it; the tick's
-   log (`journalctl --user -u workflow-tick`); the gate's refusals and hand-backs and the
-   tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
+   the wake log, `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation
+   whose sessions carry a prefix), and the metrics log beside it; the tick's log
+   (`journalctl --user -u workflow-tick`; `shipline-tick-<owner>-<name>` for an installation
+   whose sessions carry a prefix, or one installed again since); the gate's refusals and
+   hand-backs and the tick's notes in `.local/workflow/` of the main checkout; the sessions' closing messages, as
    their pull requests' comments and reviews show them (`gh`, reading only); and the earlier
    analyses and `.local/analyses/declined-proposals.md` in the main checkout. It computes no
    numbers of its own: every number it gives is the metrics report's,
@@ -907,8 +1036,8 @@ and its checks have finished, once for each turn of the line, state of main and 
 second pull request with green checks waits for its turn without a nudge. Without
 that note, an idle reviewer still needs a round published after its session started, on the
 current head or a commit the head grew from. The tick records the head under `.local/workflow/`
-and logs each nudge in `~/.local/state/workflow/wake.log`. It leaves owner-blocked sessions
-and unsent input alone; the reviewer reads the results and follows the merge gate rules.
+and logs each nudge in `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation whose sessions carry a prefix).
+It leaves owner-blocked sessions and unsent input alone; the reviewer reads the results and follows the merge gate rules.
 
 For a Codex conflict reviewer, these workflow updates go directly to native Codex, without
 creating an owner reply in the bridge. Both input boxes, pending replies, permission prompts
@@ -959,7 +1088,7 @@ two cases, a still screen and a wait loop that finds itself (below); the full ta
   head, as `idle, no rule: ticket-N (<min> min, last line: <line>)`. The tick types nothing it
   has no rule for; the orchestrator decides.
 
-Each message and line is logged in `~/.local/state/workflow/wake.log`.
+Each message and line is logged in `~/.local/state/workflow/wake.log` (`<prefix>/` in it for an installation whose sessions carry a prefix).
 
 The orchestrator session does what needs judgment:
 
@@ -971,7 +1100,7 @@ The orchestrator session does what needs judgment:
   sent back (`shipline decide allowance N --round R`), a hand-back for judgment and a restart
   of a session (`shipline decide hand-back N` or `shipline decide restart N`, with `--session`,
   `--judgment` and `--message`), and the program of a ticket's next worker
-  (`shipline decide program N claude|codex|cloud`). The script checks each against these
+  (`shipline decide program N claude|codex|cloud|auto`). The script checks each against these
   rules, records it in `.local/workflow/decisions.jsonl` of the main checkout, a refusal too,
   and does the act itself: the label, the `start-plan` line, the entry under `Answers given
   for the owner`, `review-N.allow-round`, the `Worker:` line and `worker-program-N`. When the
@@ -1082,9 +1211,19 @@ The orchestrator session does what needs judgment:
   (`hot_paths`) also waits while another ticket matching the same one runs, a pull request
   waiting in the merge train counting as running then, with or without a session; the wake
   says so as `<N> waits: hot path <path> with <M>`. It gets the label `workflow`,
-  and the worker starts as for any labelled draft. At most one a tick, and only when memory
-  and the load have been under the ceilings of `session start` for 10 minutes, nothing started
-  in the last 5, and the 5-hour usage window allows starts (as in the check-in rule below).
+  and the worker starts as for any labelled draft. A start on the machine goes at most one a
+  tick, and only when memory and the load have been under the ceilings of `session start` for
+  10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
+  the check-in rule below). A start that goes to the cloud (under `cloud`, or under `auto`
+  while the cloud has room, by the same routing as the worker start) waits for none of the
+  machine's ceilings and not for the 5 minutes: only for room in the cloud, as `auto` measures
+  it, and for the usage window. One tick makes several, up to the room left and at most
+  `cloud_starts_per_tick` of `shipline.json` (6 by default), in the same order; each started
+  ticket holds the later ones by its files and hot paths as a running one does, and a ticket
+  the machine holds does not hold a later one that goes to the cloud. A cloud start is no last
+  start for the machine. Until its worker starts it holds its place in the cloud; if that start
+  would go to the machine after all (the cloud filled, or its screen check changed), it waits
+  for the machine's pacing like any start on the machine, so at most one such a tick.
 - The files of a ticket are in `.local/workflow/files-N` of the main checkout, one path a
   line; `shipline ticket-files N` prints them. They are the diff's when the ticket
   has a real diff, the list under a `Files` heading of its description when it has one, and
@@ -1098,7 +1237,10 @@ The orchestrator session does what needs judgment:
   when asked, from `gh pr list --draft --json number,title,labels`, and starts one at once
   when he says so, with `shipline decide start N --owner "<his words>"`.
   The wake's check-in tells it what started and why the next one waits
-  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change,
+  (`608 waits: shares scripts/workflow/merge_gate.py with 563`), a line each, once per change:
+  how many the cloud started (`started 3 in the cloud: 608 (priority high), ...`) and why the
+  next cloud start waits (`611 waits: the cloud (6 cloud starts a tick at most)`, `(no room in
+  the cloud)` or `(the 5-hour usage window)`),
   and from the decision records each held ticket with its reason and age, and the answers
   given and starts refused since the last check-in.
 - A session listed as `limit` is stopped on the usage limit. It is reported as that, never as
@@ -1141,8 +1283,8 @@ The orchestrator session does what needs judgment:
   owner, who may overrule them. The
   check-in names the usage, the `/tmp` file slots, the sessions and the open pull requests; it is delivered as a
   message from a short `claude -p` on Claude Haiku 5.5. The wake itself starts,
-  merges and pushes nothing. What it saw and did is in `~/.local/state/workflow/wake.log`. A
-  check-in is answered by the rules of this section: nothing is started above 85% of the
+  merges and pushes nothing. What it saw and did is in `~/.local/state/workflow/wake.log`
+  (`<prefix>/` in it for an installation whose sessions carry a prefix). A check-in is answered by the rules of this section: nothing is started above 85% of the
   5-hour window unless it resets within the hour.
 - When `ticket_repository` names a second repository as `owner/name`, the wake's ordinary
   check-in also names each open `ticket/` pull request there, draft or ready, whose head
@@ -1204,4 +1346,5 @@ adds to `~/.claude/settings.json` (the owner runs it once).
   The stop also notes when the wait began: after 50 minutes the tick asks a Claude worker or
   reviewer once whether the wait is over (see "For the orchestrator session"). Typing that
   message rings nothing; the stop after it rings as any stop does.
-- A push that could not be sent is written to `~/.local/state/workflow/missed-pushes.log`.
+- A push that could not be sent is written to `~/.local/state/workflow/missed-pushes.log`
+  (`<prefix>/` in it for an installation whose sessions carry a prefix).

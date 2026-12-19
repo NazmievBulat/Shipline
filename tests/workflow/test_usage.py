@@ -75,6 +75,32 @@ def test_an_old_file_is_replaced_by_the_answer_of_anthropic(workflow: Workflow) 
     assert "Bearer tokenOfTheOwner" in (workflow.state / "curl-input").read_text()
 
 
+@pytest.mark.parametrize("figures", [{"five_hour": {"utilization": 0, "resets_at": None},
+                                      "seven_day": {"utilization": 0, "resets_at": None}},
+                                     {"five_hour": "unreadable"}])
+def test_fixed_figures_hold_at_any_age_and_anthropic_is_never_asked(
+    workflow: Workflow, figures: dict[str, object]
+) -> None:
+    cache = workflow.state / "usage-cache.json"
+    cache.write_text(json.dumps({"fixed": True, **figures}))
+    old = time.time() - 3600
+    os.utime(cache, (old, old))
+    workflow.env["WORKFLOW_USAGE_CACHE"] = str(cache)
+    _credentials(workflow)
+    _answering(workflow, json.dumps(_ANSWER))
+
+    done = workflow.run_script("usage")
+
+    assert workflow.calls("curl") == []
+    if "seven_day" in figures:
+        assert done.returncode == 0, done.stderr
+        assert [line.split()[:2] for line in done.stdout.splitlines()] == [
+            ["five_hour", "0"], ["seven_day", "0"]
+        ]
+    else:
+        assert done.returncode != 0 and done.stdout == ""
+
+
 def test_without_a_file_or_a_token_it_fails_and_prints_nothing(workflow: Workflow) -> None:
     done = workflow.run_script("usage")
 

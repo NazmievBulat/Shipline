@@ -162,6 +162,7 @@ def test_every_push_on_its_way_counts_its_last_runs_jobs(demand: Demand) -> None
 
     assert forecast == {
         "at": NOW,
+        "repository": "example-org/example-app",
         "within_minutes": 30,
         "ordinary": 2 + 3 + 1 + 4,
         "docker": 2,
@@ -325,6 +326,23 @@ def test_a_kept_count_that_is_not_one_is_read_again(demand: Demand) -> None:
     assert forecast is not None
     assert forecast["ordinary"] == 2
     assert json.loads(kept.read_text()) == {"71": [2, 0, True]}
+
+
+def test_an_installation_whose_sessions_carry_a_prefix_keeps_its_run_counts_in_its_own_folder(
+    demand: Demand,
+) -> None:
+    """Two repositories' ticks would otherwise each keep only their own counts in one file."""
+    demand.workflow.prefixed("app")
+    demand.cloud(7, "working")
+    demand.pull(7, runs=[_ci(71, 2)])
+
+    forecast = demand.write()
+
+    assert forecast is not None
+    assert forecast["repository"] == "example-org/example-app"
+    kept = demand.forecast.parent / "app" / "ci-demand-runs.json"
+    assert json.loads(kept.read_text()) == {"71": [2, 0, True]}
+    assert not demand.forecast.with_name("ci-demand-runs.json").exists()
 
 
 def test_a_pull_request_without_runs_counts_as_the_others_on_average(demand: Demand) -> None:

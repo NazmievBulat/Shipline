@@ -4,7 +4,9 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/input-box"
 [[ ${1:-} =~ ^(ticket|review)-[0-9]+$ ]] || exit 2
-screen=$(tmux -L "$1" capture-pane -p -e -t "=$1:" 2>/dev/null) || exit 1
+# The session runs under its installation's prefix (`workflow_config.py`, exported by the caller).
+session=${SHIPLINE_SESSION_PREFIX:+$SHIPLINE_SESSION_PREFIX-}$1
+screen=$(tmux -L "$session" capture-pane -p -e -t "=$session:" 2>/dev/null) || exit 1
 if typed=$(claude_input "$screen"); then
   [[ -z $typed ]]
   exit $?

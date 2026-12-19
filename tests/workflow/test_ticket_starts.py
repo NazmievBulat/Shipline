@@ -1,5 +1,6 @@
 """The tick starts the next draft ticket itself, by priority and age, apart from running files."""
 
+import hashlib
 import json
 import shlex
 import subprocess
@@ -221,6 +222,74 @@ def test_a_start_plan_line_is_obeyed(workflow: Workflow) -> None:
     _tick(workflow, moment + 360)
 
     assert _labelled(workflow) == ["8", "7"]
+
+
+@pytest.mark.parametrize("first_merged,still_open", [(9, 10), (10, 9)])
+def test_each_description_dependency_holds_the_start_until_merged(
+    workflow: Workflow, first_merged: int, still_open: int
+) -> None:
+    _draft(workflow, 7, "web", body="After #10\r\n\r\n## Files\r\nweb\r\n\r\nAfter #9\r\n")
+    head = workflow.add_pull_request(9, draft=False, labels=())
+    workflow.add_pull_request(10, draft=False, labels=())
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _tick(workflow, moment)
+
+    assert _labelled(workflow) == []
+    assert _told(workflow) == ["7 waits: 7 after 9, 10 in description"]
+
+    workflow.set_pull_request(first_merged, "MERGED", head)
+    _tick(workflow, moment + 180)
+
+    assert _labelled(workflow) == []
+    assert _told(workflow)[-1] == f"7 waits: 7 after {still_open} in description"
+
+    workflow.set_pull_request(still_open, "MERGED", head)
+    _tick(workflow, moment + 360)
+
+    assert _labelled(workflow) == ["7"]
+
+
+def test_start_plan_and_description_dependencies_are_combined(workflow: Workflow) -> None:
+    _draft(workflow, 7, "web", body="## Files\nweb\n\nAfter #10\nAfter #10\n")
+    head = workflow.add_pull_request(9, draft=False, labels=())
+    workflow.add_pull_request(10, draft=False, labels=())
+    (_notes(workflow) / "start-plan").write_text("7 after 9\n")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _tick(workflow, moment)
+
+    assert _labelled(workflow) == []
+    assert _told(workflow) == ["7 waits: 7 after 9, 10 in start-plan and description"]
+
+    workflow.set_pull_request(10, "CLOSED", head)
+    _tick(workflow, moment + 180)
+
+    assert _labelled(workflow) == []
+    assert _told(workflow)[-1] == "7 waits: 7 after 9 in start-plan"
+
+    workflow.set_pull_request(9, "MERGED", head)
+    _tick(workflow, moment + 360)
+
+    assert _labelled(workflow) == ["7"]
+
+
+def test_only_standalone_description_dependencies_hold_the_start(workflow: Workflow) -> None:
+    _draft(
+        workflow,
+        7,
+        "web",
+        body="After #9.\nStarts After #9\nAfter #9 for setup\n> After #9\n\n## Files\nweb\n",
+    )
+    workflow.add_pull_request(9, draft=False, labels=())
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _tick(workflow, moment)
+
+    assert _labelled(workflow) == ["7"]
 
 
 def test_a_start_plan_line_not_understood_holds_every_start(workflow: Workflow) -> None:
@@ -503,6 +572,72 @@ def test_a_start_by_session_start_counts_as_the_last_start(workflow: Workflow) -
     assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
 
 
+def test_a_prefixed_installation_logs_its_ticket_starts_in_its_own_wake_log(
+    workflow: Workflow,
+) -> None:
+    workflow.prefixed()
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _tick(workflow, moment)
+
+    assert _labelled(workflow) == ["7"]
+    folder = workflow.root / "home" / ".local" / "state" / "workflow"
+    log = (folder / "exampleapp" / "wake.log").read_text()
+    assert f"{moment} ticket start: started 7 (priority medium)" in log
+    assert "ticket start:" not in (
+        (folder / "wake.log").read_text() if (folder / "wake.log").exists() else ""
+    )
+
+
+def test_a_start_of_another_repository_on_the_machine_holds_the_next_start(
+    workflow: Workflow,
+) -> None:
+    """Every installation on the machine shares its memory and processors."""
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    machine.parent.mkdir(parents=True, exist_ok=True)
+    machine.write_text(f"{moment - 299} example-org/other-app\n")
+
+    printed = _tick(workflow, moment)
+
+    assert _labelled(workflow) == []
+    assert "7 waits: a session started in the last 5 minutes" in printed
+
+    _tick(workflow, moment + 180)
+
+    assert _labelled(workflow) == ["7"]
+
+
+def test_a_start_is_noted_for_the_machine_with_its_repository(workflow: Workflow) -> None:
+    workflow.add_pull_request(5, labels=("workflow",))
+    moment = _start_now()
+
+    _tick(workflow, moment)
+
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    assert machine.read_text().split() == [str(moment), "example-org/example-app"]
+
+
+def test_a_pick_notes_its_start_for_the_machine_at_once(workflow: Workflow) -> None:
+    """The worker starts at the next tick; another repository's pick in between sees it coming."""
+    _model(workflow)
+    _draft(workflow, 7, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    _pick(workflow, moment)
+
+    assert _labelled(workflow) == ["7"]
+    machine = workflow.root / "home" / ".local" / "state" / "workflow" / "last-start"
+    assert machine.read_text().split() == [str(moment), "example-org/example-app"]
+
+
 def test_nothing_starts_above_85_percent_of_the_usage_window(workflow: Workflow) -> None:
     _model(workflow)
     _draft(workflow, 7, "web")
@@ -571,6 +706,57 @@ def test_the_files_heading_of_a_description_is_used_without_a_model_call(
     assert _model_calls(workflow) == []
     files = (_notes(workflow) / "files-7").read_text().split()
     assert files == ["web/src/app.tsx", "scripts/workflow/tick"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_dependency_under_the_files_heading_is_skipped(workflow: Workflow, cached: bool) -> None:
+    body = "## Files\nweb\n\nAfter #9"
+    _draft(workflow, 7, "web", body=body)
+    notes = _notes(workflow)
+    if cached:
+        head = workflow.git("rev-parse", "origin/main")
+        digest = hashlib.sha256(body.encode()).hexdigest()[:16]
+        (notes / "files-7").write_text("web\nAfter\n")
+        (notes / "files-7.source").write_text(f"heading {digest} {head}\n")
+
+    _tick(workflow, _start_now())
+
+    assert (notes / "files-7").read_text() == "web\n"
+
+
+def test_a_heading_record_is_reused_within_one_pick(workflow: Workflow) -> None:
+    """A second look at a fetched ticket keeps its heading files without reading the diff again."""
+    body = "## Files\nweb\n\nAfter #9\n"
+    program = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(workflow.script.parent)!r})\n"
+        "from pathlib import Path\n"
+        "import ticket_starts\n"
+        f"files = ticket_starts.Files(Path({str(workflow.repo)!r}))\n"
+        "calls = []\n"
+        "def diff(number):\n"
+        "    calls.append(number)\n"
+        "    if len(calls) > 1:\n"
+        "        raise OSError('the diff was read again')\n"
+        "    return []\n"
+        "files.diff = diff\n"
+        f"pull = {{'number': 7, 'headRefOid': 'head', 'body': {body!r}}}\n"
+        "print(files.of(pull, {'7'}), files.of(pull, {'7'}), len(calls))\n"
+    )
+    _notes(workflow)
+
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", program],
+        cwd=workflow.repo,
+        env=workflow.env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "['web'] ['web'] 1\n"
 
 
 def test_the_model_is_asked_once_per_ticket_until_the_description_changes(

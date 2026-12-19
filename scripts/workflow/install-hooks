@@ -7,8 +7,11 @@
 #
 # A hook that is already there is not added again, and every other setting and hook is left as
 # it is. The settings as they were before the first run are kept beside the file. The hooks call
-# `notify` through the launcher of this Shipline checkout, on the repository's main checkout,
-# whichever worktree this was run from. The link `~/.local/bin/shipline` is pointed at that
+# `notify` through the launcher of this Shipline checkout and name no repository: one set serves
+# every repository installed on the machine, and `notify` works on the repository the session's
+# own environment names (`SHIPLINE_REPO` and its config lookup, which every session is started
+# with), else the one of the folder the session runs in. A hook of an older Shipline, which named
+# one repository, is pointed at this shape. The link `~/.local/bin/shipline` is pointed at that
 # launcher (`launcher-link`). A hook written when the scripts were in the repository is replaced,
 # and kept exactly in `settings.json.shipline-replaced`: `shipline uninstall` puts it back.
 set -euo pipefail
@@ -22,13 +25,12 @@ record=$settings.shipline-replaced
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/launcher-link"
 find_launcher
-remember_config
 # The repository (`workflow_config.py`): SHIPLINE_REPO, else the one of the current folder.
 config=$(python3 "$here/workflow_config.py" shell)
 eval "$config"
 # Through `bash`, quiet and never failing: a session is not disturbed when the checkout no
 # longer has the launcher or the script.
-command="$(config_command_prefix)bash $(printf '%q' "$launcher") --repo $(printf '%q' "$SHIPLINE_REPO") notify 2>/dev/null || true"
+command="bash $(printf '%q' "$launcher") notify 2>/dev/null || true"
 
 before='{}'
 indent=2
@@ -49,12 +51,13 @@ link_launcher
 
 # shellcheck disable=SC2016  # the dollars belong to jq
 after=$(jq --indent "$indent" --arg command "$command" '
-  # Ours is a command of exactly the shape written here, whatever checkouts it names, in whose
-  # paths a character the shell reads is escaped; or of the shape written when the scripts were
-  # in the repository: the one path of its `notify`.
+  # Ours is a command of exactly the shape written here, whatever checkout it names, in whose
+  # path a character the shell reads is escaped; of the shape an older Shipline wrote, with one
+  # repository and its config lookup; or of the shape written when the scripts were in the
+  # repository: the one path of its `notify`.
   def is_ours:
     (.command // "")
-    | test("^((SHIPLINE_CONFIG|XDG_CONFIG_HOME)=([^;&|\\\\ ]|\\\\.)+ )*bash ([^;&|\\\\ ]|\\\\.)+/bin/shipline --repo ([^;&|\\\\ ]|\\\\.)+ notify 2>/dev/null \\|\\| true$")
+    | test("^((SHIPLINE_CONFIG|XDG_CONFIG_HOME)=([^;&|\\\\ ]|\\\\.)+ )*bash ([^;&|\\\\ ]|\\\\.)+/bin/shipline (--repo ([^;&|\\\\ ]|\\\\.)+ )?notify 2>/dev/null \\|\\| true$")
       or test("^bash ([^;&|\\\\]|\\\\.)*/scripts/workflow/notify 2>/dev/null \\|\\| true$");
   def calls_notify($matcher):
     any(.[]?; (.matcher // "") == $matcher and any(.hooks[]?; is_ours));

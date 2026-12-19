@@ -7,6 +7,7 @@ import importlib.util
 import fcntl
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -108,13 +109,24 @@ _DEFAULTS = {
     "review": {"high_effort_paths": []},
     "answer_for_owner_after_minutes": 15,
     "cloud_wake_after_minutes": 30,
+    "cloud_sessions": 20,
+    "codex_workers": 8,
+    "cloud_starts_per_tick": 6,
+    # The fast lane is on, and four prefixes are tested at once.
+    "merge_fast_lane": True,
+    "merge_window": 4,
+    "tight_percent": 85,
+    "weekly_tight_percent": 92,
+    "share_limit": 1,
     # No hot paths, and the conflict reviewer of today.
     "hot_paths": [],
     "conflict_review": None,
     "dependency_watch": None,
     "ticket_repository": None,
+    "session_prefix": None,
     "merge_train": {"queued_limit_minutes": 20},
     "cloud_pre_push": {"suites": {}},
+    "sampled_shards": {},
 }
 
 
@@ -161,6 +173,116 @@ def test_without_a_file_every_value_is_its_default(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
 
     assert _as_json(workflow_config.load(repo)) == _DEFAULTS
+
+
+def test_sampled_shard_jobs_keep_explicit_settings_and_supply_defaults(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"sampled_shards": {
+        "CI: sweeps": {}, "Browser sweeps": {"pull_request": 2, "whole_on_gate": False},
+    }})
+
+    assert _as_json(workflow_config.load(repo))["sampled_shards"] == {
+        "CI: sweeps": {"pull_request": 1, "whole_on_gate": True},
+        "Browser sweeps": {"pull_request": 2, "whole_on_gate": False},
+    }
+
+
+@pytest.mark.parametrize(("value", "error"), [
+    ([], "sampled_shards must be an object"),
+    ({" ": {}}, "must use a base job name"),
+    ({"Sweeps\nsecond line": {}}, "must use a base job name"),
+    ({"Sweeps (4 of 9)": {}}, "must use a base job name"),
+    ({"Sweeps (sampled shard 4 of 9)": {}}, "must use a base job name"),
+    ({"Sweeps": 2}, "sampled_shards.Sweeps must be an object"),
+    ({"Sweeps": {"two\nlines": 2}}, "sampled_shards.Sweeps keys must be printable"),
+    ({"Sweeps": {"count": 2}}, "unknown key sampled_shards.Sweeps.count"),
+    ({"Sweeps": {"pull_request": 0}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"pull_request": True}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"pull_request": 1.5}}, "pull_request must be a positive whole number"),
+    ({"Sweeps": {"whole_on_gate": 1}}, "whole_on_gate must be true or false"),
+])
+def test_invalid_sampled_shard_settings_are_refused(
+    tmp_path: Path, value: Any, error: str,
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"sampled_shards": value})
+
+    with pytest.raises(workflow_config.ConfigError, match=re.escape(error)):
+        workflow_config.load(repo)
+
+
+def test_an_installation_without_a_session_prefix_keeps_unprefixed_names(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+
+    config = workflow_config.load(repo)
+
+    assert config.sessions_prefix == ""
+    assert config.session_name("ticket-4") == "ticket-4"
+    assert "SHIPLINE_SESSION_PREFIX=''\n" in workflow_config.shell(config)
+
+
+def test_the_session_prefix_install_timer_recorded_names_the_sessions(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / ".local/workflow").mkdir(parents=True)
+    (repo / ".local/workflow/session-prefix").write_text("exampleapp\n")
+
+    config = workflow_config.load(repo)
+
+    assert config.session_name("ticket-4") == "exampleapp-ticket-4"
+    assert "SHIPLINE_SESSION_PREFIX=exampleapp\n" in workflow_config.shell(config)
+
+
+def test_the_session_prefix_key_wins_over_the_record_and_may_name_none(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / ".local/workflow").mkdir(parents=True)
+    (repo / ".local/workflow/session-prefix").write_text("exampleapp\n")
+    _write(repo, {"session_prefix": "other"})
+    assert workflow_config.load(repo).session_name("review-4") == "other-review-4"
+
+    _write(repo, {"session_prefix": ""})
+    assert workflow_config.load(repo).session_name("review-4") == "review-4"
+
+
+@pytest.mark.parametrize("word", ["example-app", "Example", "ticket", "hunt", "a" * 13, 7])
+def test_a_session_prefix_that_could_read_as_another_name_is_refused(
+    tmp_path: Path, word: Any
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"session_prefix": word})
+
+    with pytest.raises(workflow_config.ConfigError, match="session_prefix"):
+        workflow_config.load(repo)
+
+
+def test_a_new_installation_s_prefix_is_its_repository_s_name_made_distinct() -> None:
+    derive = workflow_config.derived_session_prefix
+    assert derive("example-owner/example-app") == "exampleapp"
+    assert derive("example-owner/A-Very.Long_Repository-Name") == "averylongrep"
+    assert derive("example-owner/review") == "reviewrepo"
+    # A cloud worker's pane on the machine is `wake-<name>`: no repository is called that.
+    assert derive("example-owner/wake") == "wakerepo"
+    assert derive("example-owner/---") == "repo"
+    assert derive("other-owner/example-app", ["exampleapp"]) == "exampleapp2"
+    assert derive("other-owner/example-app", ["exampleapp", "exampleapp2"]) == "exampleapp3"
+
+
+def test_an_installation_tells_its_own_sessions_from_another_s_on_the_machine(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path)
+    plain = workflow_config.load(repo)
+    assert [plain.own_session(name) for name in ("ticket-7", "wake-cloud-4", "app-ticket-7")] == [
+        "ticket-7",
+        "wake-cloud-4",
+        None,
+    ]
+    _write(repo, {"session_prefix": "app"})
+    prefixed = workflow_config.load(repo)
+    assert [prefixed.own_session(name) for name in ("app-ticket-7", "ticket-7", "app2-ticket-7")] == [
+        "ticket-7",
+        None,
+        None,
+    ]
 
 
 def test_ticket_repository_is_optional_and_exported(tmp_path: Path) -> None:
@@ -402,10 +524,13 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     example = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
 
     def keys(value: Any, prefix: str = "") -> set[str]:
-        # The hunt areas and the suites are named by the repository, not by Shipline.
+        # The repository names its hunt areas, suites and sampled jobs.
         if (
             not isinstance(value, dict)
-            or prefix in (".hunts.areas", ".hunts.settings", ".hunts.area_settings", ".cloud_pre_push.suites")
+            or prefix in (
+                ".hunts.areas", ".hunts.settings", ".hunts.area_settings",
+                ".cloud_pre_push.suites", ".sampled_shards",
+            )
             or prefix.startswith(".commands.")
         ):
             return {prefix}
@@ -426,12 +551,75 @@ def test_the_example_names_every_key(tmp_path: Path) -> None:
     assert example["hunts"]["areas"]
 
 
+@pytest.mark.parametrize("count", [0, 1, 1000])
+def test_the_cloud_and_codex_counts_are_whole_numbers(tmp_path: Path, count: int) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"cloud_sessions": count, "codex_workers": count})
+
+    config = workflow_config.load(repo)
+
+    assert (config.cloud_sessions, config.codex_workers) == (count, count)
+
+
+@pytest.mark.parametrize("count", [0, 1, 1000])
+def test_the_cloud_starts_a_tick_are_a_whole_number(tmp_path: Path, count: int) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"cloud_starts_per_tick": count})
+
+    assert workflow_config.load(repo).cloud_starts_per_tick == count
+
+
+def test_share_limit_defaults_to_one_and_accepts_three(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+
+    assert workflow_config.load(repo).share_limit == 1
+    _write(repo, {"share_limit": 3})
+    assert workflow_config.load(repo).share_limit == 3
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", None])
+def test_share_limit_must_be_a_positive_integer(tmp_path: Path, value: Any) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"share_limit": value})
+
+    with pytest.raises(workflow_config.ConfigError, match="share_limit must be a positive integer"):
+        workflow_config.load(repo)
+
+
+@pytest.mark.parametrize("percent", [0, 50, 100])
+def test_the_tight_lines_of_the_usage_switch_are_whole_per_cents(
+    tmp_path: Path, percent: int
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, {"tight_percent": percent, "weekly_tight_percent": percent})
+
+    config = workflow_config.load(repo)
+
+    assert (config.tight_percent, config.weekly_tight_percent) == (percent, percent)
+
+
 @pytest.mark.parametrize("minutes", [0, 45])
 def test_the_cloud_wake_wait_is_a_whole_number_of_minutes(tmp_path: Path, minutes: int) -> None:
     repo = _repository(tmp_path)
     _write(repo, {"cloud_wake_after_minutes": minutes})
 
     assert workflow_config.load(repo).cloud_wake_after_minutes == minutes
+
+
+@pytest.mark.parametrize(
+    ("given", "lane", "window"),
+    [({}, True, 4), ({"merge_fast_lane": False, "merge_window": 6}, False, 6)],
+)
+def test_the_fast_lane_and_the_merge_window_are_settings(
+    tmp_path: Path, given: dict[str, Any], lane: bool, window: int
+) -> None:
+    repo = _repository(tmp_path)
+    _write(repo, given)
+
+    config = workflow_config.load(repo)
+
+    assert config.merge_fast_lane is lane
+    assert config.merge_window == window
 
 
 @pytest.mark.parametrize("paths", [["("], "^db/", [""], [3]])
@@ -1036,6 +1224,33 @@ def test_a_worktree_reads_the_file_of_the_main_checkout(tmp_path: Path) -> None:
         ('{"cloud_wake_after_minutes": -1}', "cloud_wake_after_minutes"),
         ('{"cloud_wake_after_minutes": 1.5}', "cloud_wake_after_minutes"),
         ('{"cloud_wake_after_minutes": true}', "cloud_wake_after_minutes"),
+        ('{"cloud_sessions": "20"}', "cloud_sessions"),
+        ('{"cloud_sessions": -1}', "cloud_sessions"),
+        ('{"cloud_sessions": 1.5}', "cloud_sessions"),
+        ('{"cloud_sessions": true}', "cloud_sessions"),
+        ('{"cloud_sessions": 1001}', "cloud_sessions"),
+        ('{"codex_workers": "8"}', "codex_workers"),
+        ('{"codex_workers": -1}', "codex_workers"),
+        ('{"codex_workers": false}', "codex_workers"),
+        ('{"codex_workers": 1001}', "codex_workers"),
+        ('{"cloud_starts_per_tick": "6"}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": -1}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": true}', "cloud_starts_per_tick"),
+        ('{"cloud_starts_per_tick": 1001}', "cloud_starts_per_tick"),
+        ('{"merge_fast_lane": "no"}', "merge_fast_lane"),
+        ('{"merge_fast_lane": 0}', "merge_fast_lane"),
+        ('{"merge_fast_lane": null}', "merge_fast_lane"),
+        ('{"merge_window": 0}', "merge_window"),
+        ('{"merge_window": "4"}', "merge_window"),
+        ('{"merge_window": 1.5}', "merge_window"),
+        ('{"merge_window": true}', "merge_window"),
+        ('{"tight_percent": "85"}', "tight_percent"),
+        ('{"tight_percent": -1}', "tight_percent"),
+        ('{"tight_percent": 85.5}', "tight_percent"),
+        ('{"tight_percent": true}', "tight_percent"),
+        ('{"tight_percent": 101}', "tight_percent"),
+        ('{"weekly_tight_percent": 101}', "weekly_tight_percent"),
+        ('{"weekly_tight_percent": false}', "weekly_tight_percent"),
     ],
 )
 def test_a_file_that_cannot_be_read_is_refused_by_name(
@@ -1486,11 +1701,13 @@ def _texts_sent_to_models(workflow: Workflow, high: str = "priority:+high") -> d
 
 # The SHA-256 of each text as the scripts wrote it before they read `shipline.json`; the worker's
 # and the cloud worker's since they ask for the `Owner only:` line of a question to the owner, and
-# the cloud worker's since it is told never to end a turn to wait for an answer.
+# the cloud worker's since it is told never to end a turn to wait for an answer, and since it is
+# told to check every three minutes with one GitHub call per check and to stop when its ticket
+# moved to the machine after its launch, whose minute it is given.
 _TEXTS_BEFORE = {
     "worker": "325cbf877af37ce9da33010ca5fadb43199e42a93e78235e72d234068a61438c",
     # Since it tells a cloud worker to push as one, so its push runs CI's tests.
-    "cloud": "cd523614cb42d86a5f7b72324e18f0cd0aca26721968201015b5610c5db7252f",
+    "cloud": "f38cafb53f152bf8ae0b837f67065c1bcbc784a34488d17488549fee1f20e764",
     "review": "ea932fce613e8e9c075daa884a2adee29b64ee5610f1fcd922f27aa6cd39c49a",
     "wake": "af21558438c99d72e165c8fb8ab4febdd80204e43f532a399697b4131441d080",
 }
@@ -1510,6 +1727,14 @@ def test_with_the_defaults_the_texts_sent_to_models_are_as_before(workflow: Work
     field = f" shipline: {installed}."
     assert field in texts["wake"]
     texts["wake"] = texts["wake"].replace(field, "", 1)
+    # So is the minute of a cloud session's launch, which the description's moved line is
+    # compared with.
+    launched = re.search(
+        r"This session was launched at (\d{4}-\d\d-\d\d \d\d:\d\d) UTC\.", texts["cloud"]
+    )
+    assert launched
+    assert texts["cloud"].count(launched[1]) == 2
+    texts["cloud"] = texts["cloud"].replace(launched[1], "<launched>")
     hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in texts.items()}
     assert hashes == _TEXTS_BEFORE
 
@@ -2149,14 +2374,17 @@ def test_installed_timers_and_hooks_keep_the_config_lookup(workflow: Workflow, s
     key = "SHIPLINE_CONFIG" if source == "explicit" else "XDG_CONFIG_HOME"
     value = str(path) if source == "explicit" else workflow.env[key]
     units = Path(workflow.env.get("XDG_CONFIG_HOME", str(Path(workflow.env["HOME"]) / ".config")))
-    for name in ("workflow-tick", "flow-page"):
+    for name in ("shipline-tick-example-org-example-app", "flow-page"):
         service = (units / "systemd/user" / f"{name}.service").read_text()
         assert f'Environment="{key}={value}"' in service.splitlines()
     settings = json.loads((Path(workflow.env["HOME"]) / ".claude/settings.json").read_text())
     command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert command.startswith(f"{key}={value} bash ")
+    # One set of hooks serves every repository: the lookup comes with the session, which the
+    # tick starts with the one of its timer.
+    assert command.startswith("bash ")
     worktree = workflow.add_worktree(7)
     clean = {k: v for k, v in workflow.env.items() if k not in ("SHIPLINE_CONFIG", "XDG_CONFIG_HOME")}
+    clean |= {key: value, "SHIPLINE_REPO": str(workflow.repo)}
     # Observe the config reached by the hook, even though hooks suppress consumer errors.
     (workflow.script.parent / "notify").write_text(
         'config=$(python3 "$(dirname "$0")/workflow_config.py" shell) || exit 1; '
@@ -2359,6 +2587,13 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original["hunts"].update(settings={"FEATURE_EXAMPLE": "off"},
                              area_settings={"phone": {"FEATURE_EXAMPLE": "on"}})
     original["ticket_repository"] = "example-org/example-tool"
+    original["session_prefix"] = "exampleapp"
+    original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
+    original["merge_fast_lane"] = True
+    original["merge_window"] = 4
+    original["sampled_shards"] = {"CI: sweeps": {"pull_request": 1, "whole_on_gate": True}}
+    original["share_limit"] = 1
+    original.update(tight_percent=85, weekly_tight_percent=92)
     generated = json.loads((_WORKFLOW.parents[1] / "examples/shipline.json").read_text())
     assert generated == original
     _write(repo, generated)
@@ -2366,6 +2601,8 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     expected["values"]["commands"]["pre_train_checks"].update(waits)
     expected["values"]["hunts"].update(original["hunts"])
     expected["values"]["ticket_repository"] = original["ticket_repository"]
+    expected["values"]["session_prefix"] = original["session_prefix"]
+    expected["values"]["sampled_shards"] = original["sampled_shards"]
     assert _as_json(workflow_config.load(repo)) == expected["values"]
 
 

@@ -65,9 +65,11 @@ if (process.argv[2] === "--answers-question") {
   process.exit(0)
 }
 
-const [worktree, name] = process.argv.slice(2)
+// The installation's session prefix, when it has one, names the Codex worker's socket too.
+const [worktree, name, prefix = ""] = process.argv.slice(2)
 if (!worktree || !/^(ticket|review)-[0-9]+$/.test(name ?? "")) process.exit(2)
-const socket = `codex-${name.split("-").at(-1)}`
+if (!/^([a-z0-9]{1,12})?$/.test(prefix)) process.exit(2)
+const socket = `${prefix ? `${prefix}-` : ""}codex-${name.split("-").at(-1)}`
 // Use the same file selection and validation as Bash and Python, including installations.
 function stateFolder() {
   const config = JSON.parse(execFileSync(
