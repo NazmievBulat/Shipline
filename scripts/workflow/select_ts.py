@@ -139,33 +139,47 @@ def _named(text: str, keys: dict[str, set[str]]) -> set[str]:
     return found
 
 
-def _package(root: Path, manifest: str, files: set[str]) -> tuple[str | None, set[str]]:
+class _Files:
+    """The tracked files by folder and by path without a script extension."""
+
+    def __init__(self, files: set[str]):
+        self.entries: dict[str, set[str]] = {}
+        self.bases: dict[str, set[str]] = {}
+        for path in files:
+            folder, name = PurePosixPath(path).parent.as_posix(), PurePosixPath(path).name
+            if PurePosixPath(name).stem in _ENTRIES:
+                self.entries.setdefault(folder, set()).add(path)
+            self.bases.setdefault(path, set()).add(path)
+            if _SCRIPT.fullmatch(name.lower()):
+                self.bases.setdefault(path.rsplit(".", 1)[0], set()).add(path)
+
+    def resolve(self, target: str) -> set[str]:
+        """The files a runner resolves a path to: the file, the path with any script
+        extension, or the folder's `index` script or Jest preset."""
+        base = target.rsplit(".", 1)[0] if _SCRIPT.fullmatch(target.lower()) else target
+        return self.bases.get(target, set()) | self.bases.get(base, set()) | self.entries.get(target, set())
+
+
+def _package(root: Path, manifest: str, files: _Files) -> tuple[str | None, set[str]]:
     """A package's name and the files it resolves to: its `index` script and every path its
     `main`, `module`, `browser`, `types` or `exports` names, wherever that is."""
     folder = PurePosixPath(manifest).parent
-    entries = {path for path in files if PurePosixPath(path).parent == folder
-               and PurePosixPath(path).stem in _ENTRIES}
+    entries = set(files.entries.get(folder.as_posix(), ()))
     try:
         fields = json.loads(_read(root, manifest) or "{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, entries
     if not isinstance(fields, dict):
         return None, entries
     values: list = [fields.get(key) for key in ("main", "module", "browser", "types", "exports")]
-    named = []
     while values:
         value = values.pop()
         if isinstance(value, str):
-            named.append(value)
+            entries |= files.resolve(os.path.normpath((folder / value).as_posix()))
         elif isinstance(value, dict):
             values.extend(value.values())
         elif isinstance(value, list):
             values.extend(value)
-    for value in named:
-        target = os.path.normpath((folder / value).as_posix())
-        stem = target.rsplit(".", 1)[0] if _SCRIPT.fullmatch(target.lower()) else target
-        entries |= {path for path in files if path == target or path.rsplit(".", 1)[0] == stem
-                    or (PurePosixPath(path).parent.as_posix() == target and PurePosixPath(path).stem in _ENTRIES)}
     name = fields.get("name")
     return (name if isinstance(name, str) and name else None), entries
 
@@ -193,9 +207,10 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
         if stem in _ENTRIES and (folder := PurePosixPath(path).parent.name):
             keys.setdefault(folder, set()).add(path)
     packages = {}
+    index = _Files(files)
     for manifest in files:
         if PurePosixPath(manifest).name == "package.json":
-            package, entries = _package(root, manifest, files)
+            package, entries = _package(root, manifest, index)
             packages[PurePosixPath(manifest).parent.as_posix()] = entries
             for word in {PurePosixPath(manifest).parent.name, package} - {None, ""}:
                 keys.setdefault(word, set()).update(entries)
@@ -209,9 +224,7 @@ def named_setup(root: Path, config: dict, files: set[str], specs: frozenset[str]
         named = _named(text, keys)
         if _OWN_FOLDER.search(text):
             folder = PurePosixPath(path).parent
-            named |= packages.get(folder.as_posix(), set()) | {
-                entry for entry in files
-                if PurePosixPath(entry).parent == folder and PurePosixPath(entry).stem in _ENTRIES}
+            named |= packages.get(folder.as_posix(), set()) | index.entries.get(folder.as_posix(), set())
         found |= named
         for chained in sorted(named - read):
             if _CHAIN.fullmatch(PurePosixPath(chained).name.lower()):
