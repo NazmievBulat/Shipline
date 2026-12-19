@@ -2163,6 +2163,9 @@ while read -r number draft base; do
     ((local_starts_held == 0)) || continue
     head=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
+    # The labelled listing is a search, which can show a pull request open for a while after
+    # the gate merged it in this tick. Its own reading is current: a closed one gets no start.
+    [[ ${head%% *} == OPEN ]] || continue
     mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
     if [[ $base == main ]]; then
       ((shadow)) || rm -f "$mark" || { tick_failed; continue; }

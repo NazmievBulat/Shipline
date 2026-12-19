@@ -14,6 +14,8 @@ import pytest
 from workflow_harness import Workflow, instruction
 from workflow.test_usage import _usage_answer
 from workflow.test_merge_health import _empty_branch
+from workflow.test_merge_driver import handed  # noqa: F401  (a fixture)
+from workflow.test_merge_when_current import github  # noqa: F401  (a fixture)
 
 _WORKER = instruction("Implement pull request 7")
 
@@ -2382,3 +2384,32 @@ def test_duplicate_stops_do_not_consume_a_background_wait_twice(workflow: Workfl
     assert not (saved.parent / "ticket-7.idle").exists()
     assert not (saved.parent / "ticket-7.asking").exists()
     assert workflow.pushes() == []
+
+
+# GitHub's labelled listing is a search, which shows a pull request open for a while after its
+# merge. Its own reading of the pull request is current.
+_LAGGING_LISTING = """#!/bin/bash
+if [[ "$1 $2 $3" == "pr list --label" ]]; then
+  printf '[{"number": 7, "isDraft": false, "baseRefName": "main"}]' | jq -r "${12}"
+  exit 0
+fi
+exec "$0-current" "$@"
+"""
+
+
+def test_a_pull_request_the_tick_merged_gets_no_reviewer_in_the_same_tick(handed) -> None:
+    from workflow.test_merge_driver import _folder, _note
+
+    workflow = handed.workflow
+    workflow.fake("gh-current", (workflow.bin / "gh").read_text())
+    workflow.fake("gh", _LAGGING_LISTING)
+    assert _note(workflow).exists()
+
+    done = workflow.run_script("tick")
+
+    assert (workflow.state / "merged").read_text() == "7"
+    assert not _note(workflow).exists()
+    assert _started(workflow) == []
+    assert not (_folder(workflow) / "review-7.start-refused").exists()
+    assert "reviewer start refused" not in done.stdout + done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr
