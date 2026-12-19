@@ -2631,6 +2631,31 @@ def test_a_codex_pick_skips_the_synchronous_claude_probe(workflow: Workflow, pro
     assert not (workflow.state / "legacy-room").exists()
 
 
+@pytest.mark.parametrize("codex_first", [True, False])
+def test_a_codex_selection_counts_as_a_start_for_a_later_claude_pick(
+    workflow: Workflow, codex_first: bool
+) -> None:
+    """A Codex pick launches at the next tick like a Claude pick: a local Claude start later in
+    the same pick would launch beside it, without its 5 minutes since the last start. A Claude
+    start picked first holds no Codex start, which needs no spacing."""
+    _model(workflow)
+    codex, claude = (9, 10) if codex_first else (10, 9)
+    _backend(workflow, codex, f"scripts/example-{codex}.py")
+    _ticket(workflow, claude, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+
+    printed = _pick(workflow, moment, "codex")
+
+    if codex_first:
+        assert _labelled(workflow) == ["9"]
+        assert "10 waits: a session started in the last 5 minutes" in printed
+        assert not (_notes(workflow) / "last-start").exists()
+    else:
+        assert _labelled(workflow) == ["9", "10"]
+        assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
+
+
 @pytest.mark.parametrize("cloud", [False, True])
 def test_a_completed_worker_clears_a_wait_without_a_live_local_pane(
     workflow: Workflow, cloud: bool,

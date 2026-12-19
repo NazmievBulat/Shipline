@@ -1229,11 +1229,13 @@ The orchestrator session does what needs judgment:
   when they wait. Local Claude goes at most one a tick, and only when memory and the load
   have been under the ceilings of `session start` for
   10 minutes, nothing started in the last 5, and the 5-hour usage window allows starts (as in
-  the check-in rule below). A start that goes to the cloud (under `cloud`, or under `auto`
-  while the cloud has room, by the same routing as the worker start) waits for none of the
-  machine's ceilings and not for the 5 minutes: only for room in the cloud, as `auto` measures
-  it, and for the usage window. One tick makes several, up to the room left and at most
-  `cloud_starts_per_tick` of `shipline.json` (6 by default), in the same order; each started
+  the check-in rule below). A Codex start counts as a start for that spacing, a Codex worker
+  selected earlier in the same pick too; Claude's spacing holds no Codex start. A start that
+  goes to the cloud (under `cloud`, or under `auto` while the cloud has room, by the same
+  routing as the worker start) waits for none of the machine's ceilings and not for the 5
+  minutes: only for room in the cloud, as `auto` measures it, and for the usage window. One
+  tick makes several, up to the room left and at most `cloud_starts_per_tick` of
+  `shipline.json` (6 by default), in the same order; each started
   ticket holds the later ones by its files and hot paths as a running one does, and a ticket
   the machine holds does not hold a later one that goes to the cloud. A cloud start is no last
   start for the machine. Until its worker starts it holds its place in the cloud; if that start

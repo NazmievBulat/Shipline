@@ -1597,6 +1597,10 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             if local_decided:
                 continue
             local_decided = True
+            if codex_selected and machine is None and machine_error is None:
+                # A Codex pick launches at the next tick, as this one would: it counts as a start
+                # for Claude's spacing, as a pick does. Claude's spacing never holds Codex.
+                machine = "a session started in the last 5 minutes"
             if machine is None and machine_error is None:
                 # The routing and file checks may have taken minutes. Check Claude's room
                 # just before selecting it while leaving other programs eligible.

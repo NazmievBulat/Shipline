@@ -63,8 +63,8 @@
 #      still apply. A Codex start on the machine follows the Codex count, free memory and the
 #      review reserve, up to `machine_starts_per_tick` (4) a tick, with no load ceiling or
 #      spacing. A local Claude start needs 10 minutes of room and 5 minutes since the last start,
-#      at most one a tick. A cloud start needs room in the cloud and in the usage window, up to
-#      `cloud_starts_per_tick` (6).
+#      at most one a tick; a Codex start counts, one selected earlier in the same pick too. A cloud
+#      start needs room in the cloud and in the usage window, up to `cloud_starts_per_tick` (6).
 #      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
