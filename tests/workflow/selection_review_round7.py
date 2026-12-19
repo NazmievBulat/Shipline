@@ -252,3 +252,60 @@ def test_a_job_s_spec_the_graph_cannot_read_leaves_the_suite_narrow(tmp_path: Pa
     jobs, suite = made.answer("jobs", base), made.answer("ts", base)
     assert jobs["whole"] and "could not be read" in jobs["reasons"][0], jobs
     assert not suite["whole"] and suite["tests"] == ["web/src/other.test.ts"], suite
+
+
+@needs_both
+@pytest.mark.parametrize("where", sorted(ROOTS))
+def test_a_spec_a_source_imports_still_runs_its_job(tmp_path: Path, where: str) -> None:
+    """A Cypress spec that an app module imports is not a leaf. A change it imports, and its
+    own change, still run its job or the whole matrix."""
+    files = {**_TS,
+             "web/cypress/e2e/login.cy.ts": 'import {deep} from "../../src/deep";\nexport const steps = deep;\n',
+             "web/src/app.ts": 'import {steps} from "../cypress/e2e/login.cy";\nexport const app = steps;\n',
+             "web/src/app.test.ts": 'import {app} from "./app";\nexport const seen = app;\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ROOTS[where], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": ["web/cypress/**/*.cy.ts"]}},
+    })
+    for answer in _evaluate(made, [{"web/src/deep.ts"}, {"web/cypress/e2e/login.cy.ts"}]):
+        assert answer["jobs"]["whole"] or "CI: e2e" in _names(answer["jobs"]), answer["jobs"]
+
+
+@needs_both
+def test_a_story_an_untested_page_imports_still_runs_its_job(tmp_path: Path) -> None:
+    files = {"web/tsconfig.json": '{"compilerOptions":{"strict":true,"jsx":"react-jsx"}}',
+             "web/src/Button.tsx": "export const Button = 1;\n",
+             "web/src/Button.test.tsx": 'import {Button} from "./Button";\nexport const seen = Button;\n',
+             "web/src/Button.stories.tsx": 'import {Button} from "./Button";\nexport const Primary = Button;\n',
+             "web/src/playground.tsx": 'import {Primary} from "./Button.stories";\nexport const page = Primary;\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.tsx"]},
+                 "CI: stories": {"ts": ["web/src/**/*.stories.tsx"]}},
+    })
+    button, = _evaluate(made, [{"web/src/Button.tsx"}])
+    assert button["jobs"]["whole"] or "CI: stories" in _names(button["jobs"]), button["jobs"]
+
+
+@needs_both
+@pytest.mark.parametrize(("spec", "glob", "whole"), [
+    # An HTML test page, by its name or by the suffix the job's glob names.
+    ("web/test/login.test.html", "web/test/**", True),
+    ("web/test/login.html", "web/test/**/*.html", True),
+    # A page a folder glob matches by no name of a spec is a fixture.
+    ("web/test/login.html", "web/test/**", False),
+])
+def test_a_job_s_spec_page_runs_whole(tmp_path: Path, spec: str, glob: str, whole: bool) -> None:
+    files = {**_TS, spec: '<script type="module">import {other} from "../src/other.js";</script>\n',
+             "web/test/login.e2e.ts": 'import {other} from "../src/other";\nexport const seen = other;\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web/src"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: browser": {"ts": [glob]}},
+    })
+    for answer in _evaluate(made, [{"web/src/other.ts"}, {"web/src/shared.ts"}]):
+        assert answer["jobs"]["whole"] == whole, answer["jobs"]
+    other, = _evaluate(made, [{"web/src/other.ts"}])
+    assert other["jobs"]["whole"] or "CI: browser" in _names(other["jobs"]), other["jobs"]

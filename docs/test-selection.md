@@ -46,15 +46,19 @@ Use `ts.tests` to supply checkout-relative spec and test globs. Its default disc
 makes the suite whole. A job may name its specs in its `ts` input by its runner's own
 convention, such as Cypress's `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`. The graph
 reads each such script, inside the roots or outside them, as that job's spec: a change the
-spec imports, directly or in turn, runs the job. A spec is a leaf: a matched script that a
-source other than a test or spec imports, such as an app component under a folder glob, is
-placed as a source. `shipline select ts` never returns those specs, since a suite's runner
+spec imports, directly or in turn, runs the job. A matched script that a source other than a
+test or spec imports, such as an app component under a folder glob, still runs its job, but
+does not count as a test importing it: a module only the app imports runs whole, as the
+browser specs reach it through the running app. `shipline select ts` never returns those
+specs, since a suite's runner
 takes only the tests `ts.tests` names, and a spec the graph cannot read makes only the matrix
 whole. A file a job's `ts` input names that looks like a test (by `ts.tests` or by those
 default names) but is not one of the graph's tests, outside the roots or left out of
-`ts.tests`, or a spec format the graph cannot read, such as a `.feature`, `.vue` or `.svelte`
-file, makes the matrix whole: no change would reach it. Declarations and other files that are
-not scripts, such as fixtures, snapshots and pages, are not specs.
+`ts.tests`, or a spec the graph cannot read, makes the matrix whole: no change would reach
+it. Such a spec is a `.feature`, `.vue` or `.svelte` file and the like, a file named as a spec
+(`*.test.html`, `*.cy.*`, `*.e2e.*`, `*.stories.*`), or a file whose suffix the job's glob
+names, such as `*.html`. Declarations and other files a glob matches, such as fixtures,
+snapshots and pages, are not specs.
 Give each job `ts` globs that match only the tests it runs, such as `web/src/**/*.test.ts`,
 and use `paths` for a job that only reads files, such as a linter. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,

@@ -35,6 +35,8 @@ def stray(config: dict, files: set[str]) -> list[str]:
 _UNREADABLE = {".vue", ".svelte", ".feature", ".mdx", ".astro", ".marko", ".coffee", ".elm",
                ".res", ".re"}
 _DECLARATION = re.compile(r".*\.d\.[cm]?ts")
+# A name that marks a spec by its runner's convention, whatever its format.
+_MARKED = re.compile(r".*\.(test|spec|cy|e2e|stories|story)\.[^.]+")
 
 
 def looks_like_test(path: str, config: dict) -> bool:
@@ -52,22 +54,32 @@ def job_specs(config: dict, files: set[str], jobs: list[list[str]]) -> list[set[
     that looks like a test but is not one of the graph's tests, or a spec format the graph
     cannot read, is reached by no change: it is returned instead of the job's specs."""
     held = tests(config, files)
+    # Each file: whether it is a script the graph reads, a spec it cannot read, or a file that
+    # is a spec only where a job's glob names its suffix, such as an HTML test page.
     candidates = []
     for path in sorted(files - held):
         name = PurePosixPath(path).name.lower()
-        if looks_like_test(path, config) or PurePosixPath(name).suffix in _UNREADABLE:
-            candidates.append((path, False))
-        elif _SCRIPT.fullmatch(name) and not _DECLARATION.fullmatch(name):
-            candidates.append((path, True))
+        suffix = PurePosixPath(name).suffix
+        if looks_like_test(path, config) or suffix in _UNREADABLE:
+            candidates.append((path, "unreadable", suffix))
+        elif _SCRIPT.fullmatch(name):
+            if not _DECLARATION.fullmatch(name):
+                candidates.append((path, "script", suffix))
+        elif _MARKED.fullmatch(name):
+            candidates.append((path, "unreadable", suffix))
+        elif suffix:
+            candidates.append((path, "other", suffix))
     answers = []
     for globs in jobs:
+        named = {suffix for glob in globs if (suffix := PurePosixPath(glob.lower()).suffix)}
         specs: set[str] | str = set()
-        for path, script in candidates:
+        for path, kind, suffix in candidates:
             if matches(path, globs):
-                if not script:
+                if kind == "unreadable" or (kind == "other" and suffix in named):
                     specs = path
                     break
-                specs.add(path)
+                if kind == "script":
+                    specs.add(path)
         answers.append(specs)
     return answers
 

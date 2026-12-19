@@ -231,11 +231,21 @@ class Selection:
         if isinstance(loaded, str):
             return loaded
         graph = loaded[0]
-        # A spec is a leaf: a file a job's glob matches that a source other than a test or
-        # spec imports, such as an app component, is a source, placed as one.
-        specs = {spec for spec in self.ts_specs if spec in graph.owners and all(
-            importer in graph.targets or importer in self.ts_specs for importer in graph.reverse.get(spec, ()))}
-        return Graph(graph.owners, graph.imports, {**graph.targets, **{spec: spec for spec in specs}})
+        return Graph(graph.owners, graph.imports, {**graph.targets, **{spec: spec for spec in self.ts_specs}})
+
+    @cached_property
+    def ts_sources(self) -> set[str]:
+        """The jobs' specs that a file other than a test or spec imports, such as an app
+        component a folder glob matches. Each still runs its job when a change reaches it, but
+        it does not count as a test importing it: an app module only the app imports reaches
+        the browser specs through the running app, which no graph shows."""
+        loaded = self.ts_graph
+        if isinstance(loaded, str):
+            return set()
+        graph = loaded[0]
+        return {spec for spec in self.ts_specs if any(
+            importer not in graph.targets and importer not in self.ts_specs
+            for importer in graph.reverse.get(spec, ()))}
 
     @cached_property
     def ts_setup(self) -> set[str]:
@@ -355,7 +365,7 @@ class Selection:
         # A source no test imports, such as an app entry point or one of several data
         # readers, is still unmapped even when another source reaches a test.
         for source in sorted(mapped):
-            if not graph.reached({source}):
+            if not graph.reached({source}) - (self.ts_sources if kind == "ts" else set()):
                 return None, f"no {kind} test imports {source}"
         # A data path may also be an embed or a direct import.
         return graph.reached(mapped), None
