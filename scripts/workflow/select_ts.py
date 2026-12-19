@@ -102,6 +102,12 @@ def setup(path: str, config: dict) -> bool:
     return manifest(path, config) or matches(path, config.get("whole", []))
 
 
+def whole_scripts(config: dict, files: set[str]) -> frozenset[str]:
+    """The scripts `ts.whole` names, inside the roots or not."""
+    return frozenset(path for path in files if matches(path, config.get("whole", []))
+                     and _SCRIPT.fullmatch(PurePosixPath(path).name.lower()))
+
+
 def _trusted(path: Path, checkouts: tuple[Path, ...], tool: str) -> Path:
     resolved = path.resolve()
     if any(resolved.is_relative_to(checkout) for checkout in checkouts):
@@ -132,6 +138,10 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
     if outside := stray(config, files):
         raise Unavailable(f"a TypeScript test is outside ts.roots: {outside[0]}")
     selected = tests(config, files)
+    # A `ts.whole` script runs before the tests wherever it is, such as a Vitest setup file
+    # beside the roots or Cypress's support file, so the modules it imports are setup too: it
+    # is read like a job's spec.
+    specs = frozenset(specs) | whole_scripts(config, files)
     checkouts = (root, *(checkout.resolve() for checkout in checkouts))
     entry = compiler(checkouts)
     node = shutil.which("node")
@@ -893,7 +903,7 @@ try {
   const runtimeCache = ts.createModuleResolutionCache(root, file => file, runtime);
   const pending = new Set(input.files.filter(file => (extension.test(file) || tests.has(file)) &&
     input.roots.some(folder => folder === "." || file.startsWith(folder + "/"))));
-  // A job's specs are read wherever they are.
+  // A job's specs and the scripts `ts.whole` names are read wherever they are.
   for (const file of input.specs) {
     pending.add(file);
   }

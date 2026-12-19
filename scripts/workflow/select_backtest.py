@@ -36,12 +36,29 @@ def recent(root: Path, config: workflow_config.Config, count: int, api=ci_proof.
     return found
 
 
-def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
+# The fields of a note that say where and what failed. A failure on main's parent is the same
+# failure only when its note says the same in all of them: two test files of one package, or
+# two cases failing on one line, are two failures.
+_NOTE_FIELDS = ("path", "start_line", "end_line", "start_column", "end_column", "title", "message")
+# GitHub Actions' own note on every job whose step failed. It repeats the check's conclusion and
+# names no test, so it is no evidence of which test failed.
+_EXIT_NOTE = re.compile(r"Process completed with exit code \d+\.")
+
+
+def _github_exit(note: dict) -> bool:
+    return (note.get("path") == ".github" and not note.get("title")
+            and isinstance(note.get("message"), str) and bool(_EXIT_NOTE.fullmatch(note["message"])))
+
+
+def _test_evidence(note: dict, selection: Selection) -> tuple[str, str, str] | None:
+    """The selector and test a failure note names, and the note itself, which tells this
+    failure from another of the same test."""
+    identity = json.dumps([note.get(field) for field in _NOTE_FIELDS], sort_keys=True, default=str)
     if note.get("title") == "Shipline failing test":
         try:
             fields = json.loads(note["message"])
             kind, test = fields["selector"], fields["test"]
-            return (kind, test) if kind in SELECTORS and isinstance(test, str) else None
+            return (kind, test, identity) if kind in SELECTORS and isinstance(test, str) else None
         except (TypeError, KeyError, ValueError, RecursionError):
             return None
     path = note.get("path")
@@ -51,7 +68,7 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
         import select_ts
 
         if path in select_ts.tests(selection.config.ts, {path}):
-            return "ts", path
+            return "ts", path, identity
     if selection.config.go:
         from selection import Graph
 
@@ -60,7 +77,7 @@ def _test_evidence(note: dict, selection: Selection) -> tuple[str, str] | None:
             packages = {graph.targets[owner] for owner in graph.owners.get(path, ())
                         if owner in graph.targets}
             if path.endswith("_test.go") and len(packages) == 1:
-                return "go", packages.pop()
+                return "go", packages.pop(), identity
     return None
 
 
@@ -77,19 +94,20 @@ def _main_checks(config: workflow_config.Config, sha: str, api, branches: dict[i
 
 def _identified(config: workflow_config.Config, check: dict, selection: Selection, api):
     notes = api(f"{config.api}/check-runs/{int(check['id'])}/annotations?per_page=100")
-    failure_notes = [note for note in notes if note.get("annotation_level") == "failure"
-                     or note.get("title") == "Shipline failing test"]
+    failure_notes = [note for note in notes if (note.get("annotation_level") == "failure"
+                     or note.get("title") == "Shipline failing test") and not _github_exit(note)]
     return failure_notes, {_test_evidence(note, selection) for note in failure_notes}
 
 
 def _parent(config: workflow_config.Config, base: str, selection: Selection, api,
             branches: dict[int, str | None], name: str) -> tuple[str, set] | None:
     """What main's parent showed for a check: ("success", set()) when any attempt passed,
-    ("failure", the tests every attempt failed) when no attempt passed and at least one on
-    main failed, or None for no failure there. A test is only in that set when each attempt, a
-    re-run included, failed and named it: one that passed on a re-run, or that an attempt
-    failed without naming, or that an attempt which neither passed nor failed (cancelled,
-    skipped) left open, does not show that the next merge's failure came from before it."""
+    ("failure", the failures every attempt showed, each a selector, a test and its note) when
+    no attempt passed and at least one on main failed, or None for no failure there. A failure
+    is only in that set when each attempt, a re-run included, failed with that very note: one
+    that passed on a re-run, or that an attempt failed without naming, or that an attempt which
+    neither passed nor failed (cancelled, skipped) left open, does not show that the next
+    merge's failure came from before it."""
     # An attempt whose suite has no recorded branch may be main's: it can pass a test or leave
     # it open, but only an attempt on main shows a failure.
     checks = [(check, branch) for check, branch in _main_checks(config, base, api, branches)
@@ -146,7 +164,7 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
                     yield hit, f"{name} was included in the job matrix{why}"
             else:
                 yield "UNVERIFIED", f"{name} has failure evidence without a selected test identifier"
-        for kind, test in sorted(caused - {None}):
+        for kind, test in sorted({(kind, test) for kind, test, _ in caused - {None}}):
             if kind not in suites:
                 yield "UNVERIFIED", f"{name} names unconfigured selector {kind} for {test}"
             elif not (suites[kind].whole or test in suites[kind].tests):

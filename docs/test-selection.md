@@ -64,7 +64,9 @@ and use `paths` for a job that only reads files, such as a linter. Put test runn
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs, and so does every module that
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
-file names by its path, such as a test config's `globalSetup`. A package manifest or lockfile
+file names by its path, such as a test config's `globalSetup`. A `ts.whole` script is read
+wherever it is, inside the roots or not, such as a Vitest setup file beside them or a Cypress
+support file; if one cannot be read, the selection runs whole. A package manifest or lockfile
 outside the roots, such as a workspace package's `package.json`, is an input of every file
 the graph holds below it, since it decides which file an import of that package runs.
 
@@ -340,11 +342,15 @@ titled `Shipline failing test` with a JSON message such as
 argument returned in `tests`. The exact check name identifies an omitted matrix row or
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
-against a merge only when main's parent did not show it: a test the same check already failed
-in every attempt on the parent is printed as `EARLIER` and charged to no merge. Every attempt
-on main, or in a suite with no recorded branch, must have failed and named that test: one
+against a merge only when main's parent did not show it: a failure the same check already
+showed in every attempt on the parent is printed as `EARLIER` and charged to no merge. It is
+the same failure only when the annotation is the same: its path, lines, columns, title and
+message. Another test file of the same Go package, another line or another message is a new
+failure. Every attempt
+on main, or in a suite with no recorded branch, must have failed and shown that note: one
 the parent passed on a re-run, that another attempt failed without naming, or that a
-cancelled attempt left open is still the merge's. Checks on other branches are not main's. A failure whose check has no passing result
+cancelled attempt left open is still the merge's. Checks on other branches are not main's. GitHub's own note on a failed job, "Process completed
+with exit code N." at `.github`, names no test and is not counted. A failure whose check has no passing result
 on the parent has no established cause, so a selection that ran it is
 `UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 

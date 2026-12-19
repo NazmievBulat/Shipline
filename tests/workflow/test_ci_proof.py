@@ -1699,15 +1699,18 @@ def test_selection_requires_a_compiler_outside_the_target_checkout(selection_rep
 from workflow import (  # noqa: E402
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
     selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
-    selection_break_134_round6b, selection_properties, selection_review, selection_review_round6,
-    selection_review_round7)
+    selection_break_134_round6b, selection_break_134_round7, selection_properties, selection_review,
+    selection_review_round6, selection_review_round7, selection_review_round8)
 
 go_repo = selection_break_134.go_repo
 reader_answers = selection_properties.reader_answers
 source_answers = selection_review_round6.source_answers
-globals().update({name: value for module in (
-    selection_break_134, selection_break_134_round2, selection_break_134_round3,
-    selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
-    selection_break_134_round6b, selection_properties, selection_review, selection_review_round6,
-    selection_review_round7)
-                  for name, value in vars(module).items() if name.startswith("test_")})
+# A test whose name an earlier module already took is collected under its module's name too.
+for _module in (
+        selection_break_134, selection_break_134_round2, selection_break_134_round3,
+        selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
+        selection_break_134_round6b, selection_break_134_round7, selection_properties, selection_review,
+        selection_review_round6, selection_review_round7, selection_review_round8):
+    for _name, _value in vars(_module).items():
+        if _name.startswith("test_"):
+            globals()[_name if _name not in globals() else f"{_name}_{_module.__name__.rsplit('.', 1)[1]}"] = _value

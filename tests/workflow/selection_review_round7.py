@@ -158,7 +158,7 @@ for attempts in ATTEMPTS:
             return {"head_branch": None}
         raise AssertionError(path)
     found = backtest._parent(SimpleNamespace(api="api"), "parent", None, api, {}, "CI: tests")
-    out.append(None if found is None else [found[0], sorted(test for _, test in found[1])])
+    out.append(None if found is None else [found[0], sorted(test for _, test, _ in found[1])])
 print(json.dumps(out))
 """
 
