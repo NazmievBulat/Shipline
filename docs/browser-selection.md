@@ -21,10 +21,9 @@ checkout path per line, or separated by NUL bytes), and prints one JSON object:
 
 Run the whole browser suite when `whole` is true. Otherwise pass `tests` to the suite's runner;
 an empty list with `whole: false` needs no browser specs. To use it as the browser suite's
-selection, set `cloud_pre_push.suites.browser.select` to `shipline select browser`, or
-`commands.browser_tests_for_changes` to
-`{"run": "shipline select browser", "form": "json", "field": "tests"}` (a plain string there
-is read one spec a line). A path that cannot be passed to a runner as an argument (one
+selection, set `cloud_pre_push.suites.browser.select` to `shipline select browser`, which reads
+`whole` as well as `tests`. A command that passes on the spec list alone would read a `whole`
+answer as no specs at all. A path that cannot be passed to a runner as an argument (one
 starting with `-`, or holding a line break) runs the whole suite.
 
 ## Settings
@@ -214,6 +213,11 @@ load it:
 An import Shipline cannot follow, such as a computed `import(name)`, a missing file, a
 pattern import of more than three `*`, `**` or `+`, or a `.vue` or `.svelte` component, keeps that closure open: every file of `sources` may be in it.
 A changed source file that no closure holds then selects the specs whose closures are open.
+Code that no screen, spec, test or story loads by a known import is placed so only when an
+unknown import may name it: a computed one, or one whose last part is its name
+(`@/widgets/Widget` for `web/src/widgets/Widget.tsx`); otherwise a tool may load it, and it
+runs the whole suite. A deleted module is placed by the change base as above, open closures
+or not.
 
 ## Reading the reasons
 
@@ -228,7 +232,7 @@ for every change:
 | `web/e2e/helpers.ts: held by the specs that import it; 2 specs` | A helper. |
 | `web/e2e/home.spec.ts: a spec; 1 spec` | The spec itself. |
 | `web/src/locales/en/results.json: namespace results, used by 1 module; 3 specs` | Selected by its namespace. |
-| `web/src/pages/Draft.tsx: may be loaded where an import is unknown (web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec` | An open closure. Make the import followable (an alias, a tracked file) to narrow it. |
+| `web/src/lib/generated.ts: may be loaded where an import is unknown (web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec` | An open closure. Make the import followable (an alias, a tracked file) to narrow it. |
 | `web/src/components/Unused.tsx: no route, page or spec loads it; 0 specs` | No spec can reach it (only a unit test imports it). When some specs run for every change, the reason adds `beyond the specs that run for every change`. |
 | `server/results/handler.go: server change, by the server command; 1 spec` | The server command's answer. |
 | `web/e2e/broken.spec.ts:4: a goto destination cannot be resolved; web/e2e/broken.spec.ts runs for every change` | Make that address resolvable to narrow the spec. |

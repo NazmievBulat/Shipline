@@ -452,14 +452,20 @@ def test_an_import_that_names_no_tracked_file_keeps_a_route_open(tmp_path: Path)
         "export function Profile() {\n"
         "  return <p>{generated}</p>;\n"
         "}\n"
-    ), "web/src/pages/Draft.tsx": "export const draft = 1;\n"})
+    ), "web/src/pages/Draft.tsx": "export const draft = 1;\n",
+       "web/src/lib/generated.ts": "export const generated = 1;\n"})
 
-    # A file no page imports may still be the one the missing import stands for.
-    answer = _select(root, "web/src/pages/Draft.tsx")
+    # A file no page imports may still be the one the missing import stands for: one of its name.
+    answer = _select(root, "web/src/lib/generated.ts")
     assert answer["tests"] == ["web/e2e/settings.spec.ts"]
     assert answer["reasons"] == [
-        "web/src/pages/Draft.tsx: may be loaded where an import is unknown "
+        "web/src/lib/generated.ts: may be loaded where an import is unknown "
         "(web/src/pages/Profile.tsx:1: an import names no tracked file); 1 spec"]
+    # Code of another name that no screen loads may be a tool's.
+    answer = _select(root, "web/src/pages/Draft.tsx")
+    assert answer["whole"]
+    assert answer["reasons"] == ["web/src/pages/Draft.tsx: no screen, spec, test or story loads it, and a tool "
+                                 "may load it by configuration; name it under whole or ignore"]
 
 
 def test_an_unreadable_router_gives_whole_with_its_line(tmp_path: Path) -> None:
@@ -1387,3 +1393,86 @@ def test_a_large_constant_object_is_read_in_linear_time(tmp_path: Path) -> None:
     started = time.monotonic()
     _select(root, "web/src/pages/Profile.tsx")
     assert time.monotonic() - started < 5
+
+
+_ROOT_PAGE = {"web/login.html": '<!doctype html><html><body><script type="module" src="./design/buttons.tsx">'
+                                "</script></body></html>\n"}
+
+
+@pytest.mark.parametrize(("start", "changed"), [("/", "web/src/pages/Home.tsx"),
+                                                ("/settings", "web/src/pages/Settings.tsx")])
+def test_a_start_after_an_unknown_origin_is_matched_against_the_routes_beside_a_root_page(
+    tmp_path: Path, start: str, changed: str
+) -> None:
+    config = {**CONFIG, "pages": {**CONFIG["pages"], "/login.html": "web/login.html"}}
+    root = _app(tmp_path, {**_ROOT_PAGE, "web/e2e/base.spec.ts": 'import {test} from "@playwright/test";\n'
+                           'test("b", async ({page, baseURL}) => { await page.goto(`${baseURL}' + start + '`); });\n'})
+
+    assert "web/e2e/base.spec.ts" in _picked(root, changed, config=config)
+
+
+_KIT = 'import {test} from "@playwright/test";\nimport {signIn} from "@example/e2e-kit";\n'
+
+
+@pytest.mark.parametrize("code", [
+    'test("k", async ({page}) => { await signIn({page, user: "admin"}); await page.goto("/about"); });\n',
+    'class P { constructor(readonly page) {} async open() { await signIn(this.page); await this.page.goto("/about"); } }\n'
+    'test("k", async ({page}) => { await new P(page).open(); });\n',
+], ids=["in-an-object", "this-page"])
+def test_a_package_function_given_the_page_anyhow_makes_the_spec_run_for_every_change(tmp_path: Path, code: str) -> None:
+    root = _app(tmp_path, {"web/e2e/kit.spec.ts": _KIT + code})
+
+    answer = _select(root, "web/src/pages/Settings.tsx")
+    assert "web/e2e/kit.spec.ts" in answer["tests"], answer
+    assert any("signIn from a package is given the page" in reason for reason in answer["reasons"])
+
+
+def test_a_package_function_given_what_the_page_holds_does_not_navigate(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/kit.spec.ts": _KIT.replace("signIn", "format") +
+                           'test("k", async ({page}) => { format(page.url()); await page.goto("/about"); });\n'})
+
+    assert "web/e2e/kit.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_link_written_with_the_router_basename_is_followed(tmp_path: Path) -> None:
+    router = (APP / "web/src/router.tsx").read_text().replace("\n]);", '\n], {basename: "/app"});')
+    root = _app(tmp_path, {
+        "web/src/router.tsx": router,
+        "web/src/pages/Home.tsx": 'export function Home() { return <a href="/app/settings">Settings</a>; }\n',
+        "web/e2e/home.spec.ts": 'import {test} from "@playwright/test";\n'
+                                'test("h", async ({page}) => { await page.goto("/app/"); });\n',
+    })
+    assert "basename" in router
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+_OPEN = {"web/src/pages/Profile.tsx": 'import {x} from "@/missing";\nexport function Profile() { return <p>{x}</p>; }\n'}
+
+
+@pytest.mark.parametrize("extra", [{"web/src/setupProxy.js": 'module.exports = (app) => app.use("/api", () => {});\n'},
+                                   {}], ids=["tool-loaded", "deleted-without-a-base"])
+def test_a_whole_answer_stands_beside_an_open_closure(tmp_path: Path, extra: dict[str, str]) -> None:
+    assert _select(_app(tmp_path / "plain", extra), "web/src/setupProxy.js")["whole"]
+
+    answer = _select(_app(tmp_path / "open", {**extra, **_OPEN}), "web/src/setupProxy.js")
+    assert answer["whole"], answer
+
+
+def test_a_custom_command_chained_on_a_subject_is_followed(tmp_path: Path) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/support/commands.ts": 'Cypress.Commands.add("openSettings", {prevSubject: "optional"}, () => '
+                                       '{ cy.visit("/settings"); });\n',
+        "web/e2e/probe.cy.ts": 'describe("p", () => { it("x", () => { cy.visit("/about"); '
+                               'cy.get("body").openSettings(); }); });\n',
+    })
+
+    answer = _select(root, "web/src/pages/Settings.tsx")
+    assert "web/e2e/probe.cy.ts" in answer["tests"], answer
+    assert "web/e2e/probe.cy.ts" not in _select(root, "web/src/pages/Results.tsx")["tests"]
+
+
+def test_the_docs_do_not_offer_a_command_form_that_drops_whole() -> None:
+    docs = (Path(__file__).resolve().parents[2] / "docs/browser-selection.md").read_text()
+
+    assert '"field": "tests"' not in docs

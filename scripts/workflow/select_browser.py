@@ -1310,13 +1310,13 @@ def _matches(path: list[str], parts: tuple[tuple[str, str], ...]) -> bool:
     return fits(0, 0)
 
 
-def matching(shape: Shape, patterns: list[Pattern]) -> list[Pattern]:
+def matching(shape: Shape, patterns: list[Pattern], *, parents: bool = True) -> list[Pattern]:
     found = [item for item in patterns for path in addresses(shape) if _matches(path, item.parts)]
     found = list(dict.fromkeys(found))
     # A catch-all route stands for an address only when no other route does.
     specific = [item for item in found if not item.catch_all]
-    if specific:
-        return specific
+    if specific or not parents:
+        return specific or found
     # A route whose children the router does not show (`children: dashboardRoutes`, kept in
     # another module) renders the addresses under its own: `/dashboard/stats` is `/dashboard`'s.
     parents = [item for item in patterns if not item.catch_all and item.parts for path in addresses(shape)
@@ -1434,6 +1434,9 @@ class Project:
         self.addressed: dict[tuple, frozenset] = {}
         # Each object literal's members, read once: a lookup of each member would read them again.
         self.entries: dict[tuple[int, tuple[int, int]], tuple[Module, list]] = {}
+        # The imports read that name no tracked file, and whether any import could not be read.
+        self.unnamed: set[str] = set()
+        self.computed = False
         self.aliases = sorted((config.get("aliases") or {}).items(), key=lambda item: -len(item[0]))
         self._folders: set[str] | None = None
         self._workspaces: list[tuple[str, str]] | None = None
@@ -1751,6 +1754,7 @@ class Project:
             if item.pattern:
                 matched = self._pattern_files(path, item.specifier)
                 if matched is None:
+                    self.computed = True
                     unknown.append(f"{path}:{item.line + offset}: an import pattern cannot be read")
                 else:
                     found |= matched
@@ -1759,9 +1763,21 @@ class Project:
             if target:
                 found.add(target)
             elif target is None:
+                self.unnamed.add(item.specifier)
                 unknown.append(f"{path}:{item.line + offset}: an import names no tracked file")
         for line, what in module.unknown:
+            self.computed = True
             unknown.append(f"{path}:{line + offset}: {what}")
+
+    def may_name(self, path: str) -> bool:
+        """Whether an import the selector could not place may load `path`: a computed one, or
+        one whose last part is the module's name (`@/widgets/Widget`), or its folder's for an
+        `index` module."""
+        stem = PurePosixPath(path).stem.split(".")[0]
+        if stem == "index":
+            stem = PurePosixPath(path).parent.name
+        return self.computed or any(
+            specifier.rstrip("/").rsplit("/", 1)[-1].split(".")[0] == stem for specifier in self.unnamed)
 
     def closure(self, starts: set[str] | frozenset[str], stop: frozenset[str] = frozenset(),
                 router: str | None = None) -> Closure:
@@ -2226,7 +2242,9 @@ class Project:
                 for at in range(len(tokens) - 8):
                     if [token.value for token in tokens[at:at + 6]] == ["Cypress", ".", "Commands", ".", "add", "("] \
                             and tokens[at + 6].kind == "string" and _is(tokens[at + 7], ","):
-                        function = module.function_at(at + 8)
+                        # The function is the last argument: `add("name", {prevSubject: true}, fn)`.
+                        spans = module.arguments(at + 5)
+                        function = module.function_at(spans[-1][0]) if len(spans) > 1 else None
                         if function is not None:
                             found[tokens[at + 6].value] = (module, function)
             self._commands = found
@@ -2760,7 +2778,11 @@ class Selector:
 
     def matched(self, shape: Shape) -> list[Pattern]:
         if shape not in self._matched:
-            self._matched[shape] = matching(shape, [route.pattern for route in self.routes])
+            # A plain link (`<a href="/app/settings">`) carries the router's base; a router link
+            # does not: either stands.
+            patterns = [route.pattern for route in self.routes]
+            found = list(dict.fromkeys(item for variant in self.based(shape) for item in matching(variant, patterns)))
+            self._matched[shape] = [item for item in found if not item.catch_all] or found
         return self._matched[shape]
 
     @property
@@ -2857,13 +2879,17 @@ class Selector:
         for shape in sorted(shapes, key=_text):
             if not address_like(shape, origin=True) and not _text(shape).startswith("\0"):
                 shape = ("/",) + shape
-            opened = matching(shape, list(page_patterns))
+            opened = matching(shape, list(page_patterns), parents=False)
             if opened:
                 pages |= {page_patterns[item] for item in opened}
-                continue
+                if not _text(shape).startswith("\0"):
+                    continue
             found = set()
             for variant in self.based(shape):
                 found |= set(matching(variant, patterns))
+            if opened and not found:
+                # `${baseURL}/`: a leading part that stands for an origin or a segment.
+                continue
             app = True
             start_routes |= found
             if not found:
@@ -3024,8 +3050,19 @@ class Selector:
             if unknown_reason:
                 text += f", and may be loaded where an import is unknown ({unknown_reason})"
             return picks, text
-        if picks:
+        if picks and path in self.files and path.endswith(CODE) and not _TESTS.search(path) \
+                and path not in self.anchored and project.may_name(path):
+            # Code no screen loads by a known import, that an unknown import may name.
             return picks, f"may be loaded where an import is unknown ({unknown_reason})"
+        found, reason = self._unheld(path, inside)
+        if not picks or found is None:
+            return found, reason
+        text = f"may be loaded where an import is unknown ({unknown_reason})"
+        return picks | found, text + (f"; {reason}" if found else "")
+
+    def _unheld(self, path: str, inside: bool) -> tuple[set[str] | None, str]:
+        """The answer for a file no spec's reach holds."""
+        project = self.project
         if path not in self.files and inside and path.endswith(CODE):
             # A module is loaded by an import, a pattern import (`import.meta.glob`, which loads
             # what its folder holds) or a setting. An import's file changed too, and its own
@@ -3274,6 +3311,10 @@ class _Runner:
                     and index >= 2 and _named(tokens[index - 2], "cy") \
                     and not (index > 2 and _is(tokens[index - 3], ".", "?.")):
                 self.cypress(module, index, scope, depth)
+            elif dotted and following is not None and _is(following, "(") and token.value not in NAVIGATION \
+                    and token.value not in CYPRESS_COMMANDS and token.value in project.commands():
+                # `cy.get("body").openSettings()`: a custom command on a subject.
+                self.cypress(module, index, scope, depth)
             elif dotted and token.value in NAVIGATION and following is not None and _is(following, "(") \
                     and not self.local(module, index - 2, scope):
                 spans = module.arguments(index + 1)
@@ -3319,8 +3360,17 @@ class _Runner:
         if self.project.find(module, name, self.project.scope_at(module, index, scope)) is not None:
             return
         pages = _page_names(module)
-        if any(end - start == 1 and tokens[start].kind == "name" and tokens[start].value in pages
-               for start, end in module.arguments(opened)):
+
+        def page(at: int) -> bool:
+            # `page`, `{page}`, `{page: page}`, `this.page`; not `page.url()` nor a `page:` key.
+            token = tokens[at]
+            if token.kind != "name" or token.value not in pages:
+                return False
+            if at + 1 < len(tokens) and _is(tokens[at + 1], ":", ".", "?."):
+                return False
+            return not (at > 0 and _is(tokens[at - 1], ".", "?.")) or (at > 1 and _named(tokens[at - 2], "this"))
+
+        if any(page(at) for start, end in module.arguments(opened) for at in range(start, end)):
             self.unresolved.append(f"{module.path}:{tokens[index].line}: {name} from a package is given the page")
 
     def local(self, module: Module, index: int, scope: Scope) -> bool:
