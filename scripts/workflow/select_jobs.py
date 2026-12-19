@@ -190,9 +190,30 @@ class Selection:
     def ts_graph(self) -> tuple[Graph, set[str]] | str:
         try:
             return select_ts.graph(self.root, self.config.ts, self.files,
-                                   (self.config.main, self.live_checkout))
+                                   (self.config.main, self.live_checkout), frozenset(self.ts_specs))
         except Unavailable as error:
             return str(error)
+
+    @cached_property
+    def ts_specs(self) -> set[str]:
+        """The specs jobs name by their runner's own convention, such as `*.cy.ts`."""
+        specs = set()
+        for part in job_parts(self.config.jobs or {}):
+            if self.config.ts and (globs := part.inputs.get("ts")):
+                found = select_ts.job_specs(self.config.ts, self.files, globs)
+                specs |= found if isinstance(found, set) else set()
+        return specs
+
+    @cached_property
+    def ts_job_graph(self) -> Graph | str:
+        """The TypeScript graph whose tests are the configured tests and the jobs' own specs.
+        Only the job matrix places those specs; a suite's runner never takes them."""
+        loaded = self.ts_graph
+        if isinstance(loaded, str):
+            return loaded
+        graph = loaded[0]
+        return Graph(graph.owners, graph.imports,
+                     {**graph.targets, **{spec: spec for spec in self.ts_specs if spec in graph.owners}})
 
     @cached_property
     def ts_setup(self) -> set[str]:
@@ -280,7 +301,9 @@ class Selection:
             graph, setup = self.go_graph, set()
         else:
             loaded = self.ts_graph
-            graph, setup = (loaded, set()) if isinstance(loaded, str) else (loaded[0], self.ts_setup)
+            # The job matrix, which sets `unclaimed` off, also places the jobs' own specs.
+            graph, setup = ((loaded, set()) if isinstance(loaded, str)
+                            else (loaded[0] if unclaimed else self.ts_job_graph, self.ts_setup))
         if isinstance(graph, str):
             return None, graph
         if sources & setup:
@@ -513,12 +536,13 @@ class Selection:
             self.files
             if self.whole:
                 return full(self.whole)
-            # A test a job names that the graph does not hold, outside the roots or left out
-            # of `ts.tests`, is reached by no change.
-            if self.config.ts and (unheld := select_ts.unheld(self.config.ts, self.files)):
+            # A file a job's `ts` input names that is not one of the graph's tests, outside the
+            # roots, left out of `ts.tests` or named by a runner's own convention, is reached by
+            # no change.
+            if self.config.ts:
                 for part in parts:
                     if globs := part.inputs.get("ts"):
-                        if outside := next((path for path in unheld if matches(path, globs)), None):
+                        if isinstance(outside := select_ts.job_specs(self.config.ts, self.files, globs), str):
                             raise Unavailable(f"{part.name} runs a TypeScript test the graph does not hold: "
                                               f"{outside}")
             # One scan finds the files naming every changed file and every reader of one.

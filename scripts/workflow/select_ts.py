@@ -2,8 +2,9 @@
 
 import json
 import os
+import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from selection import GRAPH_SECONDS, Graph, Unavailable, inside, matches, run, under
 
@@ -29,12 +30,44 @@ def stray(config: dict, files: set[str]) -> list[str]:
     return sorted(path for path in files if not roots(path, config) and matches(path, config["tests"]))
 
 
-def unheld(config: dict, files: set[str]) -> list[str]:
-    """Files that look like tests, by `ts.tests` or by the default spec and test names, that are
-    not the graph's tests. A job whose `ts` input names one runs a test no change reaches."""
+# Files no test runner runs: documents, images, snapshots and plain data, and declarations.
+_INERT = {".md", ".markdown", ".rst", ".adoc", ".txt", ".json", ".jsonc", ".json5", ".snap",
+          ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".pdf", ".csv", ".tsv",
+          ".golden", ".map"}
+_DECLARATION = re.compile(r".*\.d\.[cm]?ts")
+
+
+def inert(path: str) -> bool:
+    name = PurePosixPath(path).name.lower()
+    return PurePosixPath(name).suffix in _INERT or bool(_DECLARATION.fullmatch(name))
+
+
+def looks_like_test(path: str, config: dict) -> bool:
+    return matches(path, [*config.get("tests", []), *_TESTS])
+
+
+def unheld(config: dict, files: set[str], globs: list[str]) -> list[str]:
+    """Files a job's `ts` globs match that are not the graph's tests, other than files no
+    runner runs. The job may run such a file, whatever its runner's naming."""
     held = tests(config, files)
-    globs = [*config.get("tests", []), *_TESTS]
-    return sorted(path for path in files - held if matches(path, globs))
+    return sorted(path for path in files - held if not inert(path) and matches(path, globs))
+
+
+_SCRIPT = re.compile(r".*\.[cm]?[jt]sx?")
+
+
+def job_specs(config: dict, files: set[str], globs: list[str]) -> set[str] | str:
+    """The specs a job's `ts` globs name by its runner's own convention, such as Cypress's
+    `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`: scripts that do not look like tests.
+    The graph reads them, inside the roots or not, as that job's tests. A file that looks like
+    a test but is not one of the graph's tests, or a file the graph cannot read, is reached by
+    no change: the reason is returned instead."""
+    specs = set()
+    for path in unheld(config, files, globs):
+        if looks_like_test(path, config) or not _SCRIPT.fullmatch(path):
+            return path
+        specs.add(path)
+    return specs
 
 
 def manifest(path: str, config: dict) -> bool:
@@ -74,7 +107,10 @@ def compiler(checkouts: tuple[Path, ...]) -> Path:
     return _trusted(path, checkouts, "TypeScript compiler")
 
 
-def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]) -> tuple[Graph, set[str]]:
+def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...],
+          specs: frozenset[str] = frozenset()) -> tuple[Graph, set[str]]:
+    """The import graph of the configured tests. It also reads `specs`, the files jobs name by
+    their runner's own convention, wherever they are, so the job matrix can place them."""
     tsconfig = inside(root, config["tsconfig"])
     for folder in config["roots"]:
         if not inside(root, folder).is_dir():
@@ -89,7 +125,8 @@ def graph(root: Path, config: dict, files: set[str], checkouts: tuple[Path, ...]
         raise Unavailable("Node.js is unavailable")
     raw = run(root, str(_trusted(Path(node), checkouts, "Node.js executable")),
               "-e", _READ_IMPORTS, str(entry), str(tsconfig),
-              data=json.dumps({"files": sorted(files), "roots": config["roots"], "tests": sorted(selected)}),
+              data=json.dumps({"files": sorted(files), "roots": config["roots"],
+                              "tests": sorted(selected | specs), "specs": sorted(specs)}),
               timeout=GRAPH_SECONDS, env={**os.environ, "NODE_OPTIONS": "", "NODE_PATH": ""})
     try:
         answer = json.loads(raw)
@@ -842,6 +879,10 @@ try {
   const runtimeCache = ts.createModuleResolutionCache(root, file => file, runtime);
   const pending = new Set(input.files.filter(file => (extension.test(file) || tests.has(file)) &&
     input.roots.some(folder => folder === "." || file.startsWith(folder + "/"))));
+  // A job's specs are read wherever they are.
+  for (const file of input.specs) {
+    pending.add(file);
+  }
   while (pending.size) {
     const file = pending.values().next().value;
     pending.delete(file);

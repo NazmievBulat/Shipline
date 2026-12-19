@@ -43,11 +43,17 @@ Set `ts.roots` to the source and test directories and `ts.tsconfig` to the proje
 Use `ts.tests` to supply checkout-relative spec and test globs. Its default discovers
 `*.test` and `*.spec` files with `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or
 `.cjs` extensions. A test that `ts.tests` names outside `ts.roots` is in no graph, so it
-makes the suite whole. A job whose `ts` input names a file that looks like a test (by
-`ts.tests` or by those default names) but is not one of the graph's tests, outside the roots
-or left out of `ts.tests`, makes the matrix whole: no change would reach it. Give each job
-`ts` globs that match only the tests it runs, such as `web/src/**/*.test.ts`, and use `paths`
-for a job that only reads files, such as a linter. Put test runner
+makes the suite whole. A job may name its specs in its `ts` input by its runner's own
+convention, such as Cypress's `*.cy.ts`, Jest's `__tests__` folders or `*.e2e.ts`. The graph
+reads each such script, inside the roots or outside them, as that job's spec: a change the
+spec imports, directly or in turn, runs the job. `shipline select ts` never returns those
+specs, since a suite's runner takes only the tests `ts.tests` names. A file a job's `ts` input
+names that looks like a test (by `ts.tests` or by those default names) but is not one of the
+graph's tests, outside the roots or left out of `ts.tests`, or that is not a script, such as
+a `.feature` or `.vue` file, makes the matrix whole: no change would reach it. Documents,
+images, snapshots, JSON fixtures and declaration files a `ts` glob matches are not specs.
+Give each job `ts` globs that match only the tests it runs, such as `web/src/**/*.test.ts`,
+and use `paths` for a job that only reads files, such as a linter. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs, and so does every module that
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
@@ -328,8 +334,9 @@ argument returned in `tests`. The exact check name identifies an omitted matrix 
 a selected image build. Record failing test identifiers for test jobs, including rows
 selected by path. Check results identify the main commit they ran on. A failure counts
 against a merge only when main's parent did not show it: a test the same check already failed
-in every attempt on the parent is printed as `EARLIER` and charged to no merge; one the
-parent passed on a re-run is still the merge's. A failure whose check has no passing result
+in every attempt on the parent is printed as `EARLIER` and charged to no merge. Every attempt
+must have failed and named that test: one the parent passed on a re-run, that another attempt
+failed without naming, or that a cancelled attempt left open is still the merge's. A failure whose check has no passing result
 on the parent has no established cause, so a selection that ran it is
 `UNVERIFIED` rather than a hit, while one that left it out is still a miss.
 

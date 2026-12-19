@@ -1,0 +1,187 @@
+"""Round seven: property-style tests for the two kinds the round-six breakers found again.
+
+- Kind 7, a configured test the graph does not hold: a job's `ts` input names its specs by its
+  runner's own convention (Cypress's `*.cy.ts`, Jest's `__tests__` folders, `*.e2e.ts`, a
+  story file), inside the roots or outside them. Every layout, changed through a module its
+  spec imports, directly or through a helper, keeps the job; a module only the unit tests
+  import stays narrow; a file no graph can read runs whole.
+- Kind 8, a failure charged to the wrong merge: for every sequence of up to three attempts on
+  main's parent, a test is `EARLIER` exactly when every attempt failed and named it.
+
+Collected by `test_ci_proof.py`, like the earlier rounds.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from workflow.selection_break_134 import SCRIPTS, Repo
+from workflow.selection_properties import _evaluate, _names, needs_both
+
+REPOSITORY = "example-org/example-app"
+
+# Kind 7.
+
+_TS = {
+    "web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+    "web/src/shared.ts": "export const shared = 1;\n",
+    "web/src/deep.ts": "export const deep = 1;\n",
+    "web/src/other.ts": "export const other = 1;\n",
+    "web/src/shared.test.ts": 'import {shared} from "./shared";\nexport const seen = shared;\n',
+    "web/src/other.test.ts": 'import {other} from "./other";\nexport const seen = other;\n',
+}
+
+# Each layout: the spec, the job's `ts` glob, and whether the spec reaches `deep.ts` through a
+# helper beside it that the glob does not name.
+LAYOUTS = {
+    "cypress": ("web/cypress/e2e/login.cy.ts", "web/cypress/**/*.cy.ts"),
+    "jest-folder": ("web/src/__tests__/login.ts", "web/src/**/__tests__/**"),
+    "e2e-suffix": ("web/e2e/login.e2e.ts", "web/e2e/**/*.e2e.ts"),
+    "story": ("web/stories/button.stories.tsx", "web/stories/**/*.stories.tsx"),
+    "folder-glob": ("web/e2e/flows/login.ts", "web/e2e/**"),
+}
+ROOTS = {"inside": ["web"], "outside": ["web/src"]}
+
+
+def _import(source: str, target: str) -> str:
+    rel = os.path.relpath(target, Path(source).parent).removesuffix(".ts")
+    return rel if rel.startswith("..") else f"./{rel}"
+
+
+def _layout_repo(tmp_path: Path, layout: str, where: str) -> tuple[Repo, str]:
+    spec, glob = LAYOUTS[layout]
+    helper = (Path(spec).parent / "support.ts").as_posix()
+    files = {
+        **_TS,
+        helper: f'import {{deep}} from "{_import(helper, "web/src/deep.ts")}";\nexport const help = deep;\n',
+        spec: (f'import {{shared}} from "{_import(spec, "web/src/shared.ts")}";\n'
+               'import {help} from "./support";\nexport const seen = shared + help;\n'),
+    }
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ROOTS[where], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": [glob]}},
+    })
+    return made, spec
+
+
+@needs_both
+@pytest.mark.parametrize("where", sorted(ROOTS))
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_a_job_s_runner_named_specs_are_reached_by_what_they_import(
+        tmp_path: Path, layout: str, where: str) -> None:
+    made, spec = _layout_repo(tmp_path, layout, where)
+    if where == "outside" and spec.startswith("web/src/"):
+        pytest.skip("the spec is inside the roots in this layout")
+    shared, deep, other, itself = _evaluate(
+        made, [{"web/src/shared.ts"}, {"web/src/deep.ts"}, {"web/src/other.ts"}, {spec}])
+    # A module the spec imports, directly or through a helper, and the spec itself keep the job.
+    for answer in (shared, deep, itself):
+        assert answer["jobs"]["whole"] or "CI: e2e" in _names(answer["jobs"]), answer["jobs"]
+    # A module only a unit test imports stays narrow.
+    assert not other["jobs"]["whole"] and _names(other["jobs"]) == {"CI: unit"}, other["jobs"]
+    # A suite's runner never takes a job's runner-named spec.
+    for answer in (shared, deep, other, itself):
+        assert spec not in answer["ts"]["tests"], answer["ts"]
+    assert shared["ts"]["whole"] or shared["ts"]["tests"] == ["web/src/shared.test.ts"], shared["ts"]
+
+
+@needs_both
+@pytest.mark.parametrize("spec", ["web/e2e/login.feature", "web/e2e/login.vue", "web/e2e/login.spec.ts"])
+def test_a_job_s_file_the_graph_cannot_hold_runs_whole(tmp_path: Path, spec: str) -> None:
+    """A spec no graph reads (a Gherkin feature, a Vue file), or one that looks like a test but
+    is outside the roots, is reached by no change: every change runs the whole matrix."""
+    files = {**_TS, spec: 'import {shared} from "../src/shared";\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web/src"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": ["web/e2e/**"]}},
+    })
+    for answer in _evaluate(made, [{"web/src/shared.ts"}, {"web/src/other.ts"}]):
+        assert answer["jobs"]["whole"], answer["jobs"]
+        assert any("does not hold" in reason for reason in answer["jobs"]["reasons"]), answer["jobs"]
+
+
+@needs_both
+def test_files_no_runner_runs_beside_a_job_s_specs_stay_narrow(tmp_path: Path) -> None:
+    """Snapshots, images, fixtures and declarations a folder glob matches are not specs."""
+    files = {**_TS,
+             "web/e2e/login.e2e.ts": 'import {shared} from "../src/shared";\nexport const seen = shared;\n',
+             "web/e2e/__snapshots__/login.e2e.ts.snap": "exports[`a`] = 1;\n",
+             "web/e2e/fixtures/user.json": "{}\n", "web/e2e/screen.png": "png\n",
+             "web/e2e/README.md": "specs\n", "web/e2e/globals.d.ts": "declare const flag: boolean;\n"}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web/src"], "tsconfig": "web/tsconfig.json"},
+        "jobs": {"CI: unit": {"ts": ["web/src/**/*.test.ts"]}, "CI: e2e": {"ts": ["web/e2e/**"]}},
+    })
+    shared, other = _evaluate(made, [{"web/src/shared.ts"}, {"web/src/other.ts"}])
+    assert shared["jobs"]["whole"] or "CI: e2e" in _names(shared["jobs"]), shared["jobs"]
+    assert not other["jobs"]["whole"] and _names(other["jobs"]) == {"CI: unit"}, other["jobs"]
+
+
+# Kind 8.
+
+_PARENT = """
+import json, sys
+from types import SimpleNamespace
+import select_backtest as backtest
+
+ATTEMPTS = json.loads(sys.argv[2])
+out = []
+for attempts in ATTEMPTS:
+    def api(path, key=None, attempts=attempts):
+        if "/check-runs?filter=all" in path:
+            return [{"id": at, "name": "CI: tests", "conclusion": conclusion, "check_suite": {"id": 7}}
+                    for at, (conclusion, _) in enumerate(attempts)]
+        if "/annotations" in path:
+            named = attempts[int(path.split("/check-runs/")[1].split("/")[0])][1]
+            if named is None:
+                return [{"annotation_level": "failure", "message": "exit status 1"}]
+            return [{"title": "Shipline failing test", "annotation_level": "failure",
+                     "message": json.dumps({"selector": "go", "test": test})} for test in named]
+        if path.endswith("/check-suites/7"):
+            return {"head_branch": "main"}
+        raise AssertionError(path)
+    found = backtest._parent(SimpleNamespace(api="api"), "parent", None, api, {}, "CI: tests")
+    out.append(None if found is None else [found[0], sorted(test for _, test in found[1])])
+print(json.dumps(out))
+"""
+
+# One attempt each: what it concluded, and the tests it named (None: a failure naming none).
+ATTEMPT_KINDS = [
+    ("failure", ["./leaf"]), ("failure", ["./other"]), ("failure", ["./leaf", "./other"]),
+    ("failure", None), ("timed_out", ["./leaf"]), ("cancelled", []), ("success", []),
+]
+FAILED = {"failure", "timed_out", "action_required", "startup_failure"}
+
+
+def _expected(attempts: tuple) -> list | None:
+    if any(conclusion == "success" for conclusion, _ in attempts):
+        return ["success", []]
+    if not any(conclusion in FAILED for conclusion, _ in attempts):
+        return None
+    every = {"./leaf", "./other"}
+    for conclusion, named in attempts:
+        every &= set(named or []) if conclusion in FAILED else set()
+    return ["failure", sorted(every)]
+
+
+def test_a_test_is_earlier_exactly_when_every_parent_attempt_failed_it() -> None:
+    sequences = [attempts for size in (1, 2, 3) for attempts in itertools.product(ATTEMPT_KINDS, repeat=size)]
+    done = subprocess.run([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
+                           + textwrap.dedent(_PARENT), str(SCRIPTS), json.dumps(sequences)],
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout)
+    wrong = [(attempts, got, _expected(attempts)) for attempts, got in zip(sequences, found)
+             if got != _expected(attempts)]
+    assert not wrong, wrong[:5]

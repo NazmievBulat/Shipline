@@ -1698,14 +1698,16 @@ def test_selection_requires_a_compiler_outside_the_target_checkout(selection_rep
 # modules CI's shard list does not name, and run here, in this file's shard.
 from workflow import (  # noqa: E402
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
-    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review,
-    selection_review_round6)
+    selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
+    selection_break_134_round6b, selection_properties, selection_review, selection_review_round6,
+    selection_review_round7)
 
 go_repo = selection_break_134.go_repo
 reader_answers = selection_properties.reader_answers
 source_answers = selection_review_round6.source_answers
 globals().update({name: value for module in (
     selection_break_134, selection_break_134_round2, selection_break_134_round3,
-    selection_break_134_round4, selection_break_134_round5, selection_properties, selection_review,
-    selection_review_round6)
+    selection_break_134_round4, selection_break_134_round5, selection_break_134_round6,
+    selection_break_134_round6b, selection_properties, selection_review, selection_review_round6,
+    selection_review_round7)
                   for name, value in vars(module).items() if name.startswith("test_")})

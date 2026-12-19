@@ -85,18 +85,24 @@ def _identified(config: workflow_config.Config, check: dict, selection: Selectio
 def _parent(config: workflow_config.Config, base: str, selection: Selection, api,
             branches: dict[int, str | None], name: str) -> tuple[str, set] | None:
     """What main's parent showed for a check: ("success", set()) when any attempt passed,
-    ("failure", the tests its attempts failed, None for a failure without a test identifier)
-    when every attempt failed, or None for no result there. A failure that passed on a re-run
-    does not show that the next merge's failure came from before it."""
+    ("failure", the tests every attempt failed) when no attempt passed and at least one
+    failed, or None for no failure there. A test is only in that set when each attempt, a
+    re-run included, failed and named it: one that passed on a re-run, or that an attempt
+    failed without naming, or that an attempt which neither passed nor failed (cancelled,
+    skipped) left open, does not show that the next merge's failure came from before it."""
     checks = [check for check, branch in _main_checks(config, base, api, branches)
               if check.get("name") == name and branch]
     if any(check.get("conclusion") == "success" for check in checks):
         return "success", set()
-    failed = set()
+    if not any(check.get("conclusion") in FAILED for check in checks):
+        return None
+    every: set | None = None
     for check in checks:
+        named = set()
         if check.get("conclusion") in FAILED:
-            failed |= _identified(config, check, selection, api)[1] or {None}
-    return ("failure", failed) if failed else None
+            named = _identified(config, check, selection, api)[1] - {None}
+        every = named if every is None else every & named
+    return "failure", every or set()
 
 
 def _failures(config: workflow_config.Config, sha: str, selection: Selection,
@@ -120,7 +126,7 @@ def _failures(config: workflow_config.Config, sha: str, selection: Selection,
         # established cause, so it can never count as a hit.
         parent = _parent(config, base, selection, api, branches, name) if base else ("success", set())
         caused = identified
-        if parent and parent[0] == "failure" and None not in parent[1]:
+        if parent and parent[0] == "failure":
             caused = identified - parent[1]
             if identified and None not in identified and not caused:
                 yield "EARLIER", f"{name} already failed on main's parent {base[:12]}"
