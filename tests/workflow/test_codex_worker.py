@@ -290,6 +290,24 @@ def test_parse_failed_bridge_is_restarted_while_codex_works(
     assert not workflow.calls("tmux codex-7 send-keys")
 
 
+def test_parse_failed_bridge_of_a_finished_draft_is_restarted_as_before(workflow: Workflow) -> None:
+    """A Codex build that said it finished while its pull request is still a draft keeps its
+    bridge recovery: the setting of the reviewers changes nothing for builds."""
+    _codex(workflow, draft=True)
+    _notify(workflow, "worker finished", bridge=True)
+    workflow.screen(_PARSE_FAILURE, "ticket-7")
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stderr
+    assert workflow.is_running("ticket-7")
+    assert workflow.is_running("codex-7")
+    assert workflow.calls("tmux ticket-7 kill-server")
+    assert _args(workflow, "ticket-7")[:2] == ["claude", "--effort"]
+
+
 @pytest.mark.parametrize(
     "reason", ["newer-reply", "unsent-reply", "submitted-reply", "active-turn", "draft-finished"]
 )

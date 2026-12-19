@@ -568,7 +568,7 @@ class Config:
     cloud_starts_per_tick: int = option('count', 6, 'Cloud sessions one tick may start for waiting tickets, within the room in the cloud; 0 starts none there.', example=6, optional=True, position=32)
     cloud_wake_after_minutes: int = option('minutes', 30, 'Minutes without a push or report before a cloud worker is woken; 0 disables it.', example=45, position=19)
     codex_workers: int = option('count', 8, 'Codex sessions on the machine at once, including reviews; worker starts leave codex_review_reserve places free.', example=8, optional=True, shell=(54, 'CODEX_WORKERS'), position=29)
-    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept free by worker starts for reviews; at or above codex_workers no new Codex worker starts.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=37)
+    codex_review_reserve: int = option('count', 2, 'Places within codex_workers kept free by worker starts for reviews; at or above codex_workers no new Codex worker starts. With review_program auto, a Codex reviewer uses these first.', example=2, optional=True, shell=(55, 'CODEX_REVIEW_RESERVE'), position=37)
     commands: Commands = section(position=13)
     conflict_review: ConflictReview | None = option(
         'conflict', None,
@@ -599,6 +599,7 @@ class Config:
     refresh: Refresh = section(position=3)
     found_repository: str | None = option('name', None, 'The GitHub repository as owner/name; discovered from runner settings, then origin when omitted.', example='example-owner/example-app', name='repository', shell=(1, 'REPOSITORY'), position=0)
     review: Review = section(position=16)
+    review_program: str = option('review-program', 'claude', 'Independent reviewer routing. claude keeps the existing routing. auto prefers Claude in the cloud and can use a local Codex reviewer for changes without screen work when Claude is tight or the cloud has no room.', example='claude', optional=True, shell=(58, 'REVIEW_PROGRAM'), position=40)
     runner: Runner = section(position=8)
     sampled_shards: dict[str, ShardSampling] = option(
         'sampled-shards', {},
@@ -940,6 +941,11 @@ def _merged(defaults: dict[str, Any], given: Any, where: str) -> dict[str, Any]:
             merged[key] = value
         elif DECLARATIONS[name].kind == "session-prefix":
             merged[key] = _session_prefix(given[key], name)
+        elif DECLARATIONS[name].kind == "review-program":
+            value = given[key]
+            if value not in ("claude", "auto"):
+                raise ConfigError(f"{FILE}: {name} must be claude or auto, not {json.dumps(value)}")
+            merged[key] = value
         elif DECLARATIONS[name].kind == "repository":
             value = given[key]
             if value is not None and (

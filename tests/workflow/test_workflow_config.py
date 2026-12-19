@@ -113,6 +113,7 @@ _DEFAULTS = {
     "codex_workers": 8,
     "codex_review_reserve": 2,
     "machine_starts_per_tick": 4,
+    "review_program": "claude",
     "session_cpu_percent": 400,
     "cloud_starts_per_tick": 6,
     # The fast lane is on, and four prefixes are tested at once.
@@ -2599,6 +2600,16 @@ def test_config_refusals_keep_their_recorded_messages(
     assert str(refused.value).replace(str(path), "<config>") == case["message"]
 
 
+def test_review_program_defaults_to_claude_and_accepts_auto(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    assert workflow_config.load(repo).review_program == "claude"
+    _write(repo, {"review_program": "auto"})
+    assert workflow_config.load(repo).review_program == "auto"
+    _write(repo, {"review_program": "codex"})
+    with pytest.raises(workflow_config.ConfigError, match="review_program"):
+        workflow_config.load(repo)
+
+
 def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
     original = json.loads((_CONFIG_FIXTURES / "example.input.json").read_text())
@@ -2609,7 +2620,8 @@ def test_generated_config_keeps_original_values_and_documents_command_waits(tmp_
     original["ticket_repository"] = "example-org/example-tool"
     original["session_prefix"] = "exampleapp"
     original.update(cloud_sessions=20, codex_workers=8, cloud_starts_per_tick=6)
-    original.update(codex_review_reserve=2, machine_starts_per_tick=4, session_cpu_percent=400)
+    original.update(codex_review_reserve=2, machine_starts_per_tick=4, review_program="claude",
+                    session_cpu_percent=400)
     original["merge_fast_lane"] = True
     original["merge_window"] = 4
     original["sampled_shards"] = {"CI: sweeps": {"pull_request": 1, "whole_on_gate": True}}

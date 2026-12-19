@@ -882,6 +882,687 @@ def _full_cloud(workflow: Workflow) -> None:
     _keep(notes, 8, _worker(_NOW - 70 * _MINUTE, launch_head=head, first_report_at=_NOW - 69 * _MINUTE))
 
 
+@pytest.mark.parametrize(
+    ("review_program", "tight", "full", "screen", "reviewer"),
+    [
+        ("auto", "weekly", False, False, "codex"),
+        ("auto", "five-hour", False, False, "codex"),
+        ("auto", "", False, False, "cloud"),
+        ("auto", "", True, False, "codex"),
+        ("auto", "weekly", False, True, "wait"),
+        ("auto", "", True, True, "claude"),
+        ("claude", "weekly", False, False, "wait"),
+    ],
+)
+def test_review_program_routes_the_independent_reviewer(
+    workflow: Workflow, review_program: str, tight: str, full: bool, screen: bool, reviewer: str,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    workflow.usage(
+        90 if tight == "five-hour" else 20,
+        datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(),
+        seven=95 if tight == "weekly" else 20,
+        seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat(),
+    )
+    if screen:
+        (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+        (workflow.state / "body-7").write_text("Worker: Codex (a bug fix with no new UI)\n")
+    if full:
+        _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7") == (reviewer == "codex")
+    assert workflow.is_running("review-7") == (reviewer in {"codex", "claude"})
+    assert (workflow.repo / ".local/workflow/cloud-7").exists() == (reviewer == "cloud")
+    if reviewer == "codex":
+        assert (workflow.notes(7) / "review-7.started").exists()
+        assert not (workflow.repo / ".local/workflow/codex-resolved-7").exists()
+
+
+@pytest.mark.parametrize("review_program", ["auto", "claude"])
+@pytest.mark.parametrize("route", ["codex", "cloud", "wait", "released"])
+def test_a_pull_request_the_tick_merged_gets_no_reviewer_under_either_review_program(
+    workflow: Workflow, review_program: str, route: str,
+) -> None:
+    """The listing still shows 7 open and ready, its own reading says merged. Whatever its
+    reviewer would have been, a Codex one, a cloud one, a wait for Claude's usage or a local one
+    after a refused cloud launch, it gets none, no wait line and no release, and the tick passes.
+    `review_program claude` routes no review to Codex: its "codex" case waits for Claude."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    record = None
+    if route in {"codex", "wait"}:
+        workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(), seven=95,
+                       seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat())
+    if route == "wait":
+        (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    if route == "released":
+        record = _refused(workflow, 7, "review")
+        _full_cloud(workflow)
+    _, branch, head = (workflow.state / "pr" / "7").read_text().split()
+    (workflow.state / "pr-now").mkdir(exist_ok=True)
+    (workflow.state / "pr-now" / "7").write_text(f"MERGED {branch} {head}\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "7 waits" not in done.stdout
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert not (workflow.notes(7) / "review-7.started").exists()
+    assert not workflow.calls("tmux cloud-7 new-session")
+    if record is not None:
+        assert json.loads(record.read_text())["status"] == "retryable"
+    else:
+        assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
+@pytest.mark.parametrize("state", ["OPEN", "MERGED"])
+@pytest.mark.parametrize("pick", ["pending", "released"])
+def test_review_program_codex_reviewer_meets_machine_admission_and_a_same_tick_merge(
+    workflow: Workflow, pick: str, state: str,
+) -> None:
+    """Under `review_program auto` with Claude tight, 7 has no screen work, so its reviewer is
+    Codex. The Codex count is 1 and no place is reserved. A pending machine pick for 8 holds that
+    place for reviews too, so 7 waits and no Codex reviewer starts; a released pick leaves it, so
+    one starts. Either way, a pull request the tick's own reading finds merged gets no reviewer
+    and no wait line, and a review routed to wait is not reported as a worker launch's
+    admission wait."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1, codex_workers=1, codex_review_reserve=0)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(), seven=95,
+                   seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat())
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "machine-pick-8").write_text("" if pick == "pending" else "released\n")
+    if state == "MERGED":
+        _, branch, head = (workflow.state / "pr" / "7").read_text().split()
+        (workflow.state / "pr-now").mkdir(exist_ok=True)
+        (workflow.state / "pr-now" / "7").write_text(f"MERGED {branch} {head}\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    starts = state == "OPEN" and pick == "released"
+    assert workflow.is_running("codex-7") == starts, done.stdout + done.stderr
+    assert workflow.is_running("review-7") == starts
+    assert not (notes / "cloud-7").exists()
+    assert ("7 waits" in done.stdout) == (state == "OPEN" and pick == "pending"), done.stdout
+    # A review's wait is no worker launch's admission wait for the wake.
+    assert not [path for path in notes.rglob("*") if path.is_file()
+                and "7 waits: the machine" in path.read_text(errors="replace")]
+
+
+@pytest.mark.parametrize(("review_program", "tight", "program", "manual"), [
+    ("auto", False, "Claude (cloud)", False), ("auto", True, "Codex", False),
+    ("claude", False, "Claude", False), ("claude", False, "Claude", True),
+])
+def test_review_program_names_the_published_round_once(
+    workflow: Workflow, review_program: str, tight: bool, program: str, manual: bool,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    if review_program == "claude":
+        env["WORKFLOW_WORKER_PROGRAM"] = "claude"
+    if tight:
+        workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    workflow.orchestrator("idle")
+    history = workflow.state / "reviews-7.json"
+    previous = {"body": "<!-- workflow-review round=1 result=sent-back -->", "commit_id": head}
+    history.write_text(json.dumps([previous]))
+    started = (workflow.run("start", "review", "7", env=env) if manual
+               else workflow.run_script("tick", env=env))
+    assert started.returncode == 0, started.stdout + started.stderr
+    line = f"review-7 round 2: {program}"
+    assert not any(line in message for message in workflow.sent())
+    history.write_text(json.dumps([previous, {
+        "body": "<!-- workflow-review round=2 result=passed -->", "commit_id": head,
+        "submitted_at": datetime.fromtimestamp(_NOW + 120, UTC).isoformat(),
+    }]))
+
+    for elapsed in (180, 360):
+        done = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(_NOW + elapsed)})
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    assert sum(line in message for message in workflow.sent()) == 1
+    assert not any("review-7 round 1:" in message for message in workflow.sent())
+
+
+def test_cloud_round_names_its_program_before_the_launch_address_is_known(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, url="", status="starting"))
+    (workflow.state / "reviews-7.json").write_text(json.dumps([_review(1, "passed", head)]))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+
+    done = _watch(workflow, snapshot, _NOW + 180)
+
+    assert done[0] == 0, done[2]
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+
+
+def test_cloud_send_back_keeps_round_attribution_when_reviews_are_late(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
+    snapshot = _snapshot(workflow, {7: _pull(draft=True, head=head)})
+    assert _watch(workflow, snapshot, _NOW + 180)[0] == 0
+    assert not (notes / "cloud-7").exists()
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "sent-back", head), "submitted_at": datetime.fromtimestamp(_NOW + 120, UTC).isoformat(),
+    }]))
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+
+
+@pytest.mark.parametrize("program", ["auto", "claude"])
+def test_a_cloud_review_launch_outranks_an_earlier_codex_start_after_a_merge(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A Codex start kept for round 1 never published; a cloud reviewer started later did, and
+    the pull request merged before a tick saw it in flight. The round is Claude's."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    _keep(notes, 7, _reviewer(_NOW + 600, launch_head=head, first_report_at=_NOW + 660))
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 900, UTC).isoformat(),
+    }]))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head, state="MERGED")})
+    assert _watch(workflow, snapshot, _NOW + 1200, program)[0] == 0
+    assert _watch(workflow, snapshot, _NOW + 1380, program)[0] == 0
+    snapshot.write_text("{}")
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+    assert not runs.exists()
+    # The record of the merged pull request stays; its launch is kept once, not every tick.
+    assert _watch(workflow, snapshot, _NOW + 1560, program)[0] == 0
+    assert not runs.exists()
+
+
+def test_a_cloud_launch_kept_out_of_order_still_loses_to_a_later_start(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW + 300}]))
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, first_report_at=_NOW + 60))
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 120)[0] == 0
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 900, UTC).isoformat(),
+    }]))
+    snapshot = _snapshot(workflow, {})
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes), str(snapshot))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
+
+
+def test_a_reserved_cloud_review_keeps_its_launch_before_any_watch(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """A Codex start kept for round 1 never published. A cloud reviewer reserved later published
+    round 1 before any watch ran; the round is still Claude's."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    reserved = workflow.run_python(
+        "cloud_workers.py", "reserve", str(workflow.repo), "7", "--role", "review", "--head", head,
+        env={"WORKFLOW_NOW": str(_NOW + 600)},
+    )
+    assert reserved.returncode == 0, reserved.stdout + reserved.stderr
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 900, UTC).isoformat(),
+    }]))
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {})))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Claude (cloud)"
+
+
+def test_one_unreadable_run_file_does_not_stop_other_round_reports(
+    workflow: Workflow, notes: Path,
+) -> None:
+    workflow.add_pull_request(5, draft=False)
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "5-1.json").write_text("{not json")
+    (runs / "7-1.json").write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(1, "passed", head), "submitted_at": datetime.fromtimestamp(_NOW + 60, UTC).isoformat(),
+    }]))
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {})))
+
+    assert reported.returncode == 1
+    assert "pull request 5" in reported.stderr
+    pending = notes / "review-rounds.pending/review-round-7-1.json"
+    assert json.loads(pending.read_text())["line"] == "review-7 round 1: Codex"
+
+
+def _full_disk(monkeypatch: pytest.MonkeyPatch) -> object:
+    """`reviewer_start` in this process, its new run files refused as on a full disk."""
+    starts = importlib.import_module("reviewer_start")
+
+    def refused(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(starts, "write_json", refused)
+    return starts
+
+
+def _published_round(workflow: Workflow, head: str, at: int, round_number: int = 1) -> None:
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        **_review(round_number, "passed", head),
+        "submitted_at": datetime.fromtimestamp(at, UTC).isoformat(),
+    }]))
+
+
+def _reported_line(workflow: Workflow, notes: Path, round_number: int = 1) -> str | None:
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {7: _pull(draft=False)})))
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    pending = notes / f"review-rounds.pending/review-round-7-{round_number}.json"
+    return json.loads(pending.read_text())["line"] if pending.exists() else None
+
+
+def test_a_start_that_cannot_be_kept_leaves_no_earlier_program_to_name(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Codex start of round 1 was kept and never published. A later start cannot be kept: no
+    program is named for the round rather than Codex, and a start kept after it is named."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    starts = _full_disk(monkeypatch)
+
+    with pytest.raises(OSError):
+        starts.record_run(notes, "7", "1", head, "Claude", at=_NOW + 600)  # type: ignore[attr-defined]
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+    assert not runs.exists()
+    monkeypatch.undo()
+    _published_round(workflow, head, _NOW + 1500)
+    starts.record_run(notes, "7", "1", head, "Claude", at=_NOW + 1200)  # type: ignore[attr-defined]
+    assert _reported_line(workflow, notes) == "review-7 round 1: Claude"
+
+
+def test_a_manual_start_whose_round_cannot_be_read_names_no_earlier_program(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual start whose round cannot be read keeps no start: the kept starts of the pull
+    request's rounds name none of them, and other pull requests keep theirs."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    kept = json.dumps([{"program": "Codex", "head": head, "at": _NOW}])
+    for name in ("7-1.json", "7-2.json", "17-1.json"):
+        (runs / name).write_text(kept)
+    starts = importlib.import_module("reviewer_start")
+
+    def unreadable(*_: object) -> None:
+        raise starts.gate.Refused("the reviews cannot be read")
+
+    monkeypatch.setattr(starts.gate, "api", unreadable)
+
+    assert starts.record_run(notes, "7", "", head, "Claude") is None
+    monkeypatch.undo()
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+    assert (runs / "17-1.json").read_text() == kept
+
+
+def test_a_cloud_launch_that_cannot_be_kept_leaves_no_earlier_program_to_name(
+    workflow: Workflow, notes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cloud reviewer's launch that cannot be kept leaves no earlier Codex start to name its
+    round, even if the pull request merges before a tick sees the round in flight."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text(json.dumps([{"program": "Codex", "head": head, "at": _NOW}]))
+    _full_disk(monkeypatch)
+    record = _reviewer(_NOW + 600, launch_head=head, first_report_at=_NOW + 660)
+
+    assert cloud._keep_launch(notes, record, "7") is False  # pyright: ignore[reportPrivateUsage]
+    assert "launch_kept" not in record
+    _published_round(workflow, head, _NOW + 900)
+
+    assert _reported_line(workflow, notes) is None
+
+
+def test_an_emptied_run_file_goes_without_a_reviews_read(workflow: Workflow, notes: Path) -> None:
+    """Starts emptied in place, where their folder kept the file, name no round: the reporter
+    drops the file and reads no reviews for it."""
+    workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("")
+
+    assert _reported_line(workflow, notes) is None
+    assert not runs.exists()
+    assert not [call for call in workflow.calls("gh") if "pulls/7/reviews" in call]
+
+
+def test_an_unreadable_run_file_is_emptied_by_the_next_start(workflow: Workflow, notes: Path) -> None:
+    """A start finds its round's file unreadable: it keeps no start beside it, and the file then
+    reads as no starts, so the reporter stops failing on it."""
+    head = workflow.add_pull_request(7, draft=False)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+    starts = importlib.import_module("reviewer_start")
+
+    with pytest.raises(ValueError):
+        starts.record_run(notes, "7", "1", head, "Claude", at=_NOW)
+
+    _published_round(workflow, head, _NOW + 900)
+    assert _reported_line(workflow, notes) is None
+
+
+def test_a_launch_kept_again_after_a_lost_mark_is_one_start(workflow: Workflow, notes: Path) -> None:
+    """A pass kept the launch, then failed before it could save its mark: the next pass keeps
+    the same start again, and it is still one start."""
+    head = workflow.add_pull_request(7, draft=False)
+    reserved = workflow.run_python(
+        "cloud_workers.py", "reserve", str(workflow.repo), "7", "--role", "review", "--head", head,
+        env={"WORKFLOW_NOW": str(_NOW)},
+    )
+    assert reserved.returncode == 0, reserved.stdout + reserved.stderr
+    record = json.loads((notes / "cloud-7").read_text())
+    record.pop("launch_kept")
+    _keep(notes, 7, record)
+
+    assert _watch(workflow, _snapshot(workflow, {7: _pull(draft=False, head=head)}), _NOW + 60)[0] == 0
+
+    assert len(json.loads((notes / "review-runs/7-1.json").read_text())) == 1
+
+
+def test_an_unreadable_run_file_goes_with_its_closed_pull_request(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    workflow.set_pull_request(7, "MERGED", head)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+
+    reported = workflow.run_python("reviewer_start.py", "--report-rounds", str(notes),
+                                   str(_snapshot(workflow, {})))
+
+    assert reported.returncode == 0, reported.stdout + reported.stderr
+    assert not runs.exists()
+
+
+def test_a_sent_back_cloud_launch_is_kept_on_its_launch_head(workflow: Workflow, notes: Path) -> None:
+    """The handoff pass, which runs without the watch, keeps the launch of a reviewer whose start
+    was not kept on the head it reviewed, not on a head the worker pushed since."""
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
+    snapshot = _snapshot(workflow, {7: _pull(draft=True, head="b" * 40)})
+
+    done = workflow.run_python("cloud_workers.py", "handoffs", str(workflow.repo), str(snapshot),
+                               env={"WORKFLOW_NOW": str(_NOW + 180), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (notes / "cloud-7").exists()
+    runs = json.loads((notes / "review-runs/7-1.json").read_text())
+    assert [run["head"] for run in runs] == [head]
+
+
+def test_an_unreadable_run_file_does_not_stop_a_cloud_reviewer_watch(
+    workflow: Workflow, notes: Path,
+) -> None:
+    head = workflow.add_pull_request(7)
+    runs = notes / "review-runs/7-1.json"
+    runs.parent.mkdir(parents=True, exist_ok=True)
+    runs.write_text("{not json")
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head, status="sent-back"))
+
+    watched = _watch(workflow, _snapshot(workflow, {7: _pull(draft=True, head=head)}), _NOW + 180)
+
+    assert watched[0] == 0, watched
+    assert "cloud-7: cannot keep its launch" in watched[2]
+    assert not (notes / "cloud-7").exists()
+
+
+def test_review_program_reads_a_codex_send_back_without_the_bridge(workflow: Workflow) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    started = workflow.run_script("tick", env=env)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert workflow.is_running("codex-7")
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        "body": "<!-- workflow-review round=1 result=sent-back -->", "commit_id": head,
+    }]))
+    (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
+        "last-assistant-message": "Findings published.\n\nreview sent back",
+    }))
+    before_draft = workflow.run_script("tick", env=env)
+    assert before_draft.returncode == 0, before_draft.stdout + before_draft.stderr
+    assert workflow.is_running("review-7")
+    workflow.list_pull_request(7, draft=True)
+    (workflow.state / "tmux/review-7").unlink()
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "review-7 stopped" in done.stdout
+    assert workflow.is_running("ticket-7")
+
+
+def test_review_program_uses_reserved_places_before_worker_places(workflow: Workflow) -> None:
+    """Codex reviewers take the reserve and then any place within `codex_workers`; a worker
+    start leaves the reserve free of every running Codex session, reviews included."""
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(8)
+    workflow.add_pull_request(9)
+    workflow.add_pull_request(10, draft=False)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_review_reserve": 1, "codex_workers": 2}))
+    defer = {"WORKFLOW_DEFER_START": "1", "WORKFLOW_WORKER_PROGRAM": "auto"}
+    assert workflow.run("start", "review", "7", "codex", env=defer).returncode == 0
+    held = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
+    assert held.returncode == 75, held.stdout + held.stderr
+    assert "Codex review reserve (1 places of 2)" in held.stderr
+    second = workflow.run("start", "review", "10", "codex", env=defer)
+    assert second.returncode == 0, second.stdout + second.stderr
+    full = workflow.run("start", "worker", "9", "medium", "codex", env=defer)
+    assert full.returncode == 75, full.stdout + full.stderr
+    assert "Codex count full (2/2)" in full.stderr
+    assert workflow.run("stop", "review-7").returncode == 0
+    assert workflow.run("stop", "review-10").returncode == 0
+    worker = workflow.run("start", "worker", "8", "medium", "codex", env=defer)
+    assert worker.returncode == 0, worker.stdout + worker.stderr
+
+
+def test_review_program_does_not_start_a_codex_reviewer_on_a_draft(workflow: Workflow) -> None:
+    workflow.add_pull_request(7)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+
+    done = workflow.run("start", "review", "7", "codex")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+
+
+@pytest.mark.parametrize("retryable", [False, True])
+def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(
+    workflow: Workflow, retryable: bool,
+) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    folder = workflow.repo / ".local/workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    hand_back = folder / "merge-review-7"
+    hand_back.write_text(json.dumps({"reason": "checks failed"}))
+    if retryable:
+        _refused(workflow, 7, "review")
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+    assert not hand_back.exists()
+
+
+@pytest.mark.parametrize("held", ["tight", "local starts held"])
+def test_review_program_claude_holds_a_review_of_an_open_pull_request(
+    workflow: Workflow, held: str,
+) -> None:
+    """Under the default `review_program claude`, a review that waits, for Claude's usage or for
+    held local starts, starts nothing. One that waits for Claude reads its pull request first,
+    once, so that one the tick merged gets no wait line. One held with the local starts outside
+    `auto` is left at the top of the loop, before any read."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow)
+    if held == "tight":
+        workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    else:
+        # A draft's start ahead of it waits for memory, which holds the later local starts.
+        env["WORKFLOW_WORKER_PROGRAM"] = "claude"
+        workflow.add_pull_request(6)
+        workflow.pressure_file.write_text("some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    # A start deferred for memory waits for the next tick, as on main.
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert ("7 waits" in done.stdout) == (held == "tight"), done.stdout
+    reads = workflow.calls("gh pr view 7")
+    assert len(reads) == (1 if held == "tight" else 0), workflow.calls("gh pr view")
+
+
+def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    env = {**_auto(workflow), "WORKFLOW_WORKER_PROGRAM": "claude"}
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+
+    first = workflow.run_script("tick", env=env)
+    later = workflow.run_script("tick", env={**env, "WORKFLOW_NOW": str(_NOW + 180)})
+
+    assert first.returncode == later.returncode == 0, first.stderr + later.stderr
+    listed = workflow.run("list", env=env).stdout
+    # The reviewer runs in the cloud; only the worker program `auto` measures its ceiling.
+    assert "cloud-7  working" in listed
+    assert "cloud-places" not in listed
+
+
+def _automatic_review(workflow: Workflow, **settings: int) -> dict[str, str]:
+    env = _auto(workflow, **settings)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    return env
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_review_reserve_leaves_a_draft_eligible_for_the_cloud(workflow: Workflow, shadow: bool) -> None:
+    workflow.add_worktree(7)
+    workflow.running("ticket-7")
+    workflow.notes(7).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(7) / "ticket-7.codex").touch()
+    workflow.add_pull_request(8)
+
+    args = ("--shadow",) if shadow else ()
+    done = workflow.run_script("tick", *args, env=_automatic_review(workflow, codex_workers=2,
+                                                                   codex_review_reserve=1))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    if shadow:
+        assert "cloud-8 started" in (workflow.repo / ".local/shipline/shadow.log").read_text()
+    else:
+        assert (workflow.repo / ".local/workflow/cloud-8").exists()
+
+
+def test_full_codex_count_does_not_hold_a_local_claude_review(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    workflow.add_pull_request(9, draft=False)
+    (workflow.state / "diff-9").write_text(_SCREEN_DIFF)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env=_automatic_review(workflow, cloud_sessions=1,
+                                                            codex_workers=0))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-9")
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+
+
+def test_hand_back_with_kept_commits_recovers_in_local_claude(workflow: Workflow) -> None:
+    worktree = workflow.add_worktree(7, draft=False)
+    workflow.git("commit", "--allow-empty", "-m", "fix: kept for another push", cwd=worktree)
+    _full_cloud(workflow)
+    notes = workflow.repo / ".local/workflow"
+    (notes / "merge-review-7").write_text(json.dumps({"reason": "the last push failed"}))
+
+    done = workflow.run_script("tick", env=_automatic_review(workflow, cloud_sessions=1))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+
+
+def test_a_moved_review_keeps_claude_with_room_in_the_cloud(workflow: Workflow, notes: Path) -> None:
+    head = workflow.add_pull_request(7, draft=False)
+    _keep(notes, 7, _reviewer(_NOW, launch_head=head))
+    snapshot = _snapshot(workflow, {7: _pull(draft=False, head=head)})
+    now = _NOW + 30 * _MINUTE
+    assert _watch(workflow, snapshot, now)[0] == 0
+    env = {**_automatic_review(workflow), "WORKFLOW_NOW": str(now)}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert not workflow.is_running("codex-7")
+
+
 def test_auto_gives_work_without_screen_changes_to_codex(workflow: Workflow) -> None:
     workflow.add_pull_request(7)
 
@@ -1202,3 +1883,377 @@ def test_the_merge_driver_does_not_count_the_cloud_places_as_a_session(
     listed = subprocess.CompletedProcess([], 0, stdout=_LISTED, stderr="")
     monkeypatch.setattr(driver.gate, "command", lambda *args, **kwargs: listed)
     assert driver._sessions() == {"7", "8"}
+
+
+def _running_codex_worker(workflow: Workflow, number: int) -> None:
+    workflow.add_worktree(number)
+    workflow.running(f"ticket-{number}")
+    workflow.notes(number).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(number) / f"ticket-{number}.codex").touch()
+
+
+def test_review_program_holds_a_codex_build_for_the_reserve_whatever_the_worker_program(
+    workflow: Workflow,
+) -> None:
+    """Every Codex worker start leaves the reserve free, whatever its worker program."""
+    _running_codex_worker(workflow, 5)
+    workflow.add_pull_request(8)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  "codex_workers": 2, "codex_review_reserve": 1}))
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "worker-program").write_text("auto\n")
+
+    done = workflow.run("start", "worker", "8", "medium", "codex", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 75, done.stdout + done.stderr
+    assert "Codex review reserve (1 places of 2)" in done.stderr
+
+
+@pytest.mark.parametrize("left_by", ["same", "auto"])
+@pytest.mark.parametrize("program", ["cloud", "claude", "codex"])
+def test_review_program_leaves_the_ceiling_of_other_worker_programs_alone(
+    workflow: Workflow, program: str, left_by: str,
+) -> None:
+    """Under a worker program other than `auto`, the cloud's ceiling stays as it was: the pick
+    reads it for builds, whose count `review_program` does not change."""
+    _automatic_review(workflow, cloud_sessions=20)
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    pulls = {}
+    for number, minutes in ((7, 25), (8, 10), (9, 5)):
+        head = workflow.add_pull_request(number)
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, launch_head=head))
+        pulls[number] = _pull(head=head)
+    kept = {"ceiling": 12, "changed_at": _NOW - 7200, "launches": [], "in_flight": 2,
+            "program": program if left_by == "same" else "auto"}
+    (notes / "cloud-ceiling.json").write_text(json.dumps(kept))
+    if left_by == "auto":
+        assert cloud.places(notes) == "2 in flight, ceiling 12"
+
+    watched = _watch(workflow, _snapshot(workflow, pulls), _NOW, program)
+
+    assert watched[0] == 0, watched
+    state = json.loads((notes / "cloud-ceiling.json").read_text())
+    assert state == {**kept, "program": program}
+    assert cloud.places(notes) == ""
+
+
+def _refused_cloud(workflow: Workflow, notes: Path) -> dict[int, dict[str, object]]:
+    """`cloud_sessions` 2: cloud reviewer 9 came to life and runs, and cloud reviewer 8 was
+    launched 20 minutes ago and never came to life. The cloud is full."""
+    pulls: dict[int, dict[str, object]] = {}
+    for number, started, life in ((9, _NOW - 10 * _MINUTE, _NOW - 9 * _MINUTE),
+                                  (8, _NOW - 20 * _MINUTE, None)):
+        head = workflow.add_pull_request(number, draft=False)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = life
+        _keep(notes, number, _reviewer(started, **more))
+        pulls[number] = _pull(draft=False, head=head)
+    pulls[7] = _pull(draft=False, head=workflow.add_pull_request(7, draft=False))
+    return pulls
+
+
+def _review_room(workflow: Workflow, snapshot: Path) -> tuple[str, str]:
+    """What the tick's `review_route` reads: the route of a review, then the room."""
+    env = {"WORKFLOW_NOW": str(_NOW), "TZ": "UTC"}
+    routed = workflow.run_python(
+        "cloud_workers.py", "route", str(workflow.repo), str(snapshot), "7", "review", "0", "0",
+        "0", "0", "-", env=env,
+    )
+    room = workflow.run_python("cloud_workers.py", "room", str(workflow.repo), str(snapshot), env=env)
+    assert routed.returncode == room.returncode == 0, routed.stderr + room.stderr
+    return routed.stdout.strip(), room.stdout.strip()
+
+
+@pytest.mark.parametrize("program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_measures_the_review_room_whatever_the_worker_program(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """Done means 2 holds under every worker program: a cloud that refused a reviewer has no room
+    for the next review, in the route and in the room `review_route` reads. Only the worker
+    program `auto` writes the ceiling the pick reads for builds."""
+    _automatic_review(workflow, cloud_sessions=2)
+    snapshot = _snapshot(workflow, _refused_cloud(workflow, notes))
+
+    watched = _watch(workflow, snapshot, _NOW, program)
+
+    assert watched[0] == 0, watched
+    assert not (notes / "cloud-8").exists(), "the reviewer with no life was not moved"
+    assert _review_room(workflow, snapshot) == ("claude", "0")
+    assert (notes / "cloud-ceiling.json").exists() == (program == "auto")
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_review_room_leaves_the_builds_queue_mark(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """The review room's own measurement marks a waiting launch under its own name: when the
+    worker program becomes `auto`, its ceiling still drops for that launch once."""
+    _automatic_review(workflow, cloud_sessions=4)
+    pulls = {}
+    for number, minutes, life in ((7, 25, None), (8, 10, 9), (9, 5, 4)):
+        head = workflow.add_pull_request(number)
+        (workflow.state / f"body-{number}").write_text("## Task\n\nBackend maintenance.")
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = _NOW - life * _MINUTE
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, **more))
+        pulls[number] = _pull(head=head)
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, program)[0] == 0
+    assert "queue_noted" not in json.loads((notes / "cloud-7").read_text())
+    assert _review_room(workflow, snapshot)[1] == "0"
+    assert not (notes / "cloud-ceiling.json").exists()
+
+    assert _watch(workflow, snapshot, _NOW + _MINUTE, "auto")[0] == 0
+    assert json.loads((notes / "cloud-ceiling.json").read_text())["ceiling"] == 2
+    assert not (notes / "cloud-review-ceiling.json").exists()
+
+
+def test_review_program_review_room_starts_from_the_ceiling_auto_measured(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """A switch from the worker program `auto` keeps the measured room for reviews; the
+    builds' ceiling is left as it was."""
+    _automatic_review(workflow, cloud_sessions=20)
+    head = workflow.add_pull_request(9, draft=False)
+    _keep(notes, 9, _reviewer(_NOW - 50 * _MINUTE, launch_head=head,
+                              first_report_at=_NOW - 49 * _MINUTE))
+    pulls = {9: _pull(draft=False, head=head),
+             7: _pull(draft=False, head=workflow.add_pull_request(7, draft=False))}
+    kept = {"ceiling": 1, "changed_at": _NOW - 600, "launches": [], "in_flight": 1,
+            "program": "auto"}
+    (notes / "cloud-ceiling.json").write_text(json.dumps(kept))
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, "claude")[0] == 0
+
+    assert _review_room(workflow, snapshot) == ("claude", "0")
+    assert json.loads((notes / "cloud-ceiling.json").read_text()) == {**kept, "program": "claude"}
+
+
+def test_review_program_claude_reads_the_builds_ceiling_again(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """Back to `review_program` claude, the review room's measurement goes: a review of a
+    ticket recorded `auto` reads the ceiling as before."""
+    _auto(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(9, draft=False)
+    _keep(notes, 9, _reviewer(_NOW - 10 * _MINUTE, launch_head=head,
+                              first_report_at=_NOW - 9 * _MINUTE))
+    snapshot = _snapshot(workflow, {
+        9: _pull(draft=False, head=head),
+        7: _pull(draft=False, head=workflow.add_pull_request(7, draft=False)),
+    })
+    (notes / "cloud-review-ceiling.json").write_text(json.dumps({"ceiling": 1, "launches": []}))
+
+    assert _watch(workflow, snapshot, _NOW, "claude")[0] == 0
+
+    assert not (notes / "cloud-review-ceiling.json").exists()
+    assert _review_room(workflow, snapshot) == ("cloud", "1")
+
+
+def test_review_program_routes_past_a_refused_cloud_under_the_worker_program_claude(
+    workflow: Workflow, notes: Path,
+) -> None:
+    """The tick reads the review room after its watch: an eligible review goes to Codex."""
+    env = {**_automatic_review(workflow, cloud_sessions=2), "WORKFLOW_WORKER_PROGRAM": "claude"}
+    _refused_cloud(workflow, notes)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert not (notes / "cloud-7").exists()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_leaves_the_records_of_other_worker_programs_as_they_are(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """The review room looks at the cloud's workers without writing their records or spending
+    their moves: under another worker program, builds see them as `review_program` claude
+    leaves them. Its queue mark is kept with the review room, so the room stays measured."""
+    _automatic_review(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(7)
+    path = _keep(notes, 7, _worker(_NOW + 5 * _MINUTE, launch_head=head))
+    kept = path.read_text()
+    moved = notes / "cloud-moved-8-100"
+    moved.write_text(json.dumps({**_worker(_NOW - 90 * _MINUTE), "moved_at": _NOW - 60 * _MINUTE}))
+    kept_moved = moved.read_text()
+    snapshot = _snapshot(workflow, {7: _pull(head=_PUSHED)})
+
+    for at in (_NOW + 30 * _MINUTE, _NOW + 40 * _MINUTE):
+        done = _watch(workflow, snapshot, at, program)
+        assert done[0] == 0, done[2]
+        assert path.read_text() == kept
+        assert moved.read_text() == kept_moved
+    assert not (notes / "cloud-ceiling.json").exists()
+    assert (notes / "cloud-review-ceiling.json").exists()
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_keeps_the_review_room_queue_mark_between_ticks(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A worker launch waiting in the queue lowers the review room once, and later ticks keep
+    it lowered without lowering it again."""
+    _automatic_review(workflow, cloud_sessions=4)
+    pulls = {}
+    for number, minutes, life in ((7, 25, None), (8, 10, 9), (9, 5, 4)):
+        head = workflow.add_pull_request(number)
+        more: dict[str, object] = {"launch_head": head}
+        if life:
+            more["first_report_at"] = _NOW - life * _MINUTE
+        _keep(notes, number, _worker(_NOW - minutes * _MINUTE, **more))
+        pulls[number] = _pull(head=head)
+    snapshot = _snapshot(workflow, pulls)
+
+    assert _watch(workflow, snapshot, _NOW, program)[0] == 0
+    first = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert first["ceiling"] == 2
+    assert first["queued"] == [f"cloud-7 {_NOW - 25 * _MINUTE}"]
+    assert _watch(workflow, snapshot, _NOW + _MINUTE, program)[0] == 0
+    later = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert later["ceiling"] == 2
+    assert later["changed_at"] == first["changed_at"]
+    assert _review_room(workflow, snapshot)[1] == "0"
+
+
+def test_review_program_keeps_the_train_order_of_other_worker_programs(
+    workflow: Workflow,
+) -> None:
+    """Only the worker program `auto` puts reviews before builds. Under `cloud`, the older draft
+    takes the one cloud place as under `review_program` claude, and the review, with no room
+    left, goes to Codex."""
+    workflow.add_pull_request(7)
+    workflow.add_pull_request(9, draft=False)
+    env = {**_automatic_review(workflow, cloud_sessions=1), "WORKFLOW_WORKER_PROGRAM": "cloud"}
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    notes = workflow.repo / ".local/workflow"
+    assert json.loads((notes / "cloud-7").read_text())["role"] == "worker", done.stdout
+    assert not (notes / "cloud-9").exists()
+    assert workflow.is_running("codex-9"), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "cloud"])
+def test_review_program_review_room_keeps_a_workers_first_life(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A cloud worker that pushed 5 minutes after its launch, before any report, showed life
+    quickly: the review room keeps that first life over later ticks, as the records keep it
+    under `auto`, and rises once the hour since its last change has passed."""
+    _automatic_review(workflow, cloud_sessions=1)
+    workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW - 30 * _MINUTE, launch_head=_HEAD))
+    (notes / "cloud-review-ceiling.json").write_text(json.dumps(
+        {"ceiling": 1, "changed_at": _NOW - 50 * _MINUTE, "launches": [], "queued": [], "seen": {}}
+    ))
+    snapshot = _snapshot(workflow, {7: _pull(head=_PUSHED)})
+
+    assert _watch(workflow, snapshot, _NOW - 25 * _MINUTE, program)[0] == 0
+    assert json.loads((notes / "cloud-review-ceiling.json").read_text())["ceiling"] == 1
+    assert _watch(workflow, snapshot, _NOW + 15 * _MINUTE, program)[0] == 0
+
+    state = json.loads((notes / "cloud-review-ceiling.json").read_text())
+    assert state["seen"] == {f"cloud-7 {_NOW - 30 * _MINUTE}": {
+        "launch_head": _HEAD, "life_at": _NOW - 25 * _MINUTE, "started_at": _NOW - 30 * _MINUTE}}
+    assert state["ceiling"] == 2
+
+
+def test_review_program_codex_reviewer_does_not_go_by_load(workflow: Workflow) -> None:
+    """A Codex reviewer is a Codex start on the machine like any other: it follows the Codex
+    count and memory, not the load."""
+    workflow.add_pull_request(7, draft=False)
+    _automatic_review(workflow)
+    workflow.loadavg_file.write_text("1.00 60.01 1.00 1/100 1234\n")
+
+    done = workflow.run("start", "review", "7", "codex", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def test_a_claude_review_starts_when_its_runs_cannot_be_kept(workflow: Workflow) -> None:
+    """An unreadable runs file names no program for the round; the Claude reviewer starts."""
+    workflow.add_pull_request(7, draft=False)
+    runs = workflow.repo / ".local/workflow/review-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "7-1.json").write_text("{not json")
+
+    done = workflow.run("start", "review", "7")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("review-7")
+    assert "cannot keep the review start of pull request 7" in done.stderr
+
+
+def test_review_program_spends_no_routing_reads_on_a_reviewed_stacked_head(
+    workflow: Workflow,
+) -> None:
+    """A stacked pull request whose head was reviewed waits for its base without asking the
+    screen check again, while Claude is tight."""
+    head = workflow.add_pull_request(7, draft=False)
+    (workflow.state / "base-branch-7").write_text("ticket/base")
+    env = _automatic_review(workflow)
+    workflow.usage(90, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    notes = workflow.repo / ".local/workflow"
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / "review-7.head").write_text(head)
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.calls("gh pr diff 7")
+
+
+@pytest.mark.parametrize("program", ["auto", "claude"])
+def test_review_program_review_room_keeps_one_launch_after_the_clock_is_set_back(
+    workflow: Workflow, notes: Path, program: str,
+) -> None:
+    """A launch kept ahead of the clock is one launch across ticks, in the review room as in
+    the ceiling of `auto`."""
+    _automatic_review(workflow, cloud_sessions=2)
+    head = workflow.add_pull_request(7)
+    _keep(notes, 7, _worker(_NOW + 10 * _MINUTE, launch_head=head))
+    snapshot = _snapshot(workflow, {7: _pull(head=head)})
+
+    for minute in range(5):
+        assert _watch(workflow, snapshot, _NOW + minute * _MINUTE, program)[0] == 0
+
+    name = "cloud-ceiling.json" if program == "auto" else "cloud-review-ceiling.json"
+    launches = json.loads((notes / name).read_text())["launches"]
+    assert [launch["started_at"] for launch in launches] == [_NOW]
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_review_program_defers_a_claude_review_start_held_for_load_as_main_does(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """A local Claude reviewer deferred for the load waits for the next tick and the tick
+    passes, as on `main`, whatever `review_program`."""
+    workflow.add_pull_request(7, draft=False)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()),
+                                  "review_program": review_program, "cloud_sessions": 1}))
+    workflow.loadavg_file.write_text("1.00 9.00 1.00 1/100 1234\n")
+    # Under `auto` the review is local Claude: screen work, Claude not tight, the cloud full.
+    workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat())
+    (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    _full_cloud(workflow)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "claude",
+                                            "WORKFLOW_NOW": str(_NOW), "TZ": "UTC"})
+
+    assert "load 9.00 over 5 minutes" in done.stdout + done.stderr, done.stdout + done.stderr
+    assert not workflow.is_running("review-7")
+    assert done.returncode == 0, done.stdout + done.stderr

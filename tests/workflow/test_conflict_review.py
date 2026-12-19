@@ -1259,6 +1259,215 @@ def _panel_reviewer(workflow: Workflow, tool: str, body: str) -> None:
         )
     workflow.fake(tool, body)
 
+
+def _ordinary_codex_review(workflow: Workflow, previous_send_back: bool = False) -> str:
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto"}))
+    _panel(workflow)
+    head = workflow.git("rev-parse", "HEAD", cwd=workflow.worktree(7))
+    if previous_send_back:
+        (workflow.state / "reviews-7.json").write_text(json.dumps([{
+            "commit_id": head, "body": "<!-- workflow-review round=1 result=sent-back -->",
+        }]))
+    started = workflow.run("start", "review", "7", "codex")
+    assert started.returncode == 0, started.stdout + started.stderr
+    return head
+
+
+def test_ordinary_codex_reviewer_requests_the_panel_by_its_usual_command(workflow: Workflow) -> None:
+    head = _ordinary_codex_review(workflow)
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+
+    done = workflow.run_script("review-panel", "7", cwd=workflow.worktree(7),
+                               env={"WORKFLOW_SESSION": "review-7"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "panel 7 requested" in done.stdout
+    done = _finish_requested_panel(workflow, head)
+    assert done.returncode == 0, done.stdout + done.stderr
+    reports = _folder(workflow) / "reviews/7" / head
+    assert "claude report" in (reports / "claude.md").read_text()
+    assert "agent report" in (reports / "cursor.md").read_text()
+    assert not (reports / "codex.md").exists()
+
+
+@pytest.mark.parametrize("change", ["head", "base"])
+def test_ordinary_codex_panel_releases_a_retargeted_review(workflow: Workflow, change: str) -> None:
+    _ordinary_codex_review(workflow)
+    queued = workflow.run_script("review-panel", "7", cwd=workflow.worktree(7),
+                                 env={"WORKFLOW_SESSION": "review-7"})
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    if change == "head":
+        workflow.push_from_elsewhere(7)
+    else:
+        (workflow.state / "base-branch-7").write_text("ticket/parent\n")
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "review-7 stopped" in done.stdout
+    assert not (_folder(workflow) / "review-7.panel-request.json").exists()
+
+
+def test_ordinary_codex_reviewer_that_pushes_its_own_fix_keeps_running(workflow: Workflow) -> None:
+    # A reviewer fixes small findings itself and pushes them (RULES.md, step 3), as a Claude one.
+    head = _ordinary_codex_review(workflow)
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+    worktree = workflow.worktree(7)
+    queued = workflow.run_script("review-panel", "7", cwd=worktree,
+                                 env={"WORKFLOW_SESSION": "review-7"})
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    done = _finish_requested_panel(workflow, head)
+    assert done.returncode == 0, done.stdout + done.stderr
+    workflow.git("commit", "--quiet", "--allow-empty", "-m", "fix: a small finding", cwd=worktree)
+    workflow.git("push", "--quiet", "origin", "HEAD:" + workflow.branch(7), cwd=worktree)
+    fixed = workflow.git("rev-parse", "HEAD", cwd=worktree)
+    workflow.set_pull_request(7, "OPEN", fixed)
+
+    done = workflow.run_script("tick")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "review-7 stopped" not in done.stdout
+    assert workflow.is_running("review-7")
+    queued = workflow.run_script("review-panel", "7", cwd=worktree,
+                                 env={"WORKFLOW_SESSION": "review-7"})
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    done = _finish_requested_panel(workflow, fixed)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "claude report" in (_folder(workflow) / "reviews/7" / fixed / "claude.md").read_text()
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_ordinary_codex_panel_returns_a_new_screen_head_to_claude(
+    workflow: Workflow, unreadable: bool,
+) -> None:
+    _ordinary_codex_review(workflow)
+    head = workflow.push_from_elsewhere(7)
+    worktree = workflow.worktree(7)
+    workflow.git("fetch", "origin", workflow.branch(7), cwd=worktree)
+    workflow.git("merge", "--ff-only", "FETCH_HEAD", cwd=worktree)
+    if unreadable:
+        (workflow.state / "fail-diff-7").touch()
+    else:
+        (workflow.state / "diff-7").write_text(
+            "diff --git a/ui/page.tsx b/ui/page.tsx\n--- a/ui/page.tsx\n+++ b/ui/page.tsx\n"
+            "@@ -1 +1 @@\n-<button>Old</button>\n+<button>New</button>\n"
+        )
+    for tool in ("agent", "claude"):
+        _panel_reviewer(workflow, tool, '#!/bin/bash\necho "@TOOL@ report"\n')
+
+    done = workflow.run_script("review-panel", "7", "--head", head)
+
+    assert done.returncode == (3 if unreadable else 2), done.stdout + done.stderr
+    fallback = _folder(workflow) / "review-7.usual-reviewer"
+    if unreadable:
+        assert not fallback.exists()
+    else:
+        assert fallback.read_text().strip() == head
+
+
+@pytest.mark.parametrize("result", ["passed", "sent-back", "approve", "other", "conflict", "old-fallback", "new-base"])
+def test_ordinary_codex_reviewer_publishes_only_its_own_comment_round(
+    workflow: Workflow, result: str,
+) -> None:
+    head = _ordinary_codex_review(workflow)
+    reports = _folder(workflow) / "reviews/7" / head
+    reports.mkdir(parents=True)
+    for who in ("claude", "cursor"):
+        (reports / f"{who}.md").write_text(f"{who} report\nexit 0\n")
+    (reports / "ordinary.complete").write_text(head + "\nmain\n")
+    if result == "old-fallback":
+        (_folder(workflow) / "review-7.usual-reviewer").write_text("a" * 40 + "\n")
+    body = f"<!-- workflow-review round=1 result={result if result == 'sent-back' else 'passed'} -->\n"
+    if result == "conflict":
+        body += f"<!-- workflow-conflict extends={head} -->\n"
+    payload = workflow.worktree(7) / "round.json"
+    payload.write_text(json.dumps({"commit_id": head, "body": body,
+                                   "event": "APPROVE" if result == "approve" else "COMMENT"}))
+    env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
+    number = 8 if result == "other" else 7
+    base = "ticket/parent" if result == "new-base" else "main"
+    workflow.fake("gh", f'''#!/bin/bash
+case "$1 $2" in
+  "api --paginate") echo '[]' ;;
+  "pr view") echo '{{"state":"OPEN","isDraft":false,"headRefOid":"{head}","baseRefName":"{base}"}}' ;;
+  "api -X") echo allowed ;;
+  *) exit 1 ;;
+esac
+''')
+    shim = Path(env["PATH"].split(":")[0]) / "gh"
+    done = subprocess.run(
+        ["bash", str(shim), "api", "-X", "POST", f"repos/example-org/example-app/pulls/{number}/reviews",
+         "--input", payload.name], cwd=workflow.worktree(7), env=env,
+        text=True, capture_output=True, check=False,
+    )
+    assert (done.returncode == 0) == (result in {"passed", "sent-back", "old-fallback"}), (
+        done.stdout + done.stderr
+    )
+
+
+@pytest.mark.parametrize("change", ["none", "push", "previous-round"])
+def test_ordinary_codex_send_back_checks_the_published_head(
+    workflow: Workflow, change: str,
+) -> None:
+    head = _ordinary_codex_review(workflow, previous_send_back=change == "previous-round")
+    reports = _folder(workflow) / "reviews/7" / head
+    reports.mkdir(parents=True)
+    for who in ("claude", "cursor"):
+        (reports / f"{who}.md").write_text(f"{who} report\nexit 0\n")
+    (reports / "ordinary.complete").write_text(head + "\nmain\n")
+    payload = workflow.root / "round.json"
+    payload.write_text(json.dumps({"commit_id": head, "event": "COMMENT",
+                                   "body": "<!-- workflow-review round=1 result=sent-back -->"}))
+    workflow.fake("gh-before-review", (workflow.bin / "gh").read_text())
+    workflow.fake("gh", '''#!/bin/bash
+if [[ "$1 $2 $3" == 'api -X POST' && $4 == repos/example-org/example-app/pulls/7/reviews ]]; then
+  [[ $5 == --input && $6 == - ]] || exit 1
+  jq -s . >"@STATE@/reviews-7.json"
+  jq -c '.[0] + {id: 42, state: "COMMENTED"}' "@STATE@/reviews-7.json"
+elif [[ "$1 $2 $4 $5" == 'pr view --json state,isDraft,headRefOid'* ]]; then
+  read -r state _ head <"@STATE@/pr/$3"
+  jq -n --arg state "$state" --arg head "$head" --argjson draft "$(cat "@STATE@/draft/$3")" \\
+    '{state: $state, isDraft: $draft, headRefOid: $head, baseRefName: "main"}'
+elif [[ "$*" == 'pr ready 7 --undo --repo example-org/example-app' ]]; then
+  printf 'true\\n' >"@STATE@/draft/7"
+  printf 'true workflow\\n' >"@STATE@/listing/7"
+else
+  exec "$(dirname "$0")/gh-before-review" "$@"
+fi
+''')
+    env = dict(line.split("=", 1) for line in (workflow.state / "env/codex-7").read_text().splitlines())
+    shim = Path(env["PATH"].split(":")[0]) / "gh"
+    if change != "previous-round":
+        submitted = subprocess.run(["bash", str(shim), "api", "-X", "POST",
+                                    "repos/example-org/example-app/pulls/7/reviews", "--input", str(payload)],
+                                   cwd=workflow.worktree(7), env=env, text=True, capture_output=True,
+                                   check=False)
+        assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+        published = _folder(workflow) / "review-rounds.pending/review-round-7-1.json"
+        assert json.loads(published.read_text())["review_id"] == 42
+    if change == "push":
+        workflow.push_from_elsewhere(7)
+
+    done = subprocess.run(["bash", str(shim), "pr", "ready", "7", "--undo"],
+                          cwd=workflow.worktree(7), env=env, text=True,
+                          capture_output=True, check=False)
+
+    assert (done.returncode == 0) == (change == "none"), done.stdout + done.stderr
+    assert (workflow.state / "draft/7").read_text().strip() == (
+        "true" if change == "none" else "false"
+    )
+    if change == "none":
+        (workflow.notes(7) / "review-7.codex-turn.json").write_text(json.dumps({
+            "last-assistant-message": "Findings published.\n\nreview sent back",
+        }))
+        ticked = workflow.run_script("tick")
+        assert ticked.returncode == 0, ticked.stdout + ticked.stderr
+        assert workflow.is_running("ticket-7")
+
+
 def _requested_panel(workflow: Workflow) -> str:
     _panel_conflict(workflow)
     _program(workflow)
@@ -1637,6 +1846,182 @@ def test_failed_requested_panel_retries_its_failed_reviewer_when_requested_again
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(workflow.calls("tmux codex-7 send-keys -t =codex-7: -l Workflow update:")) == 3
     assert (workflow.state / "claude-runs").read_text().splitlines() == ["run", "run"]
+
+
+@pytest.mark.parametrize("review_program", ["claude", "auto"])
+def test_codex_conflict_reviewer_follows_the_codex_count(
+    workflow: Workflow, review_program: str,
+) -> None:
+    """A conflict resolution's reviewer comes from `conflict_review`, not `review_program`, and
+    is a Codex start on the machine like any other: a full Codex count holds it under either
+    setting until a place frees."""
+    _codex_conflict(workflow)
+    workflow.add_worktree(9, draft=False)
+    workflow.running("review-9")
+    workflow.notes(9).mkdir(parents=True, exist_ok=True)
+    (workflow.notes(9) / "review-9.codex").touch()
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program,
+                                  "codex_workers": 1, "codex_review_reserve": 0}))
+
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+
+    assert done.returncode == 75, done.stdout + done.stderr
+    assert "Codex count full (1/1)" in done.stderr
+    assert not workflow.is_running("codex-7")
+    assert workflow.run("stop", "review-9").returncode == 0
+    done = workflow.run("start", "review", "7", env={"WORKFLOW_DEFER_START": "1"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7")
+
+
+def _tight_conflict(workflow: Workflow, prepared: bool = True, **settings: object) -> int:
+    """A small conflict's hand-back on a head that passed round 1, `review_program auto`, and
+    Claude tight. Without `prepared`, its scope is first written by the hand-back's start."""
+    head, _ = _codex_conflict(workflow)
+    workflow.set_pull_request(7, "OPEN", head)
+    (workflow.state / "reviews-7.json").write_text(json.dumps([{
+        "body": "<!-- workflow-review round=1 result=passed -->\nReviewed.", "commit_id": head,
+        "state": "COMMENTED",
+    }]))
+    if not prepared:
+        (_folder(workflow) / "review-7.conflict.json").unlink()
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": "auto",
+                                  **settings}))
+    now = 1792432800
+    workflow.usage(90, time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+    return now
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_starts_the_codex_conflict_reviewer_while_claude_is_tight(
+    workflow: Workflow, worker_program: str, prepared: bool,
+) -> None:
+    """`conflict_review` names Codex for this small conflict, so its reviewer needs no Claude:
+    Claude's usage holds it under no worker program, whether or not its scope was written yet."""
+    now = _tight_conflict(workflow, prepared)
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC",
+                                            "WORKFLOW_WORKER_PROGRAM": worker_program})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert "waits for Claude" not in done.stdout
+    assert not (_folder(workflow) / "merge-review-7").exists()
+
+
+def test_review_program_routes_a_scope_its_start_would_drop_as_an_ordinary_review(
+    workflow: Workflow,
+) -> None:
+    """A scope left on a head that passed no round is dropped by the hand-back's start, and its
+    reviewer is an ordinary one: the route reads it the same, and the start does not wait for
+    Claude on a conflict that is no longer reviewed as one."""
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
+    (workflow.state / "reviews-7.json").write_text("[]")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (_folder(workflow) / "review-7.conflict.json").exists()
+    assert "waits for Claude" not in done.stdout
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    args = shlex.split(session_arguments(workflow.state, "codex-7")[-1])
+    assert any(word.startswith("Review pull request 7 ") for word in args)
+
+
+def test_a_shadow_tick_reads_the_codex_conflict_reviewer_without_writing_git_objects(
+    workflow: Workflow,
+) -> None:
+    """Measuring the conflict writes git objects; a shadow tick keeps none of them."""
+    now = _tight_conflict(workflow)
+    objects = Path(workflow.git("rev-parse", "--path-format=absolute", "--git-common-dir",
+                                cwd=workflow.repo)) / "objects"
+    before = sorted(path for path in objects.rglob("*") if path.is_file())
+
+    done = workflow.run_script("tick", "--shadow", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(path for path in objects.rglob("*") if path.is_file()) == before
+    assert "waits for Claude" not in done.stdout
+    assert not workflow.is_running("codex-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+
+
+@pytest.mark.parametrize("claude_percent", [20, 90])
+@pytest.mark.parametrize("worker_program", ["auto", "claude", "codex", "cloud"])
+def test_review_program_starts_the_codex_conflict_reviewer_whatever_codex_usage(
+    workflow: Workflow, worker_program: str, claude_percent: int,
+) -> None:
+    """`conflict_review` chooses this reviewer, not the usage switch: with Codex tight it starts
+    as under `review_program claude`, and Claude's usage, tight or not, decides nothing."""
+    now = _tight_conflict(workflow)
+    workflow.usage(claude_percent,
+                   time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 7200)))
+    (_folder(workflow) / "codex-quota").write_text(f"{now + 3 * 3600}\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC",
+                                            "WORKFLOW_WORKER_PROGRAM": worker_program})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("codex-7"), done.stdout + done.stderr
+    assert " waits" not in done.stdout.replace("waits for the next tick", "")
+    assert not (_folder(workflow) / "merge-review-7").exists()
+
+
+def test_review_program_holds_a_claude_conflict_reviewer_for_claude_while_both_are_tight(
+    workflow: Workflow,
+) -> None:
+    """With both tight, a conflict resolution's Claude reviewer waits for Claude alone: Codex's
+    usage has no part in it, and the tick names Claude."""
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
+    (_folder(workflow) / "codex-quota").write_text(f"{now + 3 * 3600}\n")
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    assert "both tight" not in done.stdout
+
+
+def test_review_program_holds_a_conflict_grown_past_its_codex_reviewer_for_claude(
+    workflow: Workflow,
+) -> None:
+    """A resolution larger than `max_changed_lines` goes to the usual Claude reviewer, which
+    waits while Claude is tight."""
+    now = _tight_conflict(workflow, conflict_review={"program": "codex", "max_changed_lines": 1})
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert "7 waits for Claude: its usage is tight" in done.stdout
+    # The route only read the choice: the start notes it.
+    assert not (_folder(workflow) / "review-7.conflict-reviewer").exists()
+
+
+def test_review_program_waits_with_a_conflict_resolution_while_claude_is_tight(
+    workflow: Workflow,
+) -> None:
+    """A conflict resolution's reviewer is chosen by `conflict_review` and stays local, as under
+    `review_program` claude: with Claude tight its hand-back waits, and no Claude reviewer starts
+    on a route meant for Codex."""
+    # The merge is begun on the published head, as the merge line begins it, and that head
+    # passed its round, as a conflict resolution's scope needs.
+    now = _tight_conflict(workflow, conflict_review={"program": "claude"})
+
+    done = workflow.run_script("tick", env={"WORKFLOW_NOW": str(now), "TZ": "UTC"})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("review-7"), done.stdout
+    assert not workflow.is_running("codex-7")
+    assert (_folder(workflow) / "merge-review-7").exists()
+    assert "7 waits for Claude: its usage is tight" in done.stdout
 
 
 @pytest.mark.parametrize("usual", ["absent", "current", "obsolete"])

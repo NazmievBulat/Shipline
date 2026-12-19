@@ -839,6 +839,9 @@ RAISE_STEP = 2
 # A session that showed life and whose pull request has not changed this long is stalled.
 STALLED_SECONDS = {"review": 60 * 60, "worker": 90 * 60}
 CEILING = "cloud-ceiling.json"
+# The room `review_program` auto reads for reviews while the worker program is not `auto`: the
+# same measure, kept apart from the ceiling the pick reads for builds.
+REVIEW_CEILING = "cloud-review-ceiling.json"
 # Launches older than this are no longer needed to judge a rise.
 LAUNCHES_KEPT_SECONDS = 2 * HOUR
 # The description's first line once a ticket left the cloud, and how it begins.
@@ -917,6 +920,7 @@ TIMES = (
     "changed_at",
     "round_at",
     "queue_noted",
+    "review_queue_noted",
 )
 
 
@@ -961,12 +965,17 @@ def _whole(value: object) -> int | None:
 
 
 def update_ceiling(
-    state: object, flights: list[tuple[str, dict[str, object], bool]], setting: int, now: int
+    state: object,
+    flights: list[tuple[str, dict[str, object], bool]],
+    setting: int,
+    now: int,
+    noted: str = "queue_noted",
 ) -> dict[str, object]:
     """The ceiling after this look at each record, its name and whether it is in flight. A launch
     that shows no life 20 minutes after it started sets the ceiling to the others in flight, never
     below 1, once. While the cloud is full by the ceiling and every launch of the last hour
-    showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting."""
+    showed life within 15 minutes, it rises by 2, once an hour, up to twice the setting. `noted`
+    is the record's key for that once: each measure keeps its own."""
     kept = state if isinstance(state, dict) else {}
     setting = max(1, setting)
     most = 2 * setting
@@ -1002,11 +1011,11 @@ def update_ceiling(
     }
     flying = [record for _, record, flight in flights if flight]
     queued = [record for record in flying if waiting(record, now)]
-    if any(not record.get("queue_noted") for record in queued):
+    if any(not record.get(noted) for record in queued):
         ceiling = min(ceiling, max(1, len(flying) - len(queued)))
         changed = now
         for record in queued:
-            record.setdefault("queue_noted", now)
+            record.setdefault(noted, now)
     else:
         recent = [
             launch for launch in launches.values() if now - int(launch["started_at"] or 0) < HOUR
@@ -1166,11 +1175,29 @@ def _flights_now(notes: Path, pulls: dict[str, dict[str, object]]) -> int:
     return count
 
 
-def _ceiling_state(notes: Path) -> object:
+def _ceiling_state(notes: Path, name: str = CEILING) -> object:
     try:
-        return json.loads((notes / CEILING).read_text())
+        return json.loads((notes / name).read_text())
     except OSError, ValueError:
         return {}
+
+
+def _review_ceiling_state(notes: Path) -> object:
+    """The ceiling a review's route and room read: the one the worker program `auto` measures,
+    or else the review room's own measure while `review_program` is auto."""
+    state = _ceiling_state(notes)
+    if isinstance(state, dict) and state.get("program") == "auto":
+        return state
+    if (notes / REVIEW_CEILING).exists():
+        return _ceiling_state(notes, REVIEW_CEILING)
+    return state
+
+
+def _drop_review_ceiling(notes: Path) -> None:
+    try:
+        (notes / REVIEW_CEILING).unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _rounds(number: str) -> list[tuple[int, str]]:
@@ -1191,7 +1218,7 @@ def _rounds(number: str) -> list[tuple[int, str]]:
         if not isinstance(page, list):
             raise ValueError("GitHub returned invalid reviews")
         for review in page:
-            body = review.get("body") if isinstance(review, dict) else None
+            body = review.get("body") if isinstance(review, dict) and review.get("state") != "PENDING" else None
             if isinstance(body, str) and (found := ROUND.match(body)):
                 rounds.append((int(found[1]), found[2] or "sent-back"))
     return rounds
@@ -1318,6 +1345,20 @@ def _review_done(
         return False
     if pull.get("isDraft") is True:
         if status in ("sent-back", "finished") or record.get("round_at"):
+            # The head the reviewer was launched on: the worker may have pushed since.
+            head = record.get("launch_head") or pull.get("headRefOid")
+            started_at = _whole(record.get("started_at"))
+            if (not record.get("round_at") and started_at is not None and _launched(record)
+                    and record.get("launch_kept") != started_at and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+                # The review listing can lag the draft transition. Keep the launch for the
+                # same reporter that follows local reviews after their sessions end.
+                from reviewer_start import record_run
+
+                round_number = str(int(str(record.get("round_before") or 0)) + 1)
+                try:
+                    record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
+                except (OSError, ValueError) as error:
+                    print(f"{path.name}: cannot keep its launch: {error}", file=sys.stderr)
             path.unlink()
             print(f"{path.name}: review sent back; the worker takes the pull request")
             return True
@@ -1353,17 +1394,47 @@ def _review_done(
     return True
 
 
-def _note_round(
-    record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
-) -> bool:
-    """Notes a reviewer's round published since its start, once; whether it was noted."""
-    if _role(record) != "review" or not in_flight(record, pull):
+def _keep_launch(notes: Path, record: dict[str, object], number: str) -> bool:
+    """Keeps a launched cloud reviewer's start among the round's runs, once a launch, as a local
+    start is kept: the reporter then names the program that started last before the round, even
+    when the pull request closes before a tick sees the cloud reviewer's round. Whether the
+    record changed."""
+    head = record.get("launch_head")
+    started_at = _whole(record.get("started_at"))
+    if (_role(record) != "review" or not _launched(record) or record.get("round_at")
+            or started_at is None or record.get("launch_kept") == started_at
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
         return False
+    from reviewer_start import record_run
+
+    round_number = str(int(str(record.get("round_before") or 0)) + 1)
+    try:
+        record_run(notes, number, round_number, head, "Claude (cloud)", at=started_at)
+    except (OSError, ValueError) as error:
+        # The reporter names the unreadable runs at each tick; the record's own watch goes on.
+        print(f"cloud-{number}: cannot keep its launch: {error}", file=sys.stderr)
+        return False
+    record["launch_kept"] = started_at
+    return True
+
+
+def _note_round(
+    notes: Path, record: dict[str, object], number: str, pull: dict[str, object] | None, now: int
+) -> bool:
+    """Notes a reviewer's round published since its start, once, and keeps its launch among
+    the round's runs; whether the record changed."""
+    kept = _keep_launch(notes, record, number)
+    if _role(record) != "review" or not in_flight(record, pull):
+        return kept
     before = int(str(record.get("round_before") or 0))
     newer = [found for found in _rounds(number) if found[0] > before]
     if newer:
-        record.update(round_at=now, round_result=max(newer)[1])
-    return bool(newer)
+        from reviewer_start import queue_round
+
+        round_number, result = max(newer)
+        queue_round(notes, number, round_number, "Claude (cloud)")
+        record.update(round_at=now, round_result=result)
+    return bool(newer) or kept
 
 
 def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
@@ -1373,14 +1444,15 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
     now = int(os.environ.get("WORKFLOW_NOW", time.time()))
     pulls: dict[str, dict[str, object]] = json.loads(snapshot.read_text())
     failed = 0
-    if program != "auto":
+    if program != "auto" and config.review_program != "auto":
         # Only `auto` measures the cloud's room. A cloud reviewer it started still has its round
         # noted and ends, and a ceiling it kept is no longer shown.
+        _drop_review_ceiling(notes)
         for path in _records(notes):
             try:
                 record = json.loads(path.read_text())
                 pull = pulls.get(path.name.removeprefix("cloud-"))
-                if _note_round(record, path.name.removeprefix("cloud-"), pull, now):
+                if _note_round(notes, record, path.name.removeprefix("cloud-"), pull, now):
                     _write(path, record)
                 _review_done(notes, path, record, pull)
             except Limited:
@@ -1392,14 +1464,42 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
         if isinstance(state, dict) and state and state.get("program") != program:
             _write(notes / CEILING, {**state, "program": program})
         return failed
+    # Under another worker program, the review room looks at the cloud's workers without
+    # changing their records or their moves: the builds go on as that program left them. Their
+    # queue marks for the review room are kept with it.
+    review_kept = _ceiling_state(notes, REVIEW_CEILING) if program != "auto" else {}
+    review_marks = review_kept.get("queued") if isinstance(review_kept, dict) else None
+    marked = set(review_marks) if isinstance(review_marks, list) else set()
+    # The first launch head and the first life it saw of each worker launch, which the
+    # workers' own records do not keep under another worker program.
+    review_seen = review_kept.get("seen") if isinstance(review_kept, dict) else None
+    review_seen = review_seen if isinstance(review_seen, dict) else {}
     looked: list[tuple[Path, dict[str, object], dict[str, object] | None]] = []
+    seen_only: list[tuple[str, dict[str, object]]] = []
     for path in _records(notes):
         number = path.name.removeprefix("cloud-")
         try:
             record = json.loads(path.read_text())
             pull = pulls.get(number)
+            if program != "auto" and _role(record) == "worker":
+                mark = f"{path.name} {record.get('started_at')}"
+                record.pop("review_queue_noted", None)
+                if mark in marked:
+                    record["review_queue_noted"] = now
+                first = review_seen.get(mark)
+                for key in ("launch_head", "life_at") if isinstance(first, dict) else ():
+                    if key not in record and first.get(key):
+                        record[key] = first[key]
+                # A start kept ahead of the clock is lowered once, as a record under `auto` is.
+                lowered = first.get("started_at") if isinstance(first, dict) else None
+                if type(lowered) is int and type(record.get("started_at")) is int and lowered < record["started_at"]:
+                    record["started_at"] = lowered
+                note_life(record, pull, now)
+                seen_only.append((mark, record))
+                looked.append((path, record, pull))
+                continue
             note_life(record, pull, now)
-            _note_round(record, number, pull, now)
+            _note_round(notes, record, number, pull, now)
             _write(path, record)
             looked.append((path, record, pull))
         except Limited:
@@ -1419,15 +1519,27 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
                 or pull.get("state") != "OPEN"
                 or (_role(record) == "worker") is not (pull.get("isDraft") is True)
             )
-            if done and not record.get("spent"):
+            if done and not record.get("spent") and (program == "auto" or _role(record) == "review"):
                 record["spent"] = True
                 _write(path, record)
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"{path.name}: unreadable: {error}", file=sys.stderr)
             failed = 1
-    state = update_ceiling(_ceiling_state(notes), flights, config.cloud_sessions, now)
+    kept = _ceiling_state(notes)
+    # Only the worker program `auto` measures the ceiling. Under another, the pick reads it for
+    # builds as it was left, and `review_program` auto measures the same cloud for reviews apart,
+    # from where `auto` left it, with its own queue mark.
+    if program == "auto":
+        state = update_ceiling(kept, flights, config.cloud_sessions, now)
+    else:
+        review = _ceiling_state(notes, REVIEW_CEILING)
+        if not (notes / REVIEW_CEILING).exists() and isinstance(kept, dict) and kept.get("program") == "auto":
+            review = kept
+        state = update_ceiling(review, flights, config.cloud_sessions, now, "review_queue_noted")
     for path, record, pull in looked:
         try:
+            if program != "auto" and _role(record) == "worker":
+                continue
             _write(path, record)
             if _review_done(notes, path, record, pull):
                 continue
@@ -1454,9 +1566,20 @@ def _watch_room(notes: Path, snapshot: Path, program: str) -> int:
             print(f"{path.name}: cannot move it: {error}", file=sys.stderr)
             failed = 1
     state["in_flight"] = _flights_now(notes, pulls)
-    state["program"] = program
     notes.mkdir(parents=True, exist_ok=True)
+    if program != "auto":
+        state["queued"] = sorted(mark for mark, record in seen_only if record.get("review_queue_noted"))
+        state["seen"] = {
+            mark: {key: record[key] for key in ("launch_head", "life_at", "started_at") if record.get(key)}
+            for mark, record in seen_only
+        }
+        _write(notes / REVIEW_CEILING, {**state, "program": program})
+        if isinstance(kept, dict) and kept and kept.get("program") != program:
+            _write(notes / CEILING, {**kept, "program": program})
+        return failed
+    state["program"] = "auto"
     _write(notes / CEILING, state)
+    _drop_review_ceiling(notes)
     return failed
 
 
@@ -1550,7 +1673,10 @@ def main() -> int:
                 parser.error("the worker program is required")
             return _watch_room(notes, snapshot, args.url)
         pulls = json.loads(snapshot.read_text())
-        free = room(_ceiling_state(notes), _flights_now(notes, pulls), config.cloud_sessions)
+        # A review reads the room measured for reviews; a build the ceiling the pick reads.
+        reviewing = args.command == "room" or args.more[:1] == ["review"]
+        state = _review_ceiling_state(notes) if reviewing else _ceiling_state(notes)
+        free = room(state, _flights_now(notes, pulls), config.cloud_sessions)
         if args.command == "room":
             print(free)
             return 0
@@ -1650,6 +1776,7 @@ def main() -> int:
             for key in (
                 "life_at",
                 "queue_noted",
+                "review_queue_noted",
                 "first_report_at",
                 "seen_head",
                 "seen_draft",
@@ -1662,6 +1789,9 @@ def main() -> int:
                 record["round_before"] = max(
                     (found[0] for found in _rounds(args.number)), default=0
                 )
+                # Kept before the launch, as a local start is: a round may be published before
+                # the tick's watch next runs.
+                _keep_launch(notes, record, args.number)
             else:
                 record["built_before"] = built_by(notes, args.number)
             _write(path, record)
@@ -1681,6 +1811,9 @@ def main() -> int:
         if args.role == "review":
             # Its own round is one above every round published before it started.
             record["round_before"] = max((found[0] for found in _rounds(args.number)), default=0)
+            # Kept before the launch, as a local start is: a round may be published before the
+            # tick's watch next runs.
+            _keep_launch(notes, record, args.number)
         else:
             # The round before this launch's: if the session moves to the machine, its fix round
             # keeps that builder, as its own address leaves `cloud-built-N` (`builder`).

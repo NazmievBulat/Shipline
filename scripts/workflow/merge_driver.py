@@ -261,14 +261,15 @@ def _tidy_hand_backs(folder: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _start_hand_back(folder: Path, number: str) -> int:
-    """Start the reviewer a hand-back asks for. Return 75 when the start waits for memory."""
+def _prepare_hand_back(folder: Path, number: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """The pull request and reviews of a hand-back that still wants a fresh reviewer, its
+    conflict's scope prepared as its start reads it; None when it wants none."""
     path = folder / f"merge-review-{number}"
     if not path.exists():
-        return 0
+        return None
     pull = _hand_back_pull(folder, path, _sessions())
     if pull is None:
-        return 0
+        return None
     reviews = gate.api(f"{gate.API}/pulls/{number}/reviews")
     prepare_conflict_review(
         folder,
@@ -278,8 +279,20 @@ def _start_hand_back(folder: Path, number: str) -> int:
         pull["headRefOid"],
         reviews,
     )
+    return pull, reviews
+
+
+def _start_hand_back(folder: Path, number: str, program: str = "") -> int:
+    """Start the reviewer a hand-back asks for. Return 75 when the start waits for memory."""
+    path = folder / f"merge-review-{number}"
+    prepared = _prepare_hand_back(folder, number)
+    if prepared is None:
+        return 0
+    pull, reviews = prepared
     rounds = []
     for review in reviews:
+        if review.get("state") == "PENDING":
+            continue
         match = re.match(
             r"^<!-- workflow-review round=([0-9]+)(?: result=(sent-back|passed))? -->",
             review.get("body") or "",
@@ -295,6 +308,7 @@ def _start_hand_back(folder: Path, number: str) -> int:
         sum(r[1] == "sent-back" for r in rounds),
         pull["headRefName"],
         report_wait=lambda cause: _hand_back_wait(folder, number, cause),
+        program=program,
     )
     if result == 0:
         path.unlink()
@@ -632,15 +646,20 @@ if __name__ == "__main__":
         folder = gate.main_checkout() / gate.CONFIG.state_folder
         if sys.argv[1:] == ["--hand-backs"]:
             _tidy_hand_backs(folder)
-        elif len(sys.argv) == 3 and sys.argv[1] == "--start-hand-back" and sys.argv[2].isdigit():
-            sys.exit(_start_hand_back(folder, sys.argv[2]))
+        elif (len(sys.argv) in (3, 4) and sys.argv[1] == "--start-hand-back"
+                and sys.argv[2].isdigit() and sys.argv[3:] in ([], ["claude"], ["codex"])):
+            sys.exit(_start_hand_back(folder, *sys.argv[2:]))
+        elif len(sys.argv) == 3 and sys.argv[1] == "--prepare-hand-back" and sys.argv[2].isdigit():
+            # The tick's route then reads the reviewer `conflict_review` names, as the start will.
+            _prepare_hand_back(folder, sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == "--wait-hand-back" and sys.argv[2].isdigit():
             _hand_back_wait(folder, sys.argv[2], "its turn in the order of starts")
         elif len(sys.argv) == 1:
             drive(folder)
         else:
             raise gate.Refused(
-                "usage: merge_driver.py [--hand-backs | --start-hand-back N | --wait-hand-back N]"
+                "usage: merge_driver.py [--hand-backs | --start-hand-back N | --prepare-hand-back N"
+                " | --wait-hand-back N]"
             )
     except (gate.Refused, OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"merge driver waits for the next tick: {error}") from error

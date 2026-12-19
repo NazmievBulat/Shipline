@@ -1,5 +1,4 @@
-"""Under the worker program `auto`, work moves between Codex and Claude when one of them runs short
-of usage (RULES.md, "The usage switch").
+"""Automatic worker and reviewer routing share the usage switch (RULES.md, "The usage switch").
 
     usage_switch.py state <main>    read both allowances, keep them, tell the wake of a switch
                                     once, and print `claude=<tight|room> codex=<tight|room>`
@@ -12,8 +11,8 @@ message and what its command line reports. A program is tight when its 5-hour wi
 `tight_percent` and does not reset within the hour, or its weekly window is above
 `weekly_tight_percent`. An allowance that cannot be read is tight, for that program alone.
 
-The tick reads both once a tick under `auto` and keeps them in `usage-switch.json` of the state
-folder. Under any other program, with no ticket recorded `auto`, the switch rests: kept, so it is
+The tick reads both once a tick for `auto` starts and keeps them in `usage-switch.json` of the state
+folder. Without automatic worker or reviewer routing, the switch rests: kept, so it is
 not named again when `auto` comes back, but no longer listed. A switch, the state of the two, is
 named in the wake when it begins and when it ends, once each. Each name is a note numbered in
 turn (`usage-switch-<number>.json`), whatever the clock says, so the wake reads them in order; a

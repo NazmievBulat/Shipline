@@ -274,15 +274,20 @@ if [ "$1 $2 $4 $5" = "pr view --json $check_fields" ]; then
       baseRefName: $base, mergeable: $mergeable, mergeStateStatus: $merge_state}'
   exit 0
 fi
-if [ "$1 $2 $4 $5" = "pr view --json title,body,baseRefName,headRefOid" ]; then
+if [[ "$1 $2 $4 $5" == "pr view --json title,body,baseRefName,headRefOid"* ||
+      "$1 $2 $4 $5" == "pr view --json state,isDraft,headRefOid,baseRefName" ]]; then
   [ ! -f "@STATE@/fail-view-$3" ] || exit 1
-  read -r _ _ head < "@STATE@/pr/$3"
+  read -r state _ head < "@STATE@/pr/$3"
+  read -r draft _ < "@STATE@/listing/$3"
   body="Backend workflow maintenance."
   [ ! -f "@STATE@/body-$3" ] || body=$(cat "@STATE@/body-$3")
   title="Test ticket"
   [ ! -f "@STATE@/title-$3" ] || title=$(cat "@STATE@/title-$3")
+  base=main
+  [ ! -f "@STATE@/base-branch-$3" ] || base=$(cat "@STATE@/base-branch-$3")
   jq -n --arg title "$title" --arg body "$body" --arg head "$head" \\
-    '{title: $title, body: $body, baseRefName: "main", headRefOid: $head}'
+    --arg base "$base" --arg state "$state" --argjson draft "$draft" \\
+    '{title: $title, body: $body, baseRefName: $base, headRefOid: $head, state: $state, isDraft: $draft}'
   exit 0
 fi
 if [ "$1 $2 $4 $5 $6 $7" = "pr view --json body --jq .body" ]; then

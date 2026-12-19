@@ -3,6 +3,7 @@
     conflict_review.py sentence <folder> <N>    the sentence the fresh reviewer starts with
     conflict_review.py reviewer <folder> <N>    its effort and model, `high opus` as usual
     conflict_review.py program <folder> <N>     its recorded program and explicit Codex model
+    conflict_review.py names-codex <folder> <N>    whether that reviewer would be Codex (exit 0)
     conflict_review.py preview-program <folder> <N> [--cloud|head]  its program, without record writes
     conflict_review.py full-review <folder> <N> <head>    keep this head with Claude
     conflict_review.py request-panel <folder> <N> <full>    queue the kept head for the tick
@@ -31,7 +32,7 @@ from typing import Any
 
 import workflow_config
 from merge_handoff import write_json
-from workflow_commands import GIT_READ_TIMEOUT, CommandTimeout, run
+from workflow_commands import GIT_READ_TIMEOUT, READ_TIMEOUT, CommandTimeout, run
 
 _ROUND = re.compile(r"^<!-- workflow-review round=([0-9]+) result=(sent-back|passed) -->")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -343,6 +344,17 @@ def preview_program(
                     os.environ[key] = value
 
 
+
+def names_codex(folder: Path, number: str) -> bool:
+    """Whether the reviewer that would start now for pull request N is the Codex reviewer
+    `conflict_review` names for its conflict resolution, as `reviewer` would choose it. Changes
+    no record: the start chooses again under its lock."""
+    if not sentence(folder, number).startswith("Review conflict resolution "):
+        return False
+    _, program, scope, _ = _reviewer_choice(folder, number)
+    return scope is not None and program == "codex"
+
+
 def reviewer(folder: Path, number: str) -> tuple[str, str]:
     """The effort and model of the fresh reviewer of pull request N, noted for the gate."""
     chosen, program, scope, clear_usual = _reviewer_choice(folder, number)
@@ -372,12 +384,15 @@ def named_reviewer(folder: Path, number: str) -> bool:
 
 
 def program(folder: Path, number: str) -> str:
-    """The program recorded under the start lock; ordinary reviews always use Claude."""
+    """The program recorded by the active reviewer, and the resolver's optional model."""
     record = folder / f"review-{number}.conflict-reviewer"
     if record.exists() and json.loads(record.read_text()).get("program") == "codex":
         # Without an explicit model, use Codex's own configured model, as workers do.
         named = workflow_config.current().given.get("conflict_review") or {}
         return "codex " + named.get("model", "")
+    state_folder = workflow_config.current().state_folder
+    if (_worktree(folder, number) / state_folder / f"review-{number}.codex").exists():
+        return "codex"
     return "claude"
 
 
@@ -389,18 +404,30 @@ def full_review(folder: Path, number: str, head: str) -> None:
 
 
 def request_panel(folder: Path, number: str, full: bool) -> None:
-    """Queue the kept resolution for the tick, which runs outside the resolver sandbox."""
+    """Queue the reviewed head for the tick, which runs outside the Codex sandbox."""
     if not number.isdecimal() or not program(folder, number).startswith("codex"):
         raise ValueError("only a Codex conflict resolver can request this panel")
     root = _worktree(folder, number)
     head = _git(root, "rev-parse", "HEAD").strip()
-    scope = None if full else Scope.read(folder, number)
-    if not _SHA.fullmatch(head) or (not full and (scope is None or head == scope.head)):
+    ordinary = not named_reviewer(folder, number)
+    scope = None if full or ordinary else Scope.read(folder, number)
+    if not _SHA.fullmatch(head) or (not ordinary and not full and (scope is None or head == scope.head)):
         raise ValueError("commit and push the resolution before requesting its panel")
     if _git(root, "status", "--porcelain", "--untracked-files=no").strip():
         raise ValueError("the kept resolution must be clean before requesting its panel")
     path = folder / f"review-{number}.panel-request.json"
-    request = {"number": number, "head": head, "full_review": full}
+    request = {"number": number, "head": head, "full_review": full and not ordinary}
+    if ordinary:
+        pull = run("gh", "pr", "view", number, "--json", "state,isDraft,headRefOid,baseRefName",
+                   timeout=READ_TIMEOUT)
+        if pull.returncode != 0:
+            raise ValueError("cannot read the published review head")
+        published = json.loads(pull.stdout)
+        base = published.get("baseRefName")
+        if (published.get("state") != "OPEN" or published.get("isDraft") is not False
+                or published.get("headRefOid") != head or not isinstance(base, str) or not base):
+            raise ValueError("cannot confirm the published review head")
+        request.update(ordinary=True, base=base)
     with (folder / f"review-{number}.panel-request.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -433,20 +460,26 @@ def request_panel(folder: Path, number: str, full: bool) -> None:
         write_json(path, request)
 
 
-def panel_complete(folder: Path, number: str, head: str) -> bool:
-    """A success receipt and finished reviewer reports for exactly this resolution."""
+def panel_complete(folder: Path, number: str, head: str, base: str | None = None) -> bool:
+    """A receipt and both reports for exactly this head and kind of review."""
     if not number.isdecimal() or not _SHA.fullmatch(head):
         return False
     root = folder / "reviews" / number / head
+    ordinary = not named_reviewer(folder, number)
+    receipt = "ordinary.complete" if ordinary else "panel.complete"
     try:
         request = folder / f"review-{number}.panel-request.json"
         if request.exists():
             pending = json.loads(request.read_text())
             if pending.get("head") == head and pending.get("full_review") is True:
                 return False
-        return (root / "panel.complete").read_text().strip() == head and all(
+        identity = (root / receipt).read_text().splitlines()
+        if identity[:1] != [head] or (base is not None and identity != [head, base]):
+            return False
+        return all(
             not (root / f"{who}.md.pending").exists()
-            and (root / f"{who}.md").read_text().splitlines()[-1:] == ["exit 0"]
+            and (root / f"{who}.md").is_file()
+            and (ordinary or (root / f"{who}.md").read_text().splitlines()[-1:] == ["exit 0"])
             for who in ("claude", "cursor")
         )
     except (OSError, ValueError, TypeError, AttributeError):
@@ -466,8 +499,15 @@ def run_panel(folder: Path, number: str, head: str) -> None:
             return
         if result.exists():
             return
-        request = json.loads(request_path.read_text())
+        try:
+            request = json.loads(request_path.read_text())
+        except FileNotFoundError:
+            return
         if request.get("number") != number or request.get("head") != head:
+            return
+        if not program(folder, number).startswith("codex") or (
+            (request.get("ordinary") is True) == named_reviewer(folder, number)
+        ):
             return
         if _git(_worktree(folder, number), "rev-parse", "HEAD").strip() != head:
             return
@@ -478,18 +518,23 @@ def run_panel(folder: Path, number: str, head: str) -> None:
             "WORKFLOW_SESSION", "WORKFLOW_CODEX_BRIDGE", "WORKFLOW_TRAIN_TICK",
             "WORKFLOW_SESSION_SNAPSHOT",
         }}
+        if request.get("ordinary") is True:
+            env["SHIPLINE_PANEL_BASE"] = request["base"]
         try:
             status = subprocess.run(command, env=env, timeout=1900, check=False).returncode
         except subprocess.TimeoutExpired:
             status = 1
-        if status == 3 or (status == 0 and not panel_complete(folder, number, head)):
+        if status == 3 or (status == 0 and not panel_complete(folder, number, head, request.get("base"))):
             return  # GitHub is late, or a surviving reviewer still holds its report lock.
         # Serialize the comparison AND result write with request replacement/invalidation.
         # This lock covers metadata only; a full-review request never waits for reviewers.
         with (folder / f"review-{number}.panel-request.lock").open("a") as request_lock:
             fcntl.flock(request_lock, fcntl.LOCK_EX)
-            if json.loads(request_path.read_text()) == request:
-                write_json(result, status)
+            try:
+                if json.loads(request_path.read_text()) == request:
+                    write_json(result, status)
+            except FileNotFoundError:
+                pass  # The reviewed head or base was replaced while the panel ran.
 
 
 def sentence(folder: Path, number: str) -> str:
@@ -562,6 +607,8 @@ def main() -> None:
         sys.stdout.write(" ".join(reviewer(folder, number)) + "\n")
     elif action == "program":
         sys.stdout.write(program(folder, number) + "\n")
+    elif action == "names-codex":
+        sys.exit(0 if names_codex(folder, number) else 1)
     elif action == "preview-program":
         option = sys.argv[4] if len(sys.argv) > 4 else ""
         handback = (option, json.load(sys.stdin)) if option and option != "--cloud" else None
@@ -571,7 +618,7 @@ def main() -> None:
     elif action == "request-panel":
         request_panel(folder, number, sys.argv[4] == "true")
     elif action == "panel-complete":
-        sys.exit(0 if panel_complete(folder, number, sys.argv[4]) else 1)
+        sys.exit(0 if panel_complete(folder, number, *sys.argv[4:]) else 1)
     elif action == "run-panel":
         run_panel(folder, number, sys.argv[4])
     elif action == "panel":

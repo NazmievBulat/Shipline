@@ -206,7 +206,7 @@ SESSION_TAG=""
 usage() {
   cat >&2 <<'EOF'
 usage: session start <worker|audit|review> <N> [low|medium|high|xhigh|max] [opus|sonnet|codex|cloud]
-       session start review <N> cloud
+       session start review <N> cloud|codex
        session cloud-handoff <N>
        session start hunt <name> [plan|explore] [claude|codex|cursor] [<area>] [--area <area>]
        session start analyst <name> [1-7]
@@ -874,9 +874,13 @@ cmd_start() {
   fi
   # Audits and independent reviewers never run on a smaller model, whatever the owner's default
   # becomes. An independent reviewer may run in the cloud, which runs Opus.
-  [[ $kind == worker || ( $kind == review && $model == cloud ) ]] || model=opus
+  [[ $kind == worker || ( $kind == review && ( $model == cloud || $model == codex ) ) ]] || model=opus
   # A conflict resolution's reviewer works on the local merge it extends.
   [[ $kind != review || $model != cloud || $prompt == "Review pull request "* ]] || model=opus
+  local ordinary_codex=false
+  if [[ $kind == review && $model == codex ]]; then
+    [[ $prompt == "Review pull request "* ]] && ordinary_codex=true || model=opus
+  fi
   # A conflict resolution is reviewed at high whatever is given: it extends a passed round.
   [[ $kind != review || $prompt != "Review conflict resolution "* ]] || effort=high
 
@@ -889,6 +893,9 @@ cmd_start() {
   check_start_conflicts "$number" "$kind" "$model"
   read_pull_request "$number" || die "cannot read pull request $number"
   [[ $pr_state == OPEN ]] || die "pull request $number is closed"
+  if [[ $ordinary_codex == true ]]; then
+    [[ ${SHIPLINE_REVIEW_HEAD:-$pr_head} == "$pr_head" ]] || die "the published head changed before the review"
+  fi
   # A crashed pair may leave its flag behind. Only the new pair may claim codex-N,
   # including when its bridge later disappears and list_running reconstructs its name.
   local old_notes=$main/.claude/worktrees/ticket-$number/$SHIPLINE_STATE_FOLDER
@@ -959,9 +966,25 @@ cmd_start() {
     effort=$(bash "$script_dir/review-effort" "$number") || effort=high
     [[ $effort == medium ]] || effort=high
   fi
+  if [[ $ordinary_codex == true ]]; then
+    local usual=$main/$SHIPLINE_STATE_FOLDER/$name.usual-reviewer
+    [[ ! -r $usual || $(cat -- "$usual" 2>/dev/null) != "$pr_head" ]] &&
+      [[ $(git -C "$worktree" rev-parse HEAD) == "$pr_head" ]] &&
+      node "$script_dir/codex-eligible.mjs" "$number" --review "$pr_head" ||
+      die "cannot confirm a screen-free review of the published head"
+  fi
+  local review_round=""
+  if [[ $kind == review ]]; then
+    local reviewer_program=Claude
+    [[ $model != codex ]] || reviewer_program=Codex
+    # A start the runs cannot keep names no program in the wake; a Claude reviewer starts anyway.
+    review_round=$(python3 -B "$script_dir/reviewer_start.py" --record-round "$main/$SHIPLINE_STATE_FOLDER" \
+      "$number" "${SHIPLINE_REVIEW_ROUND:-}" "$pr_head" "$reviewer_program") || review_round=""
+    [[ $ordinary_codex == false || -n $review_round ]] || die 'cannot read the next published review round'
+  fi
   [[ $kind != worker ]] || note_worker_origin "$number"
   if [[ $model == codex ]]; then
-    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model"
+    start_codex_worker "$name" "$worktree" "$effort" "$prompt" "$codex_model" "$ordinary_codex" "$review_round"
     if [[ $kind == worker && -n ${WORKFLOW_SESSION_SNAPSHOT:-} ]]; then
       local starts=0 counter=$WORKFLOW_SESSION_SNAPSHOT.codex-starts
       [[ ! -r $counter ]] || read -r starts <"$counter" || true
@@ -2477,7 +2500,7 @@ start_codex_worker() {
   forget_notes "$notes"
   rm -f "$notes.codex-turn.json"
   [[ $name != ticket-* ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-built-${name##*-}"
-  [[ $name != review-* ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-resolved-${name##*-}"
+  [[ $name != review-* || ${6:-} == true ]] || touch "$main/$SHIPLINE_STATE_FOLDER/codex-resolved-${name##*-}"
   common=$(git rev-parse --path-format=absolute --git-common-dir)
   [[ $effort != max ]] || effort=xhigh
   # Scope the bridge flag to this process's callback. A nested `codex review` must not
@@ -2495,7 +2518,10 @@ start_codex_worker() {
   printf -v command '%s %q' "$command" "$prompt"
   real_gh=$(command -v gh)
   touch "$notes.codex"
-  launch "$codex_name" "$worktree" "$command" "PATH=$script_dir/codex-bin:$shipline_bin$PATH" "$name" "WORKFLOW_GH=$real_gh"
+  local review_env=()
+  [[ ${6:-} != true ]] || review_env=("WORKFLOW_REVIEW_ROUND=$7")
+  launch "$codex_name" "$worktree" "$command" "PATH=$script_dir/codex-bin:$shipline_bin$PATH" "$name" \
+    "WORKFLOW_GH=$real_gh" "${review_env[@]}"
   [[ $name != review-* ]] || record_review_start "$name" "$worktree"
   start_codex_bridge "$name" "$worktree"
 }
@@ -2717,10 +2743,11 @@ case ${1:-} in
     if [[ $# == 4 && $2 == worker && $4 == cloud ]]; then
       set -- "$1" "$2" "$3" "$WORKER_EFFORT" cloud
     fi
-    # A cloud reviewer's level is `review-effort`'s, as a local one's.
-    if [[ $# == 4 && $2 == review && $3 =~ ^[0-9]+$ && $4 == cloud ]]; then
+    # A reviewer's level comes from `review-effort`.
+    if [[ $# == 4 && $2 == review && $3 =~ ^[0-9]+$ && $4 =~ ^(cloud|codex)$ ]]; then
       find_main_checkout
-      cmd_start review "$3" "" cloud
+      [[ $4 != codex || $SHIPLINE_REVIEW_PROGRAM == auto ]] || usage
+      cmd_start review "$3" "" "$4"
       exit 0
     fi
     if [[ ${2:-} == hunt ]]; then
@@ -2843,7 +2870,13 @@ case ${1:-} in
     if [[ $result == 0 ]]; then
       python3 -B "$script_dir/conflict_review.py" panel-complete "$folder" "${2#review-}" "$3" ||
         die 'panel reports are incomplete'
-      send_reviewer_update "$2" "The independent conflict panel on $3 has completed. Read the completed Claude and Cursor reports in $main/$SHIPLINE_STATE_FOLDER/reviews/${2#review-}/$3, then publish only if they and the rules allow it. Hand off with merge-when-current --handoff ${2#review-} when all checks pass."
+      if [[ -e $folder/$2.conflict-reviewer ]]; then
+        send_reviewer_update "$2" "The independent conflict panel on $3 has completed. Read the completed Claude and Cursor reports in $main/$SHIPLINE_STATE_FOLDER/reviews/${2#review-}/$3, then publish only if they and the rules allow it. Hand off with merge-when-current --handoff ${2#review-} when all checks pass."
+      else
+        summary=$(tail -n 1 "$folder/$2.panel-log-$3") || exit 1
+        [[ $summary == "panel ${2#review-} reports: "* ]] || die 'panel reports are incomplete'
+        send_reviewer_update "$2" "$summary"
+      fi
     else
       send_reviewer_update "$2" "The independent conflict panel on $3 failed. Read its reports in $main/$SHIPLINE_STATE_FOLDER/reviews/${2#review-}/$3 and report the failure. Do not publish a conflict round."
     fi

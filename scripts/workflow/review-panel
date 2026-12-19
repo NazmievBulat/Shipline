@@ -85,6 +85,18 @@ eval "$config"
 # The repository's main checkout, never the checkout these scripts are in.
 main=$SHIPLINE_REPO
 [[ -n $SHIPLINE_REPOSITORY ]] || { echo "cannot tell which repository to review in" >&2; exit 1; }
+folder=$main/$SHIPLINE_STATE_FOLDER
+resolver=$(python3 -B "$here/conflict_review.py" program "$folder" "$number") || exit 1
+codex_reviewer=false
+codex_resolved=false
+if [[ $resolver == codex* ]]; then
+  codex_reviewer=true
+  if [[ -e $folder/review-$number.conflict-reviewer ]]; then
+    codex_resolved=true
+  elif [[ ${WORKFLOW_SESSION:-} == review-$number ]]; then
+    request=true
+  fi
+fi
 if [[ $request == true ]]; then
   [[ $# == 0 && ( -z ${WORKFLOW_SESSION:-} || $WORKFLOW_SESSION == review-$number ) ]] || exit 1
   python3 -B "$here/conflict_review.py" request-panel "$main/$SHIPLINE_STATE_FOLDER" "$number" "$full_review" || exit 1
@@ -95,11 +107,9 @@ cd "$main" || exit 1
 task=$(gh pr view "$number" --json title,body,baseRefName,headRefOid) || exit 1
 head=$(jq -er .headRefOid <<<"$task") || exit 1
 base=$(jq -er .baseRefName <<<"$task") || exit 1
-resolver=$(python3 -B "$here/conflict_review.py" program "$main/$SHIPLINE_STATE_FOLDER" "$number") || exit 1
-codex_resolved=false
-[[ $resolver != codex* ]] || codex_resolved=true
+[[ -z ${SHIPLINE_PANEL_BASE:-} || $base == "$SHIPLINE_PANEL_BASE" ]] || exit 3
 local_head=""
-if [[ $codex_resolved == true ]]; then
+if [[ $codex_reviewer == true ]]; then
   [[ ${WORKFLOW_SESSION:-} != review-* ]] || {
     echo 'Codex resolver: request the panel with --request; the tick runs it outside the sandbox.' >&2
     exit 1
@@ -122,21 +132,30 @@ if [[ $codex_resolved == true ]]; then
   [[ $full_review == false ]] || fallback 'explicit --full-review'
   [[ -f $main/$SHIPLINE_STATE_FOLDER/review-$number.conflict.json ]] || fallback 'missing conflict scope'
   # Explicit tool arguments cannot let a resolver review its own resolution.
-  reviewers=(claude cursor)
+elif [[ $codex_reviewer == true ]]; then
+  node "$here/codex-eligible.mjs" "$number" --review "$head"
+  case $? in
+    0) ;;
+    1) fallback 'the published diff no longer qualifies for Codex' ;;
+    *) exit 3 ;;
+  esac
+  full_review=false  # An ordinary Codex reviewer always reviews the whole diff.
 elif [[ -r $main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer &&
         $(cat "$main/$SHIPLINE_STATE_FOLDER/review-$number.usual-reviewer") == "$head" ]]; then
   full_review=true
 fi
+[[ $codex_reviewer == false ]] || reviewers=(claude cursor)
 root=$main/$SHIPLINE_STATE_FOLDER/reviews/$number/$head
 [[ $full_review == false ]] || root=$root/full-review
 mkdir -p "$root" || exit 1
 exec 9>"$root/panel.lock"
 flock --nonblock 9 || {
   echo "panel $number already running: $root"
-  [[ $codex_resolved == false ]] || exit 3
+  [[ $codex_reviewer == false ]] || exit 3
   exit 0
 }
 [[ $codex_resolved == false ]] || rm -f "$root/panel.complete"
+[[ $codex_reviewer == false || $codex_resolved == true ]] || rm -f "$root/ordinary.complete"
 git fetch --quiet origin "$head" "$base" main || exit 1
 if ! bash "$here/weaker-tests" --base "origin/$base" --head "$head" >"$root/weaker-tests.md.pending"; then
   rm -f "$root/weaker-tests.md.pending"
@@ -149,7 +168,12 @@ prompt=$(sed -e "s/{N}/$number/g" -e "s|{REPOSITORY}|$SHIPLINE_REPOSITORY|g" "$h
 # Prepare evidence once, even when completed tool reports can be reused.
 git diff "origin/$base...$head" >"$root/diff.patch" || exit 1
 scope_key=full
-if [[ $full_review == false && -f $main/$SHIPLINE_STATE_FOLDER/review-$number.conflict.json ]]; then
+if [[ $codex_reviewer == true && $codex_resolved == false ]]; then
+  diff_sum=$(sha256sum "$root/diff.patch" | cut -d' ' -f1) || exit 1
+  scope_key="$base:$diff_sum"
+fi
+if [[ $full_review == false && ( $codex_reviewer == false || $codex_resolved == true ) &&
+      -f $main/$SHIPLINE_STATE_FOLDER/review-$number.conflict.json ]]; then
   raw_reviews=$(gh api --paginate "repos/$SHIPLINE_REPOSITORY/pulls/$number/reviews") || exit 1
   reviews=$(jq -s 'add' <<<"$raw_reviews") || exit 1
   inputs=$(mktemp -d "$root/inputs.XXXXXX") || exit 1
@@ -236,7 +260,7 @@ for who in "${reviewers[@]}"; do
     continue
   fi
   cp "$root/diff.patch" "$checkout/.review/diff.patch"
-  if [[ $scope_key != full ]]; then
+  if [[ $scope_key != full && ( $codex_reviewer == false || $codex_resolved == true ) ]]; then
     cp "$root/"{conflict-files.txt,server-tests.json,browser-tests.txt} "$checkout/.review/"
   fi
   run_one "$main" "$checkout" "$report" "$who" "$prompt" 9>&- &
@@ -244,18 +268,25 @@ for who in "${reviewers[@]}"; do
 done
 exec 8>&-
 for pid in "${pids[@]}"; do wait "$pid" || true; done
-if [[ $codex_resolved == true ]]; then
+if [[ $codex_reviewer == true ]]; then
   [[ $pending_review == false ]] || exit 3
   for who in claude cursor; do
-    if [[ ! -f $root/$who.md || -e $root/$who.md.pending ]] ||
-        [[ $(tail -n 1 "$root/$who.md") != 'exit 0' ]]; then
+    if [[ ! -f $root/$who.md || -e $root/$who.md.pending ]] || {
+        [[ $codex_resolved == true ]] && [[ $(tail -n 1 "$root/$who.md") != 'exit 0' ]];
+    }; then
       echo "panel failed: $who did not complete successfully for $head" >&2
       exit 1
     fi
   done
-  printf '%s\n' "$head" >"$root/panel.complete.pending" &&
-    mv "$root/panel.complete.pending" "$root/panel.complete" || exit 1
+  receipt=ordinary.complete
+  identity=("$head" "$base")
+  if [[ $codex_resolved == true ]]; then
+    receipt=panel.complete
+    identity=("$head")
+  fi
+  printf '%s\n' "${identity[@]}" >"$root/$receipt.pending" &&
+    mv "$root/$receipt.pending" "$root/$receipt" || exit 1
 fi
 completed="cursor.md and codex.md"
-[[ $codex_resolved == false ]] || completed="claude.md and cursor.md"
+[[ $codex_reviewer == false ]] || completed="claude.md and cursor.md"
 echo "panel $number reports: $root (read task-history.md, task-changes.md, weaker-tests.md and completed $completed files only)"
