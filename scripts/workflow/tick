@@ -2489,17 +2489,10 @@ while read -r number draft base; do
     ((started == 0 || codex_waited)) || tick_failed
     ((shadow || started != 0)) || rm -f "$main/$SHIPLINE_STATE_FOLDER/cloud-pick-$number"
   elif [[ $draft == false ]]; then
-    # Under `review_program claude` the route and the held local starts come first, as before:
-    # a review that waits spends no read on GitHub. `auto` routes on the published head.
-    if [[ $SHIPLINE_REVIEW_PROGRAM != auto ]]; then
-      review_route "$number" "" || { tick_failed; continue; }
-      if [[ $route == wait ]]; then
-        auto_wait "$number" "$waits_for"
-        continue
-      fi
-      [[ $route == cloud ]] || ((local_starts_held == 0)) || continue
-      [[ $route == cloud ]] || release_refused "$number" || { tick_failed; continue; }
-    fi
+    # The labelled listing asked again above can still show a pull request open after the gate
+    # merged it in this tick. Its own reading is current, and comes first under either review
+    # program: a closed one gets no route, no wait line, no release of a refused launch and no
+    # start.
     current=$(gh pr view "$number" --json state,headRefName,headRefOid \
       --jq '"\(.state) \(.headRefName) \(.headRefOid)"' 9>&-) || { tick_failed; continue; }
     read -r pull_state branch head <<<"$current"
@@ -2510,19 +2503,19 @@ while read -r number draft base; do
       continue
     fi
     mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
+    # `auto` routes on the published head. A stacked pull request already reviewed at this head
+    # spends no routing reads on GitHub.
     if [[ $SHIPLINE_REVIEW_PROGRAM == auto ]]; then
-      # A stacked pull request already reviewed at this head spends no routing reads on GitHub.
       [[ $base == main || ! -r $mark || $(<"$mark") != "$head" ]] || continue
-      review_route "$number" "$head" || { tick_failed; continue; }
-      if [[ $route == wait ]]; then
-        auto_wait "$number" "$waits_for"
-        continue
-      fi
-      [[ $route == cloud ]] || ((local_starts_held == 0)) || continue
-      [[ $route == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     fi
+    review_route "$number" "$head" || { tick_failed; continue; }
+    if [[ $route == wait ]]; then
+      auto_wait "$number" "$waits_for"
+      continue
+    fi
+    [[ $route == cloud ]] || ((local_starts_held == 0)) || continue
+    [[ $route == cloud ]] || release_refused "$number" || { tick_failed; continue; }
     reviewer=$route
-    mark=$main/$SHIPLINE_STATE_FOLDER/review-$number.head
     if [[ $base == main ]]; then
       ((shadow)) || rm -f "$mark" || { tick_failed; continue; }
     else

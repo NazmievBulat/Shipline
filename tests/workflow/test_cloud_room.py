@@ -924,6 +924,46 @@ def test_review_program_routes_the_independent_reviewer(
         assert not (workflow.repo / ".local/workflow/codex-resolved-7").exists()
 
 
+@pytest.mark.parametrize("review_program", ["auto", "claude"])
+@pytest.mark.parametrize("route", ["codex", "cloud", "wait", "released"])
+def test_a_pull_request_the_tick_merged_gets_no_reviewer_under_either_review_program(
+    workflow: Workflow, review_program: str, route: str,
+) -> None:
+    """The listing still shows 7 open and ready, its own reading says merged. Whatever its
+    reviewer would have been, a Codex one, a cloud one, a wait for Claude's usage or a local one
+    after a refused cloud launch, it gets none, no wait line and no release, and the tick passes.
+    `review_program claude` routes no review to Codex: its "codex" case waits for Claude."""
+    workflow.add_pull_request(7, draft=False)
+    env = _auto(workflow, cloud_sessions=1)
+    config = workflow.repo / "shipline.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "review_program": review_program}))
+    record = None
+    if route in {"codex", "wait"}:
+        workflow.usage(20, datetime.fromtimestamp(_NOW + 7200, UTC).isoformat(), seven=95,
+                       seven_resets=datetime.fromtimestamp(_NOW + 3 * 86400, UTC).isoformat())
+    if route == "wait":
+        (workflow.state / "diff-7").write_text(_SCREEN_DIFF)
+    if route == "released":
+        record = _refused(workflow, 7, "review")
+        _full_cloud(workflow)
+    _, branch, head = (workflow.state / "pr" / "7").read_text().split()
+    (workflow.state / "pr-now").mkdir(exist_ok=True)
+    (workflow.state / "pr-now" / "7").write_text(f"MERGED {branch} {head}\n")
+
+    done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "7 waits" not in done.stdout
+    assert not workflow.is_running("codex-7")
+    assert not workflow.is_running("review-7")
+    assert not (workflow.notes(7) / "review-7.started").exists()
+    assert not workflow.calls("tmux cloud-7 new-session")
+    if record is not None:
+        assert json.loads(record.read_text())["status"] == "retryable"
+    else:
+        assert not (workflow.repo / ".local/workflow/cloud-7").exists()
+
+
 @pytest.mark.parametrize(("review_program", "tight", "program", "manual"), [
     ("auto", False, "Claude (cloud)", False), ("auto", True, "Codex", False),
     ("claude", False, "Claude", False), ("claude", False, "Claude", True),
@@ -1382,11 +1422,13 @@ def test_review_program_routes_a_hand_back_to_a_fresh_reviewer(
 
 
 @pytest.mark.parametrize("held", ["tight", "local starts held"])
-def test_review_program_claude_holds_a_review_before_reading_the_pull_request(
+def test_review_program_claude_holds_a_review_of_an_open_pull_request(
     workflow: Workflow, held: str,
 ) -> None:
     """Under the default `review_program claude`, a review that waits, for Claude's usage or for
-    held local starts, spends no read of its pull request, as before."""
+    held local starts, starts nothing. One that waits for Claude reads its pull request first,
+    once, so that one the tick merged gets no wait line. One held with the local starts outside
+    `auto` is left at the top of the loop, before any read."""
     workflow.add_pull_request(7, draft=False)
     env = _auto(workflow)
     if held == "tight":
@@ -1402,7 +1444,9 @@ def test_review_program_claude_holds_a_review_before_reading_the_pull_request(
     # A start deferred for memory fails the tick, as on main.
     assert done.returncode == (0 if held == "tight" else 1), done.stdout + done.stderr
     assert not workflow.is_running("review-7")
-    assert not [call for call in workflow.calls("gh pr view 7")], workflow.calls("gh pr view")
+    assert ("7 waits" in done.stdout) == (held == "tight"), done.stdout
+    reads = workflow.calls("gh pr view 7")
+    assert len(reads) == (1 if held == "tight" else 0), workflow.calls("gh pr view")
 
 
 def test_review_program_keeps_cloud_room_with_local_workers(workflow: Workflow) -> None:
