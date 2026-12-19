@@ -14,8 +14,14 @@ import pytest
 from workflow_harness import Workflow, instruction
 from workflow.test_usage import _usage_answer
 from workflow.test_merge_health import _empty_branch
+from workflow.test_merge_driver import _folder, _note
+from workflow.test_merge_driver import handed as handed_fixture
+from workflow.test_merge_when_current import GitHub
+from workflow.test_merge_when_current import github as github_fixture
 
 _WORKER = instruction("Implement pull request 7")
+github = github_fixture
+handed = handed_fixture
 
 
 def test_tick_repairs_empty_objects_and_starts_its_ticket(workflow: Workflow) -> None:
@@ -1791,7 +1797,7 @@ def test_a_session_on_a_prompt_the_limit_at_work_or_a_bridge_gets_no_reply(
         )
     elif case == "usage limit":
         workflow.screen(
-            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm\n" + _OWNER_BOX,
+            "● Waiting.\n  ⎿  You've hit your session limit · resets 4pm (UTC)\n" + _OWNER_BOX,
             "ticket-7",
         )
     elif case == "busy":
@@ -1950,7 +1956,8 @@ def test_tick_counts_unknown_main_once_per_tick(workflow: Workflow) -> None:
 
 
 @pytest.mark.parametrize(
-    "failure", ["launch", "setup", "configuration", "main", "poll", "limits", "priority"],
+    "failure",
+    ["launch", "setup", "setup-tempfail", "configuration", "main", "poll", "limits", "priority"],
 )
 def test_tick_alert_reports_the_failed_start_step_after_successful_output(
     workflow: Workflow, failure: str,
@@ -1977,12 +1984,13 @@ def test_tick_alert_reports_the_failed_start_step_after_successful_output(
             f'  echo "{error}" >&2\n  echo "launch details" >&2\n  exit 1\nfi\n'
             'exec "$(dirname "$0")/tmux-before-failure" "$@"\n',
         )
-    elif failure == "setup":
+    elif failure in {"setup", "setup-tempfail"}:
         error = "cannot install worktree dependencies"
+        status = 75 if failure == "setup-tempfail" else 19
         workflow.fake(
             "worktree-setup",
             f'#!/bin/bash\necho "setup progress"\necho "{error}" >&2\n'
-            'echo "setup details" >&2\nexit 19\n',
+            f'echo "setup details" >&2\nexit {status}\n',
         )
     elif failure == "configuration":
         error = "WORKFLOW_LOAD_PER_PROCESSOR is 'invalid', not a number above 0"
@@ -2004,7 +2012,7 @@ def test_tick_alert_reports_the_failed_start_step_after_successful_output(
     else:
         error = (
             "ticket-7 was not started: its scope does not hold its memory limits of "
-            "8 GB and 4 GB of swap (memory.max max, memory.swap.max max)"
+            "8 GB and 4 GB of swap and CPU quota of 400% (memory.max max, memory.swap.max max)"
         )
         (workflow.state / "limits-not-set-ticket-7").write_text(
             "memory.max max, memory.swap.max max\n"
@@ -2382,3 +2390,84 @@ def test_duplicate_stops_do_not_consume_a_background_wait_twice(workflow: Workfl
     assert not (saved.parent / "ticket-7.idle").exists()
     assert not (saved.parent / "ticket-7.asking").exists()
     assert workflow.pushes() == []
+
+
+# GitHub's labelled listing can still show a pull request open after its merge. Its own reading
+# of the pull request is current.
+_LAGGING_LISTING = """#!/bin/bash
+if [[ "$1 $2 $3" == "pr list --label" ]]; then
+  args=("$@")
+  for ((i = 0; i < $# - 1; i++)); do
+    [[ ${args[i]} == --jq ]] || continue
+    printf '[{"number": 7, "isDraft": false, "baseRefName": "main"}]' | jq -r "${args[i + 1]}"
+    exit
+  done
+  exit 1
+fi
+exec "$0-current" "$@"
+"""
+
+
+def test_a_pull_request_the_tick_merged_gets_no_reviewer_in_the_same_tick(
+    handed: GitHub,
+) -> None:
+    workflow = handed.workflow
+    workflow.fake("gh-current", (workflow.bin / "gh").read_text())
+    workflow.fake("gh", _LAGGING_LISTING)
+    assert _note(workflow).exists()
+
+    done = workflow.run_script("tick")
+
+    assert (workflow.state / "merged").read_text() == "7"
+    assert not _note(workflow).exists()
+    assert _started(workflow) == []
+    assert not (_folder(workflow) / "review-7.start-refused").exists()
+    assert "reviewer start refused" not in done.stdout + done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def _merged_now(workflow: Workflow, number: int = 7) -> None:
+    """The listing still shows pull request N open and ready; its own reading says merged."""
+    _, branch, head = (workflow.state / "pr" / str(number)).read_text().split()
+    (workflow.state / "pr-now").mkdir(exist_ok=True)
+    (workflow.state / "pr-now" / str(number)).write_text(f"MERGED {branch} {head}\n")
+
+
+def _auto(workflow: Workflow, claude: int) -> dict[str, str]:
+    """The worker program `auto`, with Claude's five-hour window at `claude` percent."""
+    from datetime import UTC, datetime
+
+    now = 1792432800
+    workflow.usage(claude, datetime.fromtimestamp(now + 7200, UTC).isoformat())
+    return {"WORKFLOW_NOW": str(now), "TZ": "UTC", "WORKFLOW_WORKER_PROGRAM": "auto"}
+
+
+def test_a_merged_pull_request_is_named_in_no_auto_wait_line(workflow: Workflow) -> None:
+    workflow.add_pull_request(7, draft=False)
+    _merged_now(workflow)
+
+    done = workflow.run_script("tick", env=_auto(workflow, 95))
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "7 waits" not in done.stdout
+    assert _started(workflow) == []
+
+
+def test_a_merged_pull_request_releases_no_refused_launch(workflow: Workflow) -> None:
+    """Routed to the machine under `auto`, with a refused cloud launch on record and another
+    start holding its lock: a merged pull request is left before the release, which would fail."""
+    workflow.add_pull_request(7, draft=False)
+    folder = workflow.repo / ".local" / "workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "cloud-7").write_text(json.dumps({"status": "retryable", "role": "review"}) + "\n")
+    (folder / "cloud-moved-7-1").write_text(json.dumps({"role": "review"}) + "\n")
+    _merged_now(workflow)
+    env = _auto(workflow, 20)
+
+    with (folder / "start-7.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = workflow.run_script("tick", env=env)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (folder / "cloud-7").exists()
+    assert _started(workflow) == []

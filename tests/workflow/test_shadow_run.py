@@ -463,8 +463,8 @@ def test_a_start_that_would_wait_for_memory_is_logged_and_holds_the_later_ones(
     shadow = workflow.run_script("tick", "--shadow", env=_CLOCK)
     real = workflow.run_script("tick", env=_CLOCK)
 
-    # A start that waits fails the tick, which tries it again; so does the shadow tick.
-    assert shadow.returncode == real.returncode == 1, shadow.stderr
+    # A deferred start keeps both ticks successful and waits for the next tick.
+    assert shadow.returncode == real.returncode == 0, shadow.stderr + real.stderr
     held = [line for line in real.stderr.splitlines() if "the next tick tries" in line]
     assert held and _decisions(_shadow_log(workflow)) == held
     assert not workflow.is_running("ticket-7") and not workflow.is_running("ticket-8")
