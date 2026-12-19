@@ -393,3 +393,35 @@ def test_a_failure_main_s_parent_passed_on_retry_is_still_the_merge_s(tmp_path: 
             (commits[2], "failure", LEAF_TEST)]
     done = made.python(textwrap.dedent(_ATTEMPTS), json.dumps([[2, commits[2], commits[2]]]), json.dumps(runs))
     assert done.returncode == 1 and done.stdout.startswith("MISS PR #2"), done.stdout + done.stderr
+
+
+# The documented trade-off: a runner config that mentions the app entry by its path makes the
+# entry and its imports setup, as a global setup module's would be; a glob mentions no file.
+
+_VITEST = {
+    "web/tsconfig.json": '{"compilerOptions":{"strict":true}}',
+    "web/src/util.ts": "export const u = 1;\n",
+    "web/src/other.ts": "export const o = 1;\n",
+    "web/src/app.ts": 'import {u} from "./util";\nimport {o} from "./other";\nexport const a = u + o;\n',
+    "web/src/main.tsx": 'import {a} from "./app";\nexport const m = a;\n',
+    "web/src/util.test.ts": 'import {u} from "./util";\nexport const seen = u;\n',
+    "web/src/other.test.ts": 'import {o} from "./other";\nexport const seen = o;\n',
+}
+
+
+@needs_both
+@pytest.mark.parametrize("mention", ["src/main.tsx", "src/main.*"])
+def test_a_setup_config_naming_an_entry_runs_its_imports_for_every_spec(tmp_path: Path, mention: str) -> None:
+    files = {**_VITEST, "web/vitest.config.ts":
+             f'export default {{test: {{globalSetup: "{mention}"}}}};\n'}
+    made = Repo(tmp_path, files, {
+        "repository": REPOSITORY,
+        "ts": {"roots": ["web"], "tsconfig": "web/tsconfig.json", "whole": ["web/vitest.config.ts"]},
+        "jobs": {"CI: unit": {"shards": [{"ts": ["web/src/util.test.ts"]}, {"ts": ["web/src/other.test.ts"]}]}},
+    })
+    answer, = _evaluate(made, [{"web/src/util.ts"}])
+    if mention == "src/main.tsx":
+        assert answer["ts"]["whole"] and len(_names(answer["jobs"])) == 2, answer
+    else:
+        assert answer["ts"]["tests"] == ["web/src/util.test.ts"], answer["ts"]
+        assert _names(answer["jobs"]) == {"CI: unit (1 of 2)"}, answer["jobs"]

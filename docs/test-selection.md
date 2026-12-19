@@ -45,7 +45,9 @@ Use `ts.tests` to supply checkout-relative spec and test globs. Its default disc
 `.cjs` extensions. A test that `ts.tests` names outside `ts.roots` is in no graph, so it
 makes the suite whole. A job whose `ts` input names a file that looks like a test (by
 `ts.tests` or by those default names) but is not one of the graph's tests, outside the roots
-or left out of `ts.tests`, makes the matrix whole: no change would reach it. Put test runner
+or left out of `ts.tests`, makes the matrix whole: no change would reach it. Give each job
+`ts` globs that match only the tests it runs, such as `web/src/**/*.test.ts`, and use `paths`
+for a job that only reads files, such as a linter. Put test runner
 configs, global fixtures and other implicit inputs in `ts.whole`. TS config chain changes,
 dependency manifests and global source files cause whole runs, and so does every module that
 setup, a `ts.whole` file or a global source imports, directly or in turn, or that a `ts.whole`
@@ -215,7 +217,11 @@ own manifest, such as a `package.json` naming `src/index.ts` or a `go.mod`, name
 without reading it: only the jobs whose `paths` match the manifest run for it. Shared setup
 that names a source, such as a `ts.whole` test config naming its global setup module or a
 `go.whole` file naming a Go file, reads it: the source runs what the setup runs, in the
-matrix and in that setup's suite. A suite adds, in the same way,
+matrix and in that setup's suite. So does every module the named file imports, in turn, as
+a global setup module's imports run for every spec. A runner config that only mentions a
+file, such as a coverage `exclude` naming `src/main.tsx`, cannot be told apart from one that
+runs it, so it makes the entry and everything it imports setup. Write such a mention as a
+glob, such as `src/main.*`, which names no tracked file. A suite adds, in the same way,
 the tests its graph reaches through such readers, such as a test that reads a file another
 package embeds, and runs whole for a schema among them. Declare a file that tests read by a folder or a glob as data. A reader that is `shipline.json`, a CI workflow or a data schema runs the
 whole matrix. A data file inside a selector's module or roots with no reader in its graph
