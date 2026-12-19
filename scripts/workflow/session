@@ -968,7 +968,7 @@ cmd_start() {
   fi
   if [[ $ordinary_codex == true ]]; then
     local usual=$main/$SHIPLINE_STATE_FOLDER/$name.usual-reviewer
-    [[ ! -r $usual || $(<"$usual") != "$pr_head" ]] &&
+    [[ ! -r $usual || $(cat -- "$usual" 2>/dev/null) != "$pr_head" ]] &&
       [[ $(git -C "$worktree" rev-parse HEAD) == "$pr_head" ]] &&
       node "$script_dir/codex-eligible.mjs" "$number" --review "$pr_head" ||
       die "cannot confirm a screen-free review of the published head"
