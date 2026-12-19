@@ -129,14 +129,21 @@ A spec runs for every change, with a reason, when Shipline cannot tell where it 
   side;
 - a function from a package, other than the test runner's own, given the page
   (`signIn(page)` from a package of helpers);
-- a call by a member that is not a plain string, on the page, `cy` or an import
-  (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`), or on a member
-  named `page` or used as a page (`this.page[how](url)` in a page object);
+- a call by a member that is not a plain string, on the page, `cy`, an import or a
+  parameter (`page[method]("/x")`, `` cy[`visit`]("/x") ``, `helpers[name](page)`,
+  `p[how](url)` in a helper), or on a member named `page` or used as a page
+  (`this.page[how](url)` in a page object);
 - a `goto` or `visit` of the page taken as a value rather than called: `page.goto.call(...)`,
-  `.apply(...)`, `.bind(page)`, `(0, page.goto)(...)`;
-- a page address set from the spec side: `location.href = "/x"`, `location.assign(...)`,
-  `history.pushState(...)`, inside `page.evaluate(...)` or `cy.window().then(...)`, or
-  `"pushState"` named to a command (`invoke("pushState", ...)`).
+  `.apply(...)`, `.bind(page)`, `(0, page.goto)(...)`, `const {goto} = page`. A type
+  (`Parameters<Page["goto"]>`) and a `typeof page.goto` are not values;
+- a page address set from the spec side, inside `page.evaluate(...)` or
+  `cy.window().then(...)`: `location.href = "/x"` (or `+=`, `||=`), an address part set on
+  any object (`where.href = "/x"`, for `where = window.location`), `location.assign(...)`,
+  `history.pushState(...)`, `navigation.navigate(...)`, `window.open("/x", "_self")`; one
+  named to a Cypress command (`invoke("assign", "/x")`, `invoke("pushState", ...)`); or any
+  of these written as code text (`page.evaluate("location.href = '/x'")`). Reading the
+  address (`cy.location()`, `location.href === ...`), spying on a push
+  (`cy.spy(w.history, "pushState")`) and a local name `location` are not writes.
 
 ## Where a spec can go
 
@@ -280,8 +287,10 @@ Shipline reads code; it does not run it. Navigation to an address the applicatio
 run time (`navigate(location.state.from)`, `window.location.href = next`) is not followed, nor
 are addresses read from data files a module fetches (a JSON file it imports is read: every
 string in it that is an address counts as a link). Navigation inside `page.evaluate(...)` is
-not followed either; a spec that sets the address there runs for every change, but code passed
-to it as a string (`page.evaluate("location.href = '/x'")`) is not read. A `${...}`
+not followed either: a spec that sets the address there runs for every change, as listed
+above. An address set by an array pattern (`[location.href] = ["/x"]`) is missed, and an
+address part set on an object that is not a location (`url.pathname = "/x"` on a `URL`) runs
+its spec for every change. A `${...}`
 part of an address stands for one segment even when its value is unknown, so
 `` goto(`/${process.env.SLUG}`) `` with a slug holding a `/` is missed. A part that starts an
 address (`` `${baseURL}/settings` ``, `` `${pathname}/edit` ``, `location.pathname + "/edit"`)

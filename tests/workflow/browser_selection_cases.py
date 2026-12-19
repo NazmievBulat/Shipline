@@ -1881,3 +1881,71 @@ def test_reading_the_location_is_no_navigation(tmp_path: Path, call: str) -> Non
     answer = _select(root, "web/src/pages/Settings.tsx")
 
     assert not answer["whole"] and "web/e2e/probe.cy.ts" not in answer["tests"], answer
+
+
+@pytest.mark.parametrize("call", [
+    'const {goto} = page;\n  await goto("/settings")', 'run(page, "goto", "/settings")',
+    'page.evaluate("window.location.href = \'/settings\'")',
+    'page.evaluate(() => { window["location"].href = "/settings"; })',
+    'page.evaluate(() => { const where = window.location; where.href = "/settings"; })',
+    'page.evaluate(() => { location.href ||= "/settings"; })',
+    'page.evaluate(() => { (location as any).href = "/settings"; })',
+    'page.evaluate(() => { window.open("/settings", "_self"); })',
+    'page.evaluate(() => { (window as any).navigation.navigate("/settings"); })',
+])
+def test_a_navigation_by_destructuring_a_parameter_code_text_or_a_location_alias_runs_for_every_change(
+        tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/home.spec.ts": (
+        'import {test} from "@playwright/test";\n\n'
+        'async function run(p: any, how: string, url: string) { await p[how](url); }\n'
+        'test("home, then more", async ({page}) => {\n'
+        '  await page.goto("/");\n'
+        f"  await {call};\n"
+        "});\n")})
+
+    assert "web/e2e/home.spec.ts" in _picked(root, "web/src/pages/Settings.tsx")
+
+
+@pytest.mark.parametrize("call", [
+    'cy.window().its("location").invoke("assign", "/settings")',
+    'cy.window().its("location").invoke("replace", "/settings")',
+    'cy.window().its("location").then((where) => { where.href = "/settings"; })',
+    'cy.window().invoke("eval", "location.href = \'/settings\'")',
+])
+def test_a_cypress_location_set_by_a_command_or_an_alias_runs_for_every_change(tmp_path: Path, call: str) -> None:
+    root = _app(tmp_path, {"web/e2e/probe.cy.ts": f'it("p", () => {{ cy.visit("/about"); {call}; }});\n'})
+    answer = _select(root, "web/src/pages/Settings.tsx")
+
+    assert answer["whole"] or "web/e2e/probe.cy.ts" in answer["tests"], answer
+
+
+@pytest.mark.parametrize("line", [
+    'expect(typeof page.goto).toBe("function");', 'let location = "x";\n  location = "y";',
+    'expect(["pushState"]).toContain("pushState");', 'const push = history.pushState;',
+    'const keep = {location: "x"};', 'const options: GotoOptions = {timeout: 1};',
+])
+def test_a_type_a_spy_or_a_local_location_is_no_navigation(tmp_path: Path, line: str) -> None:
+    root = _app(tmp_path, {
+        "web/e2e/nav.ts": ('import type {Page} from "@playwright/test";\n'
+                           'export type GotoOptions = Parameters<Page["goto"]>[1];\n'
+                           'export interface Driver { go: Page["goto"]; }\n'
+                           'export async function open(page: Page, url: string) { await page.goto(url); }\n'),
+        "web/e2e/home.spec.ts": (
+            'import {expect, test} from "@playwright/test";\n'
+            'import {open, type GotoOptions} from "./nav";\n\n'
+            'test("home", async ({page}) => {\n'
+            '  await open(page, "/");\n'
+            f"  {line}\n"
+            "});\n")})
+
+    assert "web/e2e/home.spec.ts" not in _picked(root, "web/src/pages/Settings.tsx")
+
+
+def test_a_cypress_spy_on_a_history_push_is_no_navigation(tmp_path: Path) -> None:
+    root = _app(tmp_path, {"web/e2e/probe.cy.ts": (
+        'it("p", () => {\n  cy.visit("/about");\n'
+        '  cy.window().then((w) => { cy.spy(w.history, "pushState").as("push"); });\n'
+        '  cy.get("@push").should("not.have.been.called");\n});\n')})
+    answer = _select(root, "web/src/pages/Settings.tsx")
+
+    assert not answer["whole"] and "web/e2e/probe.cy.ts" not in answer["tests"], answer

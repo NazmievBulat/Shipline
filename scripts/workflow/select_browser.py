@@ -485,33 +485,86 @@ def _holder(tokens: list[Token], index: int) -> int:
 
 
 # Writes that move a page: `location.href = "/x"`, `location.assign("/x")`, `history.pushState(...)`.
-_LOCATION_PARTS = frozenset({"href", "pathname", "search", "hash", "host", "hostname", "port", "protocol"})
+_ASSIGNING = frozenset({"=", "+=", "||=", "&&=", "??="})
+_ADDRESS_PARTS = frozenset({"href", "pathname", "search", "hash"})
 _LOCATION_CALLS = frozenset({"assign", "replace"})
 _HISTORY_CALLS = frozenset({"pushState", "replaceState"})
+_SAME_TAB = frozenset({"_self", "_top", "_parent"})
+# The same writes inside code kept as text: `page.evaluate("location.href = '/x'")`. Each `\s*`
+# stands between fixed words, so a match takes linear time.
+_CODE_MOVES = re.compile(
+    r"\blocation\s*(?:\.\s*(?:href|pathname|search|hash)\s*)?(?:=(?!=)|\+=|\|\|=|&&=|\?\?=)"
+    r"|\blocation\s*\.\s*(?:assign|replace)\s*\(|\b(?:push|replace)State\s*\(|\bnavigation\s*\.\s*navigate\s*\("
+    r"|\.\s*(?:href|pathname)\s*=(?!=)")
 
 
-def _moves_location(tokens: list[Token], index: int) -> bool:
+def _moves_page(module: "Module", index: int, local: Callable[[int], bool]) -> bool:
     """Whether the token at `index` starts a write to the page's address in spec-side code: a
-    `location` or one of its parts set, `location.assign` or `replace` called, or a history push
-    (`history.pushState(...)`, or `"pushState"` named to a command such as Cypress's `invoke`)."""
+    `location` set (`location = x`, `window["location"] = x`), an address part of any object set
+    (`location.href = x`, `where.href = x` for `where = window.location`), `location.assign` or
+    `replace` called, a history push called (`history.pushState(...)`), the same named to a
+    command (`invoke("assign", "/x")`), `navigation.navigate(...)`, `window.open(x, "_self")`,
+    or any of these written as code text. `local` says whether a plain `location` is the
+    module's own name rather than the page's."""
+    tokens = module.tokens
     token = tokens[index]
-    if token.value in _HISTORY_CALLS:
-        return token.kind == "string" or token.kind == "name" and index > 0 and _is(tokens[index - 1], ".", "?.")
-    if token.kind != "name" or token.value != "location":
+    count = len(tokens)
+
+    def at(where: int, *values: str) -> bool:
+        return where < count and _is(tokens[where], *values)
+
+    keyed = index >= 1 and _is(tokens[index - 1], "[") and at(index + 1, "]") and _member_bracket(tokens, index - 1)
+    if token.kind in ("string", "tpl-str"):
+        if _CODE_MOVES.search(token.value):
+            return True
+        if token.value in _LOCATION_CALLS | _HISTORY_CALLS:
+            return index >= 2 and _is(tokens[index - 1], "(") and _named(tokens[index - 2], "invoke")
+        return keyed and (token.value == "location" or token.value in _ADDRESS_PARTS) and at(index + 2, *_ASSIGNING)
+    if token.kind != "name":
         return False
-    after = index + 1
-    if after < len(tokens) and _is(tokens[after], "="):
+    dotted = index > 0 and _is(tokens[index - 1], ".", "?.")
+    opening = _opening(tokens, index + 1)
+    if dotted and token.value in _HISTORY_CALLS:
+        return opening is not None
+    if dotted and token.value == "navigate":
+        return opening is not None and _named(tokens[index - 2], "navigation")
+    if dotted and token.value == "open" and opening is not None:
+        return any(tokens[where].kind == "string" and tokens[where].value in _SAME_TAB
+                   for start, end in module.arguments(opening) for where in range(start, end))
+    if dotted and token.value in _ADDRESS_PARTS:
+        return at(index + 1, *_ASSIGNING)
+    if token.value != "location" or not dotted and local(index):
+        return False
+    if at(index + 1, *_ASSIGNING):
         return True
-    if after + 1 < len(tokens) and _is(tokens[after], ".", "?.") and tokens[after + 1].kind == "name":
-        part, next_at = tokens[after + 1].value, after + 2
-    elif after + 2 < len(tokens) and _is(tokens[after], "[") and tokens[after + 1].kind == "string" \
-            and _is(tokens[after + 2], "]"):
-        part, next_at = tokens[after + 1].value, after + 3
-    else:
-        return False
-    if part in _LOCATION_CALLS:
-        return _opening(tokens, next_at) is not None
-    return part in _LOCATION_PARTS and next_at < len(tokens) and _is(tokens[next_at], "=", "+=")
+    if at(index + 1, ".", "?.") and index + 2 < count and tokens[index + 2].value in _LOCATION_CALLS:
+        return tokens[index + 2].kind == "name" and _opening(tokens, index + 3) is not None
+    return at(index + 1, "[") and index + 3 < count and tokens[index + 2].value in _LOCATION_CALLS \
+        and at(index + 3, "]") and _opening(tokens, index + 4) is not None
+
+
+def _destructured_from(module: "Module", index: int) -> int | None:
+    """The first token after the `=` when the name at `index` is a key of a destructuring
+    pattern (`const {goto} = page`, `{goto: go} = page`), or None."""
+    tokens = module.tokens
+    if index < 1 or not _is(tokens[index - 1], "{", ",") or index + 1 >= len(tokens) \
+            or not _is(tokens[index + 1], "}", ",", ":", "="):
+        return None
+    at = index - 1
+    while at >= 0:
+        token = tokens[at]
+        if (token.value if token.kind == "punct" else token.kind) in _CLOSERS and at in module.pair:
+            at = module.pair[at] - 1
+            continue
+        if _opens(token):
+            break
+        at -= 1
+    if at < 0 or not _is(tokens[at], "{"):
+        return None
+    closed = module.pair.get(at)
+    if closed is None or closed + 2 >= len(tokens) or not _is(tokens[closed + 1], "="):
+        return None
+    return closed + 2
 
 
 def _named(token: Token, *values: str) -> bool:
@@ -3507,7 +3560,7 @@ class _Runner:
                 continue
             token = tokens[index]
             if token.kind == "punct" and token.value == "[" and not module.in_statement(index):
-                self.computed(module, index)
+                self.computed(module, index, scope)
                 index += 1
                 continue
             # A member: `.name`, `?.name`, `["name"]` or `?.["name"]`, after the object at `holder`.
@@ -3520,9 +3573,17 @@ class _Runner:
                 holder, opening = _holder(tokens, index - 1), _opening(tokens, index + 1)
             else:
                 holder, opening = -1, None
-            if not module.in_statement(index) and index not in module.declared and _moves_location(tokens, index):
-                self.unresolved.append(f"{module.path}:{token.line}: a page address set by "
-                                       f"{token.value} cannot be followed")
+            if not module.in_statement(index) and index not in module.declared and _moves_page(
+                    module, index, lambda at: project.find(module, "location", project.scope_at(module, at, scope))
+                    is not None):
+                self.unresolved.append(f"{module.path}:{token.line}: a page address set on the spec side "
+                                       "cannot be followed")
+            if token.kind == "name" and token.value in NAVIGATION and not dotted and not module.in_statement(index):
+                source = _destructured_from(module, index)
+                if source is not None and not self.local(module, source, scope):
+                    # `const {goto} = page`: the navigation is called by another name.
+                    self.unresolved.append(f"{module.path}:{token.line}: {token.value} is taken as a value, "
+                                           "and its destination cannot be followed")
             if token.kind != "name" and not keyed or module.in_statement(index) or index in module.declared:
                 index += 1
                 continue
@@ -3544,7 +3605,8 @@ class _Runner:
                     and not self.local(module, holder, scope):
                 # `page.goto("/x")`, `page.goto?.("/x")` or `page["goto"]("/x")`.
                 self.navigate(module, opening, token.line, scope, index)
-            elif member and token.value in NAVIGATION and not self.local(module, holder, scope):
+            elif member and token.value in NAVIGATION and not self.local(module, holder, scope) \
+                    and not _typed(tokens, holder):
                 # `page.goto.call(page, "/x")`, `page.goto.bind(page)`, `(0, page.goto)("/x")`: a
                 # navigation taken as a value may go anywhere.
                 self.unresolved.append(f"{module.path}:{token.line}: {token.value} is taken as a value, "
@@ -3566,9 +3628,10 @@ class _Runner:
             else:
                 self.shapes |= value
 
-    def computed(self, module: Module, index: int) -> None:
-        """`page[name](...)`, `cy[name]()`, `helpers[name](...)`: a call by a member that is not a
-        plain string, on the page, `cy` or an import, may navigate anywhere."""
+    def computed(self, module: Module, index: int, scope: Scope) -> None:
+        """`page[name](...)`, `cy[name]()`, `helpers[name](...)`, `p[how](url)`: a call by a member
+        that is not a plain string, on the page, `cy`, an import or a parameter, may navigate
+        anywhere."""
         tokens = module.tokens
         closed = module.pair.get(index)
         if closed is None or closed == index + 2 and tokens[index + 1].kind == "string" \
@@ -3581,7 +3644,11 @@ class _Runner:
         # A member holder (`this.page[how]`) is a page only by its name; a plain one may also be
         # an import (`helpers[name]`).
         member = holder > 0 and _is(tokens[holder - 1], ".", "?.")
-        if name in ("cy", "page") or name in _page_names(module) or not member and name in module.bindings:
+        project = self.project
+        if name in ("cy", "page") or name in _page_names(module) or not member and (
+                name in module.bindings
+                or (project.find(module, name, project.scope_at(module, holder, scope)) or ("",))[0]
+                in ("unknown", "expr")):
             self.unresolved.append(f"{module.path}:{tokens[index].line}: a call by a computed member of "
                                    f"{name} cannot be followed")
 
@@ -3752,6 +3819,19 @@ def _set_up_option(module: Module, at: int) -> bool:
                     and _named(tokens[index - 2], "init", "createInstance"))
         index -= 1
     return False
+
+
+def _typed(tokens: list[Token], holder: int) -> bool:
+    """Whether the member read whose object ends at `holder` is a type or a type query, not a
+    value: `Page["goto"]` (a type is named in capitals), `typeof page.goto`."""
+    if holder < 0 or tokens[holder].kind != "name":
+        return False
+    if tokens[holder].value[:1].isupper():
+        return True
+    at = holder
+    while at >= 2 and _is(tokens[at - 1], ".", "?.") and tokens[at - 2].kind == "name":
+        at -= 2
+    return at >= 1 and _named(tokens[at - 1], "typeof", "keyof")
 
 
 def _page_names(module: Module) -> frozenset[str]:
