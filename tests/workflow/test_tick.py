@@ -14,10 +14,14 @@ import pytest
 from workflow_harness import Workflow, instruction
 from workflow.test_usage import _usage_answer
 from workflow.test_merge_health import _empty_branch
-from workflow.test_merge_driver import handed  # noqa: F401  (a fixture)
-from workflow.test_merge_when_current import GitHub, github  # noqa: F401  (a fixture)
+from workflow.test_merge_driver import _folder, _note
+from workflow.test_merge_driver import handed as handed_fixture
+from workflow.test_merge_when_current import GitHub
+from workflow.test_merge_when_current import github as github_fixture
 
 _WORKER = instruction("Implement pull request 7")
+github = github_fixture
+handed = handed_fixture
 
 
 def test_tick_repairs_empty_objects_and_starts_its_ticket(workflow: Workflow) -> None:
@@ -2400,8 +2404,6 @@ exec "$0-current" "$@"
 def test_a_pull_request_the_tick_merged_gets_no_reviewer_in_the_same_tick(
     handed: GitHub,
 ) -> None:
-    from workflow.test_merge_driver import _folder, _note
-
     workflow = handed.workflow
     workflow.fake("gh-current", (workflow.bin / "gh").read_text())
     workflow.fake("gh", _LAGGING_LISTING)
