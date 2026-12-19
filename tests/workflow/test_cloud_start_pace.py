@@ -2650,10 +2650,35 @@ def test_a_codex_selection_counts_as_a_start_for_a_later_claude_pick(
     if codex_first:
         assert _labelled(workflow) == ["9"]
         assert "10 waits: a session started in the last 5 minutes" in printed
-        assert not (_notes(workflow) / "last-start").exists()
     else:
         assert _labelled(workflow) == ["9", "10"]
-        assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
+    # The pick notes its machine start as the last start, whichever program it went to.
+    assert (_notes(workflow) / "last-start").read_text().split() == [str(moment)]
+    assert _machine_start(workflow).read_text().split()[0] == str(moment)
+
+
+def test_a_pending_codex_pick_holds_the_next_picks_claude_start(workflow: Workflow) -> None:
+    """A Codex pick whose launch waits still counts as the last start: the next pick's local
+    Claude start waits its 5 minutes, and goes once they are over."""
+    _model(workflow)
+    _backend(workflow, 9, "scripts/example-9.py")
+    _ticket(workflow, 10, "web")
+    moment = _start_now()
+    _room_since(workflow, moment)
+    _pick(workflow, moment, "codex")
+    assert _labelled(workflow) == ["9"]
+
+    # The next tick: 9's launch waited, so no session started and nothing else noted a start.
+    later = moment + 180
+    _room_since(workflow, later, 13)
+    printed = _pick(workflow, later, "codex")
+    assert _labelled(workflow) == ["9"]
+    assert "10 waits: a session started in the last 5 minutes" in printed
+
+    latest = moment + 360
+    _room_since(workflow, latest, 16)
+    _pick(workflow, latest, "codex")
+    assert _labelled(workflow) == ["9", "10"]
 
 
 @pytest.mark.parametrize("cloud", [False, True])

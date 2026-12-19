@@ -572,6 +572,16 @@ def last_start(notes: Path) -> int:
     return max(moments)
 
 
+def note_pick_start(notes: Path) -> None:
+    """Note a pick's machine start as the last start, here and for the machine at once: its
+    worker starts only at the next tick, and another repository's pick in between holds by it as
+    this repository's next pick does."""
+    moment = now()
+    (notes / "last-start").write_text(f"{moment}\n")
+    MACHINE_LAST_START.parent.mkdir(parents=True, exist_ok=True)
+    MACHINE_LAST_START.write_text(f"{moment} {CONFIG.repository}\n")
+
+
 def machine_wait(notes: Path, usage: bool = True) -> str | None:
     """Why the machine holds a start now, or None. Keep the pick's own resource checks too.
     Without `usage` the usage window is left to the caller."""
@@ -1589,6 +1599,9 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                     tell(notes, lines, started_lines(local, cloud))
                     return 1
                 codex_selected += 1
+                # Noted as the last start, as a local pick is: its worker starts at the next tick,
+                # and Claude's spacing counts it. Codex starts go by no such spacing.
+                note_pick_start(notes)
                 # The load trial counts labels given from this output.
                 print(f"started {number} (priority {name})")
                 routes.codex_running += 1
@@ -1597,10 +1610,6 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
             if local_decided:
                 continue
             local_decided = True
-            if codex_selected and machine is None and machine_error is None:
-                # A Codex pick launches at the next tick, as this one would: it counts as a start
-                # for Claude's spacing, as a pick does. Claude's spacing never holds Codex.
-                machine = "a session started in the last 5 minutes"
             if machine is None and machine_error is None:
                 # The routing and file checks may have taken minutes. Check Claude's room
                 # just before selecting it while leaving other programs eligible.
@@ -1620,12 +1629,7 @@ def pick(main: Path, snapshot: Path, program: str = "", codex_running: str = "0"
                 print(f"{number} waits: {machine}")
                 lines["next"] = f"{number} waits: {MACHINE_WAIT}"
             elif add_label(number):
-                moment = now()
-                (notes / "last-start").write_text(f"{moment}\n")
-                # The machine's too, at once: its worker starts only at the next tick, and another
-                # repository's pick in between holds by it as this repository's next pick does.
-                MACHINE_LAST_START.parent.mkdir(parents=True, exist_ok=True)
-                MACHINE_LAST_START.write_text(f"{moment} {CONFIG.repository}\n")
+                note_pick_start(notes)
                 local = f"started {number} (priority {name})"
                 print(local)
                 queue.started(pull, found)
