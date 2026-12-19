@@ -63,8 +63,9 @@
 #      still apply. A Codex start on the machine follows the Codex count, free memory and the
 #      review reserve, up to `machine_starts_per_tick` (4) a tick, with no load ceiling or
 #      spacing. A local Claude start needs 10 minutes of room and 5 minutes since the last start,
-#      at most one a tick; a Codex start counts, one selected earlier in the same pick too. A cloud
-#      start needs room in the cloud and in the usage window, up to `cloud_starts_per_tick` (6).
+#      at most one a tick; a Codex pick or start counts as one, and a Codex pick that goes to
+#      local Claude at its launch keeps Claude's pacing. A cloud start needs room in the cloud
+#      and in the usage window, up to `cloud_starts_per_tick` (6).
 #      The next tick starts their workers.
 #  10. `workflow-metrics`: every tick takes one sample of the machine and the sessions, from
 #      local reads only. Once a day from 07:50 UTC, once GitHub may be asked, it starts the daily
@@ -2173,10 +2174,12 @@ builder_of() {
 # A draft the pick sent to the cloud (`cloud-pick-N`) whose start would go to the machine after
 # all, the cloud having filled or its screen check having changed since: it starts only as the
 # pick's own start on the machine would, by the resolved program's pacing.
-# Under `auto` the route has judged the usage already.
+# Under `auto` the route has judged the usage already. A draft the pick selected for Codex
+# (`machine-pick-N`) that goes to local Claude after all keeps Claude's pacing the same way.
 paced_if_picked() {
   local reason
-  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] || return 0
+  [[ -e $main/$SHIPLINE_STATE_FOLDER/cloud-pick-$1 ]] ||
+    { [[ ${2:-} != codex ]] && machine_pick_pending "$1"; } || return 0
   reason=$(python3 -B "$here/ticket_starts.py" machine-holds "$main" "${2:-}" "$1" 9>&-) && return 0
   echo "$1 waits: ${reason:-the machine could not be looked at}"
   if [[ ${2:-} == codex ]]; then

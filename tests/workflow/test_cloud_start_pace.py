@@ -2681,6 +2681,98 @@ def test_a_pending_codex_pick_holds_the_next_picks_claude_start(workflow: Workfl
     assert _labelled(workflow) == ["9", "10"]
 
 
+@pytest.mark.parametrize("program", ["codex", "auto"])
+def test_a_codex_pick_that_launches_as_local_claude_keeps_claudes_pacing(
+    workflow: Workflow, program: str
+) -> None:
+    """Picked for Codex, routed to local Claude at its launch (here: screen work found since):
+    it starts only as the pick's own local Claude start would, one a tick."""
+    _model(workflow)
+    _settings(workflow, codex_workers=4, codex_review_reserve=0, cloud_sessions=1)
+    moment = _start_now()
+    _in_flight(workflow, 5, moment)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    (_notes(workflow) / "last-start").write_text(f"{moment - 600}\n")
+    _pick(workflow, moment, program)
+    assert _labelled(workflow) == ["21", "22"]
+    for number in (21, 22):
+        _ticket(workflow, number, "web", labels=("workflow",))
+
+    # A minute after the pick: Claude's 5 minutes since the last start are not over.
+    _room_since(workflow, moment + 60, 20)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": program, "WORKFLOW_NOW": str(moment + 60)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("ticket-21") and not workflow.is_running("ticket-22")
+    assert "21 waits: a session started in the last 5 minutes" in done.stdout
+
+    # Once they are over, one starts; it is the last start for the other.
+    _room_since(workflow, moment + 360, 25)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": program, "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert workflow.is_running("ticket-21")
+    assert not workflow.is_running("ticket-22")
+
+
+def test_rerouted_codex_picks_start_local_claude_at_most_one_a_tick(workflow: Workflow) -> None:
+    """Several Codex picks that screen work sends to local Claude at the next tick: Claude's
+    pacing lets none go in the same minutes as the pick, never more than one a tick."""
+    _settings(workflow, codex_workers=8, codex_review_reserve=2)
+    for number in (21, 22, 23):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    _pick(workflow, _start_now(), "codex")
+    assert _labelled(workflow) == ["21", "22", "23"]
+    for number in (21, 22, 23):  # screen work arrives: no longer Codex-eligible
+        (workflow.state / f"body-{number}").write_text(
+            f"Build screen {number}.\n\n## Files\nweb/screen-{number}.html\n"
+        )
+    done = workflow.run_script("tick", env={"WORKFLOW_WORKER_PROGRAM": "codex"})
+    assert done.returncode == 0, done.stderr
+    running = [n for n in (21, 22, 23) if workflow.is_running(f"ticket-{n}")]
+    assert len(running) <= 1, running
+
+
+def test_codex_picks_that_auto_sends_to_claude_when_codex_turns_tight_keep_claudes_pacing(
+    workflow: Workflow,
+) -> None:
+    """Under `auto`, Codex picks whose launch finds Codex tight and the cloud full go to local
+    Claude: one a tick, and only once Claude's 5 minutes since the pick are over."""
+    from workflow.test_usage_switch import _claude
+
+    _settings(workflow, codex_workers=4, codex_review_reserve=0, cloud_sessions=1)
+    moment = _start_now()
+    _in_flight(workflow, 5, moment)
+    for number in (21, 22):
+        _backend(workflow, number, f"scripts/example-{number}.py")
+    (_notes(workflow) / "last-start").write_text(f"{moment - 600}\n")
+    _pick(workflow, moment, "auto")
+    assert _labelled(workflow) == ["21", "22"]
+    # Codex turns tight; Claude has room; the cloud is full.
+    _claude(workflow, 20, now=moment)
+    (_notes(workflow) / "codex-quota").write_text(f"{moment + 3 * 3600}\n")
+
+    _room_since(workflow, moment + 60, 20)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "auto", "WORKFLOW_NOW": str(moment + 60)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not workflow.is_running("ticket-21") and not workflow.is_running("ticket-22")
+    assert not workflow.is_running("codex-21") and not workflow.is_running("codex-22")
+
+    _room_since(workflow, moment + 360, 25)
+    done = workflow.run_script(
+        "tick", env={"WORKFLOW_WORKER_PROGRAM": "auto", "WORKFLOW_NOW": str(moment + 360)}
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    running = [n for n in (21, 22) if workflow.is_running(f"ticket-{n}")]
+    assert len(running) == 1, done.stdout
+    assert not workflow.is_running("codex-21") and not workflow.is_running("codex-22")
+
+
 @pytest.mark.parametrize("cloud", [False, True])
 def test_a_completed_worker_clears_a_wait_without_a_live_local_pane(
     workflow: Workflow, cloud: bool,

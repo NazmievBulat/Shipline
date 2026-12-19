@@ -178,6 +178,8 @@ Independent reviewers stay local, except under `auto`.
 Under `auto`, a draft with no screen changes goes to Codex while worker places remain
 within `codex_workers` after allowing for `codex_review_reserve`, then to the cloud.
 A Codex worker the tick selects holds its place until it launches or is routed to Claude or the cloud.
+The pick notes it as the last start, so local Claude's 5 minutes count it, and routed to local
+Claude at its launch it starts only by Claude's pacing.
 A review starts only while the count, including selected workers' places, stays under
 `codex_workers`. Worker starts leave the reserve free of every running session, so a selected
 worker may still wait for a review to end. Selected workers hold only the worker places that
