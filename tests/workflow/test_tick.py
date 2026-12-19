@@ -2394,8 +2394,13 @@ def test_duplicate_stops_do_not_consume_a_background_wait_twice(workflow: Workfl
 # of the pull request is current.
 _LAGGING_LISTING = """#!/bin/bash
 if [[ "$1 $2 $3" == "pr list --label" ]]; then
-  printf '[{"number": 7, "isDraft": false, "baseRefName": "main"}]' | jq -r "${12}"
-  exit 0
+  args=("$@")
+  for ((i = 0; i < $# - 1; i++)); do
+    [[ ${args[i]} == --jq ]] || continue
+    printf '[{"number": 7, "isDraft": false, "baseRefName": "main"}]' | jq -r "${args[i + 1]}"
+    exit
+  done
+  exit 1
 fi
 exec "$0-current" "$@"
 """
